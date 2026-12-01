@@ -1,15 +1,19 @@
 name: nix flake
 
-# Build the Nix flake (flake.nix) on PRs into main and on main itself. FoundationDB's dependencies
-# (boost, llvm, cmake, ...) substitute from cache.nixos.org, so a hosted runner only compiles the
-# fork itself, and magic-nix-cache keeps that compile out of later runs. `nix flake metadata` is the
-# fast structural gate; `nix build` is the real thing. (A self-hosted runner can additionally push to
-# the binary cache at /mnt/fire/7-service/nix-cache.)
+# On PRs and pushes, only EVALUATE the flake — `nix flake metadata` + `nix build --dry-run` resolve the
+# whole derivation graph (catching a broken flake, a renamed nixpkgs attr, bad overrides) in seconds,
+# without compiling. The full `nix build` of the FoundationDB fork runs ONLY on a release (or manual
+# dispatch): a full FDB compile is slow and must not gate every PR. FoundationDB's deps substitute from
+# cache.nixos.org; the release build also uses magic-nix-cache. A self-hosted runner can push to the
+# binary cache at /mnt/fire/7-service/nix-cache.
 on:
   pull_request:
     branches: [main]
   push:
     branches: [main, nix-flake-ci]
+  release:
+    types: [published]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,6 +24,27 @@ concurrency:
 
 jobs:
   flake:
+    name: flake eval (metadata + dry-run)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          # check the PR's head, not the virtual merge commit
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Install Nix (flakes enabled)
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Flake structure + inputs resolve
+        run: nix flake metadata
+
+      - name: Resolve the FoundationDB build graph (eval + deps, no compile)
+        run: nix build '.#default' --dry-run
+
+  build:
+    name: full build (release only)
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
@@ -31,18 +56,12 @@ jobs:
 
       - name: Checkout code
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
-        with:
-          # check the PR's head, not the virtual merge commit
-          ref: ${{ github.event.pull_request.head.sha }}
 
       - name: Install Nix (flakes enabled)
         uses: DeterminateSystems/nix-installer-action@main
 
       - name: Run-to-run Nix store cache
         uses: DeterminateSystems/magic-nix-cache-action@main
-
-      - name: Flake structure + inputs resolve
-        run: nix flake metadata
 
       - name: Build the FoundationDB fork
         run: nix build '.#default' --print-build-logs
