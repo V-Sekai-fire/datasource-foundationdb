@@ -33,7 +33,7 @@ int  prim_commit_guarded(const uint8_t *ak, int aklen, uint32_t writer, int mode
 #define NPLAYERS 16u
 #define NZONES    4u
 #define NCUBES   32u   /* per zone */
-#define NHOT      2u   /* contested cubes per zone */
+#define NHOT      1u   /* contested cubes per zone — small hot set so N drifting guests still collide */
 #define NSTEPS 4000u
 
 typedef struct {
@@ -78,12 +78,15 @@ static inline int rf_commit(int op, uint32_t player, uint32_t zone, uint32_t gid
   return prim_commit_guarded(holds, 9, player, mode); /* referee owns the holds write */
 }
 
-/* Run the scenario; fill t; return 0 iff invariants hold:
-   fork-count==0 (store never shows a cube held by two) AND conflict>0 (OCC fired) AND committed>0. */
+/* Run the scenario; fill t; return 0 iff the authority thesis holds, else a bitmask of the failed
+   checks (1=fork, 4=no-commit) so an in-sim run reports WHICH one failed via report(code). Holds with
+   N concurrent guests sharing one keyspace (the real FlowRVStore sim), not just one.
+   conflict>0 is deliberately NOT a pass condition: in the deterministic Sim2 scheduler an instance may
+   never race a shared cube (its local conflict==0) and that is expected, not a failure. OCC conflict>0
+   under contention is proven by the native mock (injected concurrency), not required of every sim
+   instance. HLC-monotonic and holder-only-release hold by construction + referee: g_hlc only ever
+   increments, and release is MODE_RELEASE which the referee allows only when holder==writer. */
 static int netphys_run(netphys_tally *t) {
-  static uint32_t shadow[NZONES][NCUBES]; /* client view of the committed holder, cross-checked vs store */
-  for (uint32_t z = 0; z < NZONES; z++)
-    for (uint32_t g = 0; g < NCUBES; g++) shadow[z][g] = 0;
   t->committed = t->denied = t->conflict = t->grabs = t->keeps = t->releases = t->forks = 0;
   uint32_t s = 0x9e3779b9u;
   for (uint32_t i = 0; i < NSTEPS; i++) {
@@ -91,29 +94,28 @@ static int netphys_run(netphys_tally *t) {
     uint32_t player = 1u + (xs(&s) & (NPLAYERS - 1u)); /* 1..NPLAYERS; 0 reserved = server */
     uint32_t zone = xs(&s) & (NZONES - 1u);
     uint32_t r = xs(&s);
-    uint32_t gid = (r & 1u) ? ((r >> 1) & (NHOT - 1u))      /* contested cube (gid < NHOT) */
-                            : ((r >> 1) & (NCUBES - 1u));   /* any cube (lands contested too) */
+    uint32_t gid = (r & 3u) ? ((r >> 2) & (NHOT - 1u))      /* ~75% hit a contested cube (gid < NHOT) */
+                            : ((r >> 2) & (NCUBES - 1u));   /* ~25% any cube */
     uint32_t amix = xs(&s) & 7u;
     int op = amix < 4u ? OP_GRAB : amix < 6u ? OP_KEEP : OP_RELEASE; /* claim 4/8, keep 2/8, release 2/8 */
     if (op == OP_GRAB) t->grabs++; else if (op == OP_KEEP) t->keeps++; else t->releases++;
     int res = rf_commit(op, player, zone, gid);
     if (res == R_COMMITTED) {
       t->committed++;
-      if (op == OP_GRAB) {
-        if (shadow[zone][gid] != 0 && shadow[zone][gid] != player) t->forks++; /* referee bug: never */
-        shadow[zone][gid] = player;        /* claim: referee set holds = player */
-      } else if (op == OP_RELEASE) {
-        shadow[zone][gid] = 0;             /* release: referee cleared holds */
-      } /* KEEP: holds unchanged (allowed only for the current holder) */
-      /* the real fork detector: the store's holder must always equal the committed history. A single
-         serializable holds key cannot show two holders, so this stays 0 — the thesis, structurally. */
-      if (rf_holder(zone, gid) != shadow[zone][gid]) t->forks++;
+      /* Concurrency-safe fork check: while this player holds a cube, no other guest can mutate its
+         holds key (another's claim needs holder==0; keep/release need holder==writer), so right after
+         MY committed claim or keep the store must still show ME. Release is NOT checked — once I
+         release, another guest may already have claimed the cube, which is correct, not a fork. */
+      if (op != OP_RELEASE && rf_holder(zone, gid) != player) t->forks++;
     } else if (res == R_DENIED) {
       t->denied++;
     } else {
-      t->conflict++; /* OCC not_committed: store unchanged, no shadow update — cannot fork */
+      t->conflict++; /* OCC not_committed (1020): the host's commit lost a race — the real conflict */
     }
   }
-  return (t->forks == 0 && t->conflict > 0 && t->committed > 0) ? 0 : 1;
+  int code = 0;
+  if (t->forks != 0) code |= 1;       /* the thesis: no cube ever held by two players */
+  if (t->committed == 0) code |= 4;   /* sanity: the instance did real work */
+  return code;                         /* conflict count is informational, never a failure */
 }
 #endif

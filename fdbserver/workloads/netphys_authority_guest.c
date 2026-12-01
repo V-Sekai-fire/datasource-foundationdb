@@ -62,7 +62,7 @@ static netphys_tally t;
 
 void _start(void) {
   int r = netphys_run(&t);
-  ec(OP_REPORT, r, 0, 0, 0);
+  ec(OP_REPORT, r, 0, 0, 0); /* 0 = pass (fork-free); else bitmask 1=fork 4=no-commit */
   ec(OP_EXIT, r, 0, 0, 0);
   for (;;) {} /* unreachable */
 }
