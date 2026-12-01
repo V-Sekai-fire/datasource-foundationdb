@@ -1,10 +1,10 @@
 name: nix flake
 
-# Validate the Nix flake (flake.nix) on PRs into main and on main itself. A full `nix build` of
-# FoundationDB is far too large for a hosted runner (~tens of GB, ~an hour), so this evaluates the
-# flake and resolves the whole derivation graph with `--dry-run`: it catches a broken flake, a
-# missing/renamed nixpkgs attribute, bad overrides and unresolvable inputs, without the compile. A
-# full build belongs on a self-hosted runner with the binary cache.
+# Build the Nix flake (flake.nix) on PRs into main and on main itself. FoundationDB's dependencies
+# (boost, llvm, cmake, ...) substitute from cache.nixos.org, so a hosted runner only compiles the
+# fork itself, and magic-nix-cache keeps that compile out of later runs. `nix flake metadata` is the
+# fast structural gate; `nix build` is the real thing. (A self-hosted runner can additionally push to
+# the binary cache at /mnt/fire/7-service/nix-cache.)
 on:
   pull_request:
     branches: [main]
@@ -21,7 +21,14 @@ concurrency:
 jobs:
   flake:
     runs-on: ubuntu-24.04
+    timeout-minutes: 180
     steps:
+      - name: Free disk space (FoundationDB's build tree is large)
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          large-packages: false
+
       - name: Checkout code
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
@@ -31,8 +38,11 @@ jobs:
       - name: Install Nix (flakes enabled)
         uses: DeterminateSystems/nix-installer-action@main
 
+      - name: Run-to-run Nix store cache
+        uses: DeterminateSystems/magic-nix-cache-action@main
+
       - name: Flake structure + inputs resolve
         run: nix flake metadata
 
-      - name: Resolve the FoundationDB build graph (eval + deps; no full compile)
-        run: nix build '.#default' --dry-run
+      - name: Build the FoundationDB fork
+        run: nix build '.#default' --print-build-logs
