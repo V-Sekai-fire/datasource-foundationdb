@@ -1,11 +1,12 @@
 # Spike 5014 — run the netphys authority guest under the FlowRVStore RISC-V host.
-# Build the guest first:  ./netphys_guest_build.sh   (produces netphys_authority_guest.elf here).
-# NOTE: the knob names mirror the FlowRVStore ELF-loader contract on insim-h3-rebac; reconcile the
-# exact names with the host if they differ. Stage C (the real in-sim guarded-commit run) pends the host
-# landing the commitGuarded (op 32) ECALL.
+# Build the guest first (seconds; the host is not recompiled):
+#   clang --target=riscv64 -march=rv64i -mabi=lp64 -nostdlib -static -fuse-ld=lld \
+#     netphys_authority_guest.c -o netphys_authority_guest.elf     (or: ./netphys_guest_build.sh)
+# The guest reports 0 on pass (fork-count==0 AND conflict>0 AND committed>0), so expectReport=0.
 [[test]]
 testTitle = 'FlowRVStoreNetphys'
 
     [[test.workload]]
     testName = 'FlowRVStore'
-    guestElf = 'fdbserver/workloads/netphys_authority_guest.elf'
+    expectReport = 0
+    guestElf = 'netphys_authority_guest.elf'
