@@ -1,15 +1,19 @@
 // netphys_authority_guest.c — the FlowRV netphys REBAC authority guest (spike 5014).
 //
 // Freestanding RV64I ELF run by the FlowRVStore host actor under FDB's deterministic simulator. It
-// drives grab/throw/take/release as REFEREE-GUARDED commits: the host enforces the REBAC authority
-// check (commitGuarded), the guest only proposes the staged writes + the writer. The guest tallies
-// committed/denied/conflict and asserts the invariants (no cube held by two players => fork-count==0,
-// and OCC fired => conflict>0), reporting 0 on pass / the first failing check on fail.
+// drives grab/keep/release as REFEREE-GUARDED commits: the host enforces the REBAC authority check and
+// OWNS the authority write (commitGuarded per MODE). The guest only stages non-authority writes (clock)
+// and proposes the writer + MODE — it never writes the holds key itself. It tallies committed/denied/
+// conflict and asserts the invariants (no cube held by two players => fork-count==0, OCC fired =>
+// conflict>0), reporting 0 on pass / the first failing check on fail.
 //
-// Host ECALL ABI (op in a7; args a0..a3; return a0) — the finalized FlowRVStore contract:
-//   30 set(keyPtr,keyLen,valPtr,valLen)            valLen==0 => clear;                 a0=0
-//   31 get(keyPtr,keyLen,outPtr,outCap) -> a0      a0 = value length, or -1 if absent
-//   32 commitGuarded(authKeyPtr,authKeyLen,writer) -> a0   THE REFEREE: 0 committed / 1 denied / 2 conflict
+// Host ECALL ABI (op in a7; args a0..a3; return a0) — FlowRVStore contract (insim-h3-rebac a8f934607):
+//   30 set(keyPtr,keyLen,valPtr,valLen)                     stage a non-authority write;        a0=0
+//   31 get(keyPtr,keyLen,outPtr,outCap) -> a0               a0 = value length, or -1 if absent
+//   32 commitGuarded(authKeyPtr,authKeyLen,writer,MODE)->a0 THE REFEREE: 0 committed /1 denied /2 conflict
+//        MODE 0=claim  (allow if holder==0 || holder==writer; HOST sets authKey=writer)
+//        MODE 1=keep   (allow if holder==writer;              no authKey change)
+//        MODE 2=release(allow if holder==writer;              HOST clears authKey)
 //    1 report(code)      93 exit(code)
 // Keys/values are raw bytes in the guest arena, passed as (vaddr,len); keys verbatim (no host prefix).
 //
@@ -39,8 +43,8 @@ void prim_set(const uint8_t *k, int klen, const uint8_t *v, int vlen) {
 int prim_get(const uint8_t *k, int klen, uint8_t *out, int outcap) {
   return (int)ec(OP_GET, (long)k, klen, (long)out, outcap);
 }
-int prim_commit_guarded(const uint8_t *ak, int aklen, uint32_t writer) {
-  return (int)ec(OP_COMMIT_GUARDED, (long)ak, aklen, (long)writer, 0);
+int prim_commit_guarded(const uint8_t *ak, int aklen, uint32_t writer, int mode) {
+  return (int)ec(OP_COMMIT_GUARDED, (long)ak, aklen, (long)writer, mode); /* writer=a2, MODE=a3 */
 }
 
 /* freestanding: clang may lower array/struct ops to these */
