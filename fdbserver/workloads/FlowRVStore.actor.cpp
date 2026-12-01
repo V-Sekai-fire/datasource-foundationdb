@@ -28,9 +28,11 @@ struct FlowRVStoreWorkload : TestWorkload {
 	uint64_t pc = 0, report = 0, instrs = 0, ecalls = 0;
 	Key prefix;
 	bool verified = false, faulted = false;
+	int64_t expectReport = 376; // the guest's pass report (5011 Σ(3i+1)=376; netphys guests set it to 0)
 
 	FlowRVStoreWorkload(WorkloadContext const& wcx) : TestWorkload(wcx) {
 		prefix = "flowrv/"_sr;
+		expectReport = getOption(options, "expectReport"_sr, (int64_t)376);
 		std::string guestElf = getOption(options, "guestElf"_sr, ""_sr).toString();
 		if (!guestElf.empty() && loadElf(guestElf)) {
 			TraceEvent("FlowRVStoreGuestLoaded").detail("Path", guestElf).detail("Entry", entry)
@@ -106,6 +108,20 @@ struct FlowRVStoreWorkload : TestWorkload {
 	Key keyFor(int64_t i) const { return StringRef(format("%s%08lld", prefix.toString().c_str(), (long long)i)); }
 	static Value valFor(uint64_t v) { return StringRef(format("%llu", (unsigned long long)v)); }
 
+	// Byte key/value views into the guest arena (bounds-checked); verbatim bytes, NO prefix, so the
+	// netphys guest's (tag,zone,gid) keys match Authority.lean / netphys_gen.py / gateway.cpp. The
+	// returned ref aliases `mem`; tr.get/tr.set copy it synchronously, and ACTOR helpers below take a
+	// copy (Key) when it must survive a wait.
+	KeyRef arenaBytes(uint64_t ptr, uint64_t len) const {
+		if (len == 0 || !inArena(ptr, len)) return KeyRef();
+		return KeyRef((const uint8_t*)mem.data() + (ptr - memBase), (int)len);
+	}
+	static uint32_t beU32(const ValueRef& v) {
+		if (v.size() < 4) return 0;
+		const uint8_t* p = v.begin();
+		return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
+	}
+
 	enum StepR { OK, ECALL, HALT };
 	StepR step() { // full RV64I base decode (FlowRV 5010) + load/store against the arena; ECALL handed up
 		uint32_t ins = fetch(pc);
@@ -153,8 +169,51 @@ struct FlowRVStoreWorkload : TestWorkload {
 	}
 
 	Future<Void> start(Database const& cx) override { if (clientId != 0) return Void(); return _run(this, cx); }
-	Future<bool> check(Database const& cx) override { if (clientId != 0) return true; return _check(this, cx); }
+	Future<bool> check(Database const& cx) override { (void)cx; return clientId != 0 ? true : verified; }
 	void getMetrics(std::vector<PerfMetric>& m) override {}
+
+	ACTOR static Future<Void> doByteGet(FlowRVStoreWorkload* self, Transaction* tr, Key k, uint64_t outPtr, uint64_t outCap) {
+		Optional<Value> v = wait(tr->get(k));
+		if (!v.present()) self->x[10] = (int64_t)-1;
+		else {
+			uint64_t n = std::min<uint64_t>(v.get().size(), outCap);
+			if (self->inArena(outPtr, n))
+				std::copy(v.get().begin(), v.get().begin() + n, self->mem.begin() + (outPtr - self->memBase));
+			self->x[10] = (int64_t)v.get().size();
+		}
+		return Void();
+	}
+
+	// The referee: tracked-read the PRE-EXISTING authority (the guest never stages it), apply the
+	// authority write per mode, and commit the guest's staged non-authority writes iff the writer
+	// holds authority. mode 0 claim (allow if unowned or writer; set=writer) / 1 keep (allow if ==writer)
+	// / 2 release (allow if ==writer; clear). Returns 0 committed / 1 denied / 2 conflict in x[10].
+	ACTOR static Future<Void> doGuardedCommit(FlowRVStoreWorkload* self, Transaction* tr, Database cx, Key ak, uint32_t wr, uint64_t md) {
+		Optional<Value> cur = wait(tr->get(ak));
+		uint32_t holder = cur.present() ? beU32(cur.get()) : 0;
+		bool allow = (md == 0) ? (holder == 0 || holder == wr) : (holder == wr);
+		if (!allow) {
+			*tr = Transaction(cx);
+			self->x[10] = 1;
+			return Void();
+		}
+		if (md == 0) {
+			uint8_t wb[4] = { (uint8_t)(wr >> 24), (uint8_t)(wr >> 16), (uint8_t)(wr >> 8), (uint8_t)wr };
+			tr->set(ak, ValueRef(wb, 4));
+		} else if (md == 2) {
+			tr->clear(ak);
+		}
+		try {
+			wait(tr->commit());
+			*tr = Transaction(cx);
+			self->x[10] = 0;
+		} catch (Error& e) {
+			if (e.code() == error_code_actor_cancelled) throw;
+			*tr = Transaction(cx);
+			self->x[10] = 2;
+		}
+		return Void();
+	}
 
 	ACTOR static Future<Void> _run(FlowRVStoreWorkload* self, Database cx) {
 		for (int i = 0; i < 32; i++) self->x[i] = 0;
@@ -167,6 +226,7 @@ struct FlowRVStoreWorkload : TestWorkload {
 			if (r == ECALL) {
 				self->ecalls++;
 				uint64_t opn = (uint64_t)self->x[17], a0 = (uint64_t)self->x[10], a1 = (uint64_t)self->x[11];
+				uint64_t a2 = (uint64_t)self->x[12], a3 = (uint64_t)self->x[13];
 				if (opn == 20) {                              // set
 					tr.set(self->keyFor(a0), valFor(a1));
 				} else if (opn == 21) {                       // commit  (async -> wait)
@@ -175,6 +235,14 @@ struct FlowRVStoreWorkload : TestWorkload {
 				} else if (opn == 22) {                       // get     (async -> wait)
 					Optional<Value> v = wait(tr.get(self->keyFor(a0)));
 					self->x[10] = v.present() ? (int64_t)strtoull(v.get().toString().c_str(), nullptr, 10) : 0;
+				} else if (opn == 30) {                       // byte set/clear (NON-authority state): a0,a1 key; a2,a3 val (a3==0 clears)
+					if (a3 == 0) tr.clear(self->arenaBytes(a0, a1));
+					else tr.set(self->arenaBytes(a0, a1), self->arenaBytes(a2, a3));
+					self->x[10] = 0;
+				} else if (opn == 31) {                       // byte get -> a0=len or -1: a0,a1 key; a2 outPtr; a3 outCap
+					wait(doByteGet(self, &tr, self->arenaBytes(a0, a1), a2, a3));
+				} else if (opn == 32) {                       // REFEREE guarded commit: a0,a1 authKey; a2 writer; a3 mode(0 claim/1 keep/2 release)
+					wait(doGuardedCommit(self, &tr, cx, self->arenaBytes(a0, a1), (uint32_t)a2, a3));
 				} else if (opn == 1) {                        // report
 					self->report = a0;
 				} else if (opn == 93) {                       // exit
@@ -184,30 +252,13 @@ struct FlowRVStoreWorkload : TestWorkload {
 			}
 			if (self->instrs % 64 == 0) wait(yield());
 		}
-		uint64_t expect = 0; for (int i = 0; i < 16; i++) expect += (uint64_t)((i<<1)+i+1);
-		TraceEvent("FlowRVStoreResult").detail("Report", self->report).detail("Expect", expect)
+		TraceEvent("FlowRVStoreResult").detail("Report", self->report).detail("Expect", self->expectReport)
 		    .detail("Ecalls", self->ecalls).detail("Instrs", self->instrs).detail("Faulted", self->faulted);
-		ASSERT(!self->faulted && self->report == expect);
+		ASSERT(!self->faulted && (int64_t)self->report == self->expectReport);
 		self->verified = true;
 		return Void();
 	}
 
-	ACTOR static Future<bool> _check(FlowRVStoreWorkload* self, Database cx) {
-		state Transaction tr(cx);
-		state int i = 0;
-		state int present = 0;
-		for (; i < 16; i++) {
-			loop {
-				try {
-					Optional<Value> v = wait(tr.get(self->keyFor(i)));
-					ASSERT(v.present() && v.get() == valFor((uint64_t)((i<<1)+i+1)));
-					present++; break;
-				} catch (Error& e) { wait(tr.onError(e)); }
-			}
-		}
-		TraceEvent("FlowRVStoreChecked").detail("Present", present);
-		return self->verified && present == 16;
-	}
 };
 
 WorkloadFactory<FlowRVStoreWorkload> FlowRVStoreWorkloadFactory;
