@@ -18,3 +18,15 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/fz_picoquic.cmake)
 add_library(fz_quic STATIC src/transport/fz_quic.cpp)
 target_include_directories(fz_quic PUBLIC src/transport)
 target_link_libraries(fz_quic PUBLIC fz_picoquic fz_ca)
+
+# --- casync content-addressed asset store (spike 5014) -------------------------------------------
+# Appended block, separate from the frozen transport/ca targets above. The ChunkStore is re-homed
+# onto FoundationDB (see src/casync/casync_fdb.h); SHA-512/256 is FDB's OpenSSL (EVP), compression is
+# the fork's bundled zstd. Standalone-buildable: casync.cpp depends only on the Transport interface.
+if(NOT TARGET libzstd_static)
+  include(${CMAKE_SOURCE_DIR}/cmake/CompileZstd.cmake)
+  compile_zstd()
+endif()
+add_library(fz_casync STATIC src/casync/casync.cpp)
+target_include_directories(fz_casync PUBLIC src/casync src/transport ${ZSTD_LIB_INCLUDE_DIR})
+target_link_libraries(fz_casync PUBLIC libzstd_static OpenSSL::SSL)
