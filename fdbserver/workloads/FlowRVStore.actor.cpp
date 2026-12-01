@@ -29,6 +29,9 @@ struct FlowRVStoreWorkload : TestWorkload {
 	Key prefix;
 	bool verified = false, faulted = false;
 	int64_t expectReport = 376; // the guest's pass report (5011 Σ(3i+1)=376; netphys guests set it to 0)
+	// op-30 non-authority staged writes, applied inside the guarded commit. A host buffer, NOT the FDB
+	// txn, so they survive a tr.onError() retry on a transient read/commit. nullopt value = clear.
+	std::vector<std::pair<Key, Optional<Value>>> pending;
 
 	FlowRVStoreWorkload(WorkloadContext const& wcx) : TestWorkload(wcx) {
 		prefix = "flowrv/"_sr;
@@ -173,7 +176,17 @@ struct FlowRVStoreWorkload : TestWorkload {
 	void getMetrics(std::vector<PerfMetric>& m) override {}
 
 	ACTOR static Future<Void> doByteGet(FlowRVStoreWorkload* self, Transaction* tr, Key k, uint64_t outPtr, uint64_t outCap) {
-		Optional<Value> v = wait(tr->get(k));
+		state Optional<Value> v;
+		state bool haveLocal = false;
+		// read-your-writes over the pending non-authority buffer (latest stage wins)
+		for (int i = (int)self->pending.size() - 1; i >= 0; --i)
+			if (self->pending[i].first == k) { v = self->pending[i].second; haveLocal = true; break; }
+		if (!haveLocal) {
+			loop { // a read can hit a transient (future_version 1009 / too_old 1007); onError backs off + retries
+				try { Optional<Value> g = wait(tr->get(k)); v = g; break; }
+				catch (Error& e) { if (e.code() == error_code_actor_cancelled) throw; wait(tr->onError(e)); }
+			}
+		}
 		if (!v.present()) self->x[10] = (int64_t)-1;
 		else {
 			uint64_t n = std::min<uint64_t>(v.get().size(), outCap);
@@ -188,31 +201,35 @@ struct FlowRVStoreWorkload : TestWorkload {
 	// authority write per mode, and commit the guest's staged non-authority writes iff the writer
 	// holds authority. mode 0 claim (allow if unowned or writer; set=writer) / 1 keep (allow if ==writer)
 	// / 2 release (allow if ==writer; clear). Returns 0 committed / 1 denied / 2 conflict in x[10].
+	// A transient (future_version 1009 / too_old 1007 / commit_unknown 1021) replays the whole guarded
+	// read-modify-write via onError -- the staged writes live in `pending`, not the resettable txn, so
+	// the authKey is re-read fresh every attempt and nothing is lost. A commit conflict (not_committed
+	// 1020) is the OBSERVED conflict the guest must see (the fork-count==0 proof): status 2, never retried.
 	ACTOR static Future<Void> doGuardedCommit(FlowRVStoreWorkload* self, Transaction* tr, Database cx, Key ak, uint32_t wr, uint64_t md) {
-		Optional<Value> cur = wait(tr->get(ak));
-		uint32_t holder = cur.present() ? beU32(cur.get()) : 0;
-		bool allow = (md == 0) ? (holder == 0 || holder == wr) : (holder == wr);
-		if (!allow) {
-			*tr = Transaction(cx);
-			self->x[10] = 1;
-			return Void();
+		loop {
+			try {
+				Optional<Value> cur = wait(tr->get(ak));
+				uint32_t holder = cur.present() ? beU32(cur.get()) : 0;
+				bool allow = (md == 0) ? (holder == 0 || holder == wr) : (holder == wr);
+				if (!allow) { *tr = Transaction(cx); self->pending.clear(); self->x[10] = 1; return Void(); }
+				for (const auto& p : self->pending) {
+					if (p.second.present()) tr->set(p.first, p.second.get());
+					else tr->clear(p.first);
+				}
+				if (md == 0) {
+					uint8_t wb[4] = { (uint8_t)(wr >> 24), (uint8_t)(wr >> 16), (uint8_t)(wr >> 8), (uint8_t)wr };
+					tr->set(ak, ValueRef(wb, 4));
+				} else if (md == 2) {
+					tr->clear(ak);
+				}
+				wait(tr->commit());
+				*tr = Transaction(cx); self->pending.clear(); self->x[10] = 0; return Void();
+			} catch (Error& e) {
+				if (e.code() == error_code_actor_cancelled) throw;
+				if (e.code() == error_code_not_committed) { *tr = Transaction(cx); self->pending.clear(); self->x[10] = 2; return Void(); }
+				wait(tr->onError(e));
+			}
 		}
-		if (md == 0) {
-			uint8_t wb[4] = { (uint8_t)(wr >> 24), (uint8_t)(wr >> 16), (uint8_t)(wr >> 8), (uint8_t)wr };
-			tr->set(ak, ValueRef(wb, 4));
-		} else if (md == 2) {
-			tr->clear(ak);
-		}
-		try {
-			wait(tr->commit());
-			*tr = Transaction(cx);
-			self->x[10] = 0;
-		} catch (Error& e) {
-			if (e.code() == error_code_actor_cancelled) throw;
-			*tr = Transaction(cx);
-			self->x[10] = 2;
-		}
-		return Void();
 	}
 
 	ACTOR static Future<Void> _run(FlowRVStoreWorkload* self, Database cx) {
@@ -235,9 +252,9 @@ struct FlowRVStoreWorkload : TestWorkload {
 				} else if (opn == 22) {                       // get     (async -> wait)
 					Optional<Value> v = wait(tr.get(self->keyFor(a0)));
 					self->x[10] = v.present() ? (int64_t)strtoull(v.get().toString().c_str(), nullptr, 10) : 0;
-				} else if (opn == 30) {                       // byte set/clear (NON-authority state): a0,a1 key; a2,a3 val (a3==0 clears)
-					if (a3 == 0) tr.clear(self->arenaBytes(a0, a1));
-					else tr.set(self->arenaBytes(a0, a1), self->arenaBytes(a2, a3));
+				} else if (opn == 30) {                       // byte set/clear (NON-authority) -> host pending buffer: a0,a1 key; a2,a3 val (a3==0 clears)
+					KeyRef bk = self->arenaBytes(a0, a1);     // staged, not committed, until the guarded commit (survives onError)
+					self->pending.emplace_back(Key(bk), a3 == 0 ? Optional<Value>() : Optional<Value>(Value(self->arenaBytes(a2, a3))));
 					self->x[10] = 0;
 				} else if (opn == 31) {                       // byte get -> a0=len or -1: a0,a1 key; a2 outPtr; a3 outCap
 					wait(doByteGet(self, &tr, self->arenaBytes(a0, a1), a2, a3));
