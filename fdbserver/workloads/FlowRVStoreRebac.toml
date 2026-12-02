@@ -1,0 +1,12 @@
+# RFD66606-5021 — a REBAC check as a recursive query on RelEngine (not code). The host seeds the
+# membership/subgroup/grant facts and the rules  member(U,G):-member(U,G2),subgroup(G2,G)  and
+# can_read(U,O):-member(U,G),grant(G,O)  as data, over a CYCLIC subgroup graph. The guest issues checks
+# as queries and reports pass iff transitive membership terminates and the allow/deny verdicts hold.
+# BUGGIFY gate: fork-free + double-run bit-identical.
+[[test]]
+testTitle = 'FlowRVStoreRebac'
+    [[test.workload]]
+    testName = 'FlowRVStore'
+    seedRebacGraph = true
+    expectReport = 1
+    guestElf = 'rebac_check_guest.elf'
