@@ -12,11 +12,20 @@
  *   op 20 set(a0=index, a1=value)   op 21 commit   op 22 get(a0=index)->a0   op 1 report   op 93 exit
  */
 #include <fstream>
+#include <cfenv>
+#include <cmath>
+#include <cstring>
+#include <limits>
 #include "fdbclient/NativeAPI.h"
 #include "fdbserver/tester/workloads.h"
 #include "RelEngine.h"
 #include "flowrvstore_guest.h"
 #include "flow/Trace.h"
+
+// The scalar float path honors the instruction/fcsr rounding mode via the host FP environment, so the
+// compiler must not contract or reorder FP ops across the fesetround calls below. (No -ffast-math in the
+// fork's fdbserver flags; std::fma is an explicit, single correctly-rounded fused op, which is deterministic.)
+#pragma STDC FENV_ACCESS ON
 
 struct FlowRVStoreWorkload : TestWorkload {
 	static constexpr auto NAME = "FlowRVStore";
@@ -25,6 +34,14 @@ struct FlowRVStoreWorkload : TestWorkload {
 	std::vector<uint8_t> mem; // flat guest arena indexed from memBase: PT_LOAD image, then stack/scratch
 	uint64_t memBase = 0, entry = 0;
 	int64_t x[32] = {};
+	// RV64F/D scalar FP (FlowRV Stage 1). Encodings and semantics follow the RISC-V unprivileged ISA, ext:f /
+	// ext:d, release riscv-isa-release-665815a-2026-12-01 (commit 665815afbb78715e1cd51d560a7006bdad53be31):
+	// 32 FLEN=64 registers holding raw bits (an f32 is NaN-boxed in the high 32), plus fcsr (frm + fflags).
+	uint64_t fpr[32] = {};
+	uint32_t fcsr = 0;
+	// RV64A LR/SC reservation (single-hart: LR records the address, SC succeeds only if it still matches).
+	uint64_t reservedAddr = 0;
+	bool reservationValid = false;
 	uint64_t pc = 0, report = 0, instrs = 0, ecalls = 0;
 	Key prefix;
 	bool verified = false, faulted = false;
@@ -210,7 +227,292 @@ struct FlowRVStoreWorkload : TestWorkload {
 	}
 
 	enum StepR { OK, ECALL, HALT };
-	StepR step() { // full RV64I base decode (FlowRV 5010) + load/store against the arena; ECALL handed up
+
+	// ---- RV64F/D scalar floating point ---------------------------------------------------------------
+	// Canonical NaNs and the NaN-box marker for a single (an f32 whose host f-reg upper 32 bits are all 1s).
+	static constexpr uint64_t FP_SINGLE_BOX = 0xffffffff00000000ULL;
+	static constexpr uint32_t FP_CANONICAL_NAN_32 = 0x7fc00000u;
+	static constexpr uint64_t FP_CANONICAL_NAN_64 = 0x7ff8000000000000ULL;
+
+	double readDouble(uint32_t reg) const {
+		double value;
+		uint64_t bits = fpr[reg];
+		std::memcpy(&value, &bits, 8);
+		return value;
+	}
+	void writeDouble(uint32_t reg, double value) { // every NaN arithmetic result is the canonical NaN
+		uint64_t bits;
+		std::memcpy(&bits, &value, 8);
+		fpr[reg] = std::isnan(value) ? FP_CANONICAL_NAN_64 : bits;
+	}
+	// A non-NaN-boxed register reads as the canonical single NaN for single-precision ops (ISA nanboxing rule).
+	uint32_t readSingleBits(uint32_t reg) const {
+		uint64_t bits = fpr[reg];
+		return ((bits & FP_SINGLE_BOX) == FP_SINGLE_BOX) ? (uint32_t)bits : FP_CANONICAL_NAN_32;
+	}
+	float readSingle(uint32_t reg) const {
+		uint32_t bits = readSingleBits(reg);
+		float value;
+		std::memcpy(&value, &bits, 4);
+		return value;
+	}
+	void writeSingleBits(uint32_t reg, uint32_t bits) { fpr[reg] = FP_SINGLE_BOX | bits; }
+	void writeSingle(uint32_t reg, float value) {
+		uint32_t bits;
+		std::memcpy(&bits, &value, 4);
+		writeSingleBits(reg, std::isnan(value) ? FP_CANONICAL_NAN_32 : bits);
+	}
+
+	// Map the instruction rm field (or fcsr.frm when rm == DYN 111) to a host rounding mode. RMM (ties to max
+	// magnitude) has no host equivalent; nearest is the closest and the smoke guest only uses RNE.
+	int hostRoundingMode(uint32_t rmField) const {
+		uint32_t mode = (rmField == 7) ? ((fcsr >> 5) & 7) : rmField;
+		switch (mode) {
+		case 1:
+			return FE_TOWARDZERO; // RTZ
+		case 2:
+			return FE_DOWNWARD; // RDN
+		case 3:
+			return FE_UPWARD; // RUP
+		default:
+			return FE_TONEAREST; // RNE (000) and RMM (100)
+		}
+	}
+	void beginRounded(uint32_t rmField) {
+		std::fesetround(hostRoundingMode(rmField));
+		std::feclearexcept(FE_ALL_EXCEPT);
+	}
+	void endRounded() { // fold the host's raised IEEE flags into fcsr.fflags, then restore the default mode
+		int raised = std::fetestexcept(FE_ALL_EXCEPT);
+		if (raised & FE_INEXACT)
+			fcsr |= 0x01; // NX
+		if (raised & FE_UNDERFLOW)
+			fcsr |= 0x02; // UF
+		if (raised & FE_OVERFLOW)
+			fcsr |= 0x04; // OF
+		if (raised & FE_DIVBYZERO)
+			fcsr |= 0x08; // DZ
+		if (raised & FE_INVALID)
+			fcsr |= 0x10; // NV
+		std::fesetround(FE_TONEAREST);
+	}
+
+	static uint64_t classifyDouble(double value) {
+		uint64_t bits;
+		std::memcpy(&bits, &value, 8);
+		bool sign = (bits >> 63) != 0;
+		uint64_t exp = (bits >> 52) & 0x7ff, frac = bits & 0xfffffffffffffULL;
+		if (exp == 0x7ff)
+			return frac == 0 ? (sign ? (1u << 0) : (1u << 7)) : ((frac >> 51) ? (1u << 9) : (1u << 8));
+		if (exp == 0)
+			return frac == 0 ? (sign ? (1u << 3) : (1u << 4)) : (sign ? (1u << 2) : (1u << 5));
+		return sign ? (1u << 1) : (1u << 6);
+	}
+	static uint64_t classifySingle(uint32_t bits) {
+		bool sign = (bits >> 31) != 0;
+		uint32_t exp = (bits >> 23) & 0xff, frac = bits & 0x7fffff;
+		if (exp == 0xff)
+			return frac == 0 ? (sign ? (1u << 0) : (1u << 7)) : ((frac >> 22) ? (1u << 9) : (1u << 8));
+		if (exp == 0)
+			return frac == 0 ? (sign ? (1u << 3) : (1u << 4)) : (sign ? (1u << 2) : (1u << 5));
+		return sign ? (1u << 1) : (1u << 6);
+	}
+	static bool isSignalingDouble(double value) {
+		if (!std::isnan(value))
+			return false;
+		uint64_t bits;
+		std::memcpy(&bits, &value, 8);
+		return ((bits >> 51) & 1) == 0; // a NaN with the quiet bit clear
+	}
+	static bool isSignalingSingle(uint32_t bits) { return (bits & 0x7fffffff) > 0x7f800000 && ((bits >> 22) & 1) == 0; }
+
+	// minimumNumber / maximumNumber (IEEE 754-2019): one NaN -> the other; both NaN -> canonical; -0 < +0; a
+	// signaling-NaN input sets NV even when the result is a number.
+	double minMaxDouble(double x, double y, bool isMax) {
+		if (isSignalingDouble(x) || isSignalingDouble(y))
+			fcsr |= 0x10;
+		bool xn = std::isnan(x), yn = std::isnan(y);
+		if (xn && yn)
+			return std::numeric_limits<double>::quiet_NaN();
+		if (xn)
+			return y;
+		if (yn)
+			return x;
+		if (x == 0.0 && y == 0.0)
+			return std::signbit(x) ? (isMax ? y : x) : (isMax ? x : y);
+		return isMax ? (x > y ? x : y) : (x < y ? x : y);
+	}
+	float minMaxSingle(float x, float y, bool isMax, uint32_t xBits, uint32_t yBits) {
+		if (isSignalingSingle(xBits) || isSignalingSingle(yBits))
+			fcsr |= 0x10;
+		bool xn = std::isnan(x), yn = std::isnan(y);
+		if (xn && yn)
+			return std::numeric_limits<float>::quiet_NaN();
+		if (xn)
+			return y;
+		if (yn)
+			return x;
+		if (x == 0.0f && y == 0.0f)
+			return std::signbit(x) ? (isMax ? y : x) : (isMax ? x : y);
+		return isMax ? (x > y ? x : y) : (x < y ? x : y);
+	}
+
+	// FCVT float->int: round per rm, then clip out-of-range/NaN to the saturated endpoint and set NV (ISA
+	// table of valid-input domains). The 32-bit results are sign-extended to 64 bits, per FCVT.W[U].*.
+	int64_t convertFloatToInt(double value, uint32_t rmField, bool isUnsigned, bool is64Bit) {
+		if (std::isnan(value)) {
+			fcsr |= 0x10;
+			return isUnsigned ? (int64_t)-1 : (is64Bit ? INT64_MAX : (int64_t)INT32_MAX);
+		}
+		beginRounded(rmField);
+		double rounded = std::nearbyint(value);
+		endRounded();
+		double low = isUnsigned ? 0.0 : (is64Bit ? -9223372036854775808.0 : -2147483648.0);
+		double high = isUnsigned ? (is64Bit ? 18446744073709551616.0 : 4294967296.0)
+		                         : (is64Bit ? 9223372036854775808.0 : 2147483648.0);
+		if (rounded < low) {
+			fcsr |= 0x10;
+			return isUnsigned ? 0 : (is64Bit ? INT64_MIN : (int64_t)(int32_t)INT32_MIN);
+		}
+		if (rounded >= high) {
+			fcsr |= 0x10;
+			return isUnsigned ? (int64_t)-1 : (is64Bit ? INT64_MAX : (int64_t)INT32_MAX);
+		}
+		if (isUnsigned) {
+			uint64_t u = (uint64_t)rounded;
+			return is64Bit ? (int64_t)u : (int64_t)(int32_t)(uint32_t)u;
+		}
+		int64_t s = (int64_t)rounded;
+		return is64Bit ? s : (int64_t)(int32_t)s;
+	}
+
+	// OP-FP (opcode 0x53): all F/D arithmetic, convert, compare, sign-inject, classify and move ops.
+	StepR stepOpFp(uint32_t ins, uint32_t rd, uint32_t f3, uint32_t rs1, uint32_t rs2, uint32_t f7) {
+		uint32_t funct5 = f7 >> 2;
+		bool isDouble = (f7 & 1) != 0; // fmt: 00 single, 01 double
+		switch (funct5) {
+		case 0x00: // FADD
+		case 0x01: // FSUB
+		case 0x02: // FMUL
+		case 0x03: // FDIV
+			beginRounded(f3);
+			if (isDouble) {
+				double x = readDouble(rs1), y = readDouble(rs2);
+				writeDouble(rd, funct5 == 0x00 ? x + y : funct5 == 0x01 ? x - y : funct5 == 0x02 ? x * y : x / y);
+			} else {
+				float x = readSingle(rs1), y = readSingle(rs2);
+				writeSingle(rd, funct5 == 0x00 ? x + y : funct5 == 0x01 ? x - y : funct5 == 0x02 ? x * y : x / y);
+			}
+			endRounded();
+			break;
+		case 0x0b: // FSQRT
+			beginRounded(f3);
+			if (isDouble)
+				writeDouble(rd, std::sqrt(readDouble(rs1)));
+			else
+				writeSingle(rd, std::sqrt(readSingle(rs1)));
+			endRounded();
+			break;
+		case 0x04: // FSGNJ / FSGNJN / FSGNJX: take all but the sign from rs1; no flags, no NaN canonicalization
+			if (isDouble) {
+				uint64_t src = fpr[rs1], sgn = fpr[rs2], mask = 0x8000000000000000ULL;
+				uint64_t sign = f3 == 0 ? (sgn & mask) : f3 == 1 ? (~sgn & mask) : ((src ^ sgn) & mask);
+				fpr[rd] = (src & ~mask) | sign;
+			} else {
+				uint32_t src = readSingleBits(rs1), sgn = readSingleBits(rs2), mask = 0x80000000u;
+				uint32_t sign = f3 == 0 ? (sgn & mask) : f3 == 1 ? (~sgn & mask) : ((src ^ sgn) & mask);
+				writeSingleBits(rd, (src & ~mask) | sign);
+			}
+			break;
+		case 0x05: // FMIN (f3=0) / FMAX (f3=1)
+			if (isDouble)
+				writeDouble(rd, minMaxDouble(readDouble(rs1), readDouble(rs2), f3 == 1));
+			else
+				writeSingle(
+				    rd,
+				    minMaxSingle(readSingle(rs1), readSingle(rs2), f3 == 1, readSingleBits(rs1), readSingleBits(rs2)));
+			break;
+		case 0x08: // FCVT.S.D (fmt=0, narrows, rounds) / FCVT.D.S (fmt=1, widens, exact)
+			beginRounded(f3);
+			if (isDouble)
+				writeDouble(rd, (double)readSingle(rs1));
+			else
+				writeSingle(rd, (float)readDouble(rs1));
+			endRounded();
+			break;
+		case 0x14: { // FEQ (f3=2) / FLT (f3=1) / FLE (f3=0) -> integer rd
+			bool unordered, result;
+			if (isDouble) {
+				double x = readDouble(rs1), y = readDouble(rs2);
+				unordered = std::isnan(x) || std::isnan(y);
+				if (f3 == 2) { // FEQ: quiet compare, NV only on a signaling NaN
+					if (isSignalingDouble(x) || isSignalingDouble(y))
+						fcsr |= 0x10;
+					result = !unordered && x == y;
+				} else { // FLT / FLE: signaling compares, NV on any NaN
+					if (unordered)
+						fcsr |= 0x10;
+					result = !unordered && (f3 == 1 ? x < y : x <= y);
+				}
+			} else {
+				float x = readSingle(rs1), y = readSingle(rs2);
+				unordered = std::isnan(x) || std::isnan(y);
+				if (f3 == 2) {
+					if (isSignalingSingle(readSingleBits(rs1)) || isSignalingSingle(readSingleBits(rs2)))
+						fcsr |= 0x10;
+					result = !unordered && x == y;
+				} else {
+					if (unordered)
+						fcsr |= 0x10;
+					result = !unordered && (f3 == 1 ? x < y : x <= y);
+				}
+			}
+			x[rd] = result ? 1 : 0;
+		} break;
+		case 0x18: { // FCVT.W/WU/L/LU from a float -> integer rd (rs2: bit0 unsigned, bit1 64-bit)
+			double value = isDouble ? readDouble(rs1) : (double)readSingle(rs1);
+			x[rd] = convertFloatToInt(value, f3, (rs2 & 1) != 0, (rs2 & 2) != 0);
+		} break;
+		case 0x1a: { // FCVT.S/D from an integer rs1 (rs2: bit0 unsigned, bit1 64-bit)
+			bool isUnsigned = (rs2 & 1) != 0, is64Bit = (rs2 & 2) != 0;
+			beginRounded(f3);
+			if (isDouble)
+				writeDouble(rd,
+				            is64Bit ? (isUnsigned ? (double)(uint64_t)x[rs1] : (double)(int64_t)x[rs1])
+				                    : (isUnsigned ? (double)(uint32_t)x[rs1] : (double)(int32_t)x[rs1]));
+			else
+				writeSingle(rd,
+				            is64Bit ? (isUnsigned ? (float)(uint64_t)x[rs1] : (float)(int64_t)x[rs1])
+				                    : (isUnsigned ? (float)(uint32_t)x[rs1] : (float)(int32_t)x[rs1]));
+			endRounded();
+		} break;
+		case 0x1c: // FMV.X.W / FMV.X.D (f3=0) or FCLASS (f3=1) -> integer rd
+			if (f3 == 1)
+				x[rd] =
+				    isDouble ? (int64_t)classifyDouble(readDouble(rs1)) : (int64_t)classifySingle(readSingleBits(rs1));
+			else if (isDouble)
+				x[rd] = (int64_t)fpr[rs1]; // FMV.X.D: raw 64 bits
+			else
+				x[rd] = (int64_t)(int32_t)(uint32_t)fpr[rs1]; // FMV.X.W: low 32 bits, sign-extended
+			break;
+		case 0x1e: // FMV.W.X / FMV.D.X: raw move from integer rs1, preserving non-canonical NaN payloads
+			if (isDouble)
+				fpr[rd] = (uint64_t)x[rs1];
+			else
+				writeSingleBits(rd, (uint32_t)x[rs1]);
+			break;
+		default:
+			return HALT;
+		}
+		return OK;
+	}
+
+	StepR step() { // full RV64IMAC base decode (FlowRV 5010/5015) + RV64F/D scalar FP + load/store
+		// RVC (compressed): a 16-bit parcel whenever the low two bits != 0b11. Decode + execute the expansion
+		// (pc += 2); a full 32-bit instruction (low two bits == 0b11) falls through to the base decode below.
+		uint32_t parcel = inArena(pc, 2) ? (uint32_t)memRead(pc, 2) : 0;
+		if ((parcel & 3) != 3)
+			return stepCompressed(parcel);
 		uint32_t ins = fetch(pc);
 		uint32_t op = ins & 0x7f, rd = (ins >> 7) & 0x1f, f3 = (ins >> 12) & 7;
 		uint32_t rs1 = (ins >> 15) & 0x1f, rs2 = (ins >> 20) & 0x1f, f7 = (ins >> 25) & 0x7f;
@@ -326,6 +628,36 @@ struct FlowRVStoreWorkload : TestWorkload {
 			}
 			break;
 		case 0x33:
+			if (f7 == 0x01) { // RV64M: MUL/MULH/MULHSU/MULHU/DIV/DIVU/REM/REMU
+				switch (f3) {
+				case 0: // MUL: low XLEN bits of the product
+					x[rd] = (int64_t)((uint64_t)a * (uint64_t)b);
+					break;
+				case 1: // MULH: high bits, signed * signed
+					x[rd] = (int64_t)(((__int128)a * (__int128)b) >> 64);
+					break;
+				case 2: // MULHSU: high bits, signed rs1 * unsigned rs2
+					x[rd] = (int64_t)(((__int128)a * (__int128)(uint64_t)b) >> 64);
+					break;
+				case 3: // MULHU: high bits, unsigned * unsigned
+					x[rd] =
+					    (int64_t)(uint64_t)(((unsigned __int128)(uint64_t)a * (unsigned __int128)(uint64_t)b) >> 64);
+					break;
+				case 4: // DIV: /0 -> -1; INT_MIN/-1 overflow -> INT_MIN
+					x[rd] = (b == 0) ? -1 : (a == INT64_MIN && b == -1) ? INT64_MIN : a / b;
+					break;
+				case 5: // DIVU: /0 -> all-ones
+					x[rd] = (b == 0) ? (int64_t)UINT64_MAX : (int64_t)((uint64_t)a / (uint64_t)b);
+					break;
+				case 6: // REM: /0 -> dividend; INT_MIN/-1 overflow -> 0
+					x[rd] = (b == 0) ? a : (a == INT64_MIN && b == -1) ? 0 : a % b;
+					break;
+				case 7: // REMU: /0 -> dividend
+					x[rd] = (b == 0) ? a : (int64_t)((uint64_t)a % (uint64_t)b);
+					break;
+				}
+				break;
+			}
 			switch (f3) {
 			case 0:
 				x[rd] = (f7 == 0x20) ? a - b : a + b;
@@ -354,6 +686,28 @@ struct FlowRVStoreWorkload : TestWorkload {
 			}
 			break;
 		case 0x3b:
+			if (f7 == 0x01) { // RV64M word ops: 32-bit result, sign-extended to 64
+				int32_t aw = (int32_t)a, bw = (int32_t)b;
+				uint32_t uaw = (uint32_t)a, ubw = (uint32_t)b;
+				switch (f3) {
+				case 0: // MULW
+					x[rd] = (int32_t)(uaw * ubw);
+					break;
+				case 4: // DIVW: /0 -> -1; INT32_MIN/-1 -> INT32_MIN
+					x[rd] = (bw == 0) ? -1 : (aw == INT32_MIN && bw == -1) ? (int64_t)INT32_MIN : (int32_t)(aw / bw);
+					break;
+				case 5: // DIVUW: /0 -> all-ones (sign-extends to -1)
+					x[rd] = (ubw == 0) ? (int64_t)(int32_t)UINT32_MAX : (int32_t)(uaw / ubw);
+					break;
+				case 6: // REMW: /0 -> dividend; INT32_MIN/-1 -> 0
+					x[rd] = (bw == 0) ? (int64_t)aw : (aw == INT32_MIN && bw == -1) ? 0 : (int32_t)(aw % bw);
+					break;
+				case 7: // REMUW: /0 -> dividend
+					x[rd] = (ubw == 0) ? (int64_t)(int32_t)uaw : (int32_t)(uaw % ubw);
+					break;
+				}
+				break;
+			}
 			switch (f3) {
 			case 0:
 				x[rd] = (int32_t)((f7 == 0x20) ? (uint32_t)a - (uint32_t)b : (uint32_t)a + (uint32_t)b);
@@ -366,10 +720,377 @@ struct FlowRVStoreWorkload : TestWorkload {
 				break;
 			}
 			break;
-		case 0x73:
-			return ECALL;
+		case 0x2f: { // RV64A atomics: rs1 holds the address, rs2 the operand; f3 2=.W (4B,sx) 3=.D (8B)
+			if (f3 != 2 && f3 != 3)
+				return HALT;
+			uint32_t funct5 = f7 >> 2;
+			int w = (f3 == 2) ? 4 : 8;
+			uint64_t ad = (uint64_t)a;
+			if (!inArena(ad, w))
+				return HALT;
+			if (funct5 == 0x02) { // LR: load + record the reservation
+				uint64_t v = memRead(ad, w);
+				x[rd] = (w == 4) ? (int64_t)(int32_t)(uint32_t)v : (int64_t)v;
+				reservedAddr = ad;
+				reservationValid = true;
+			} else if (funct5 == 0x03) { // SC: store iff still reserved, rd=0 success / 1 failure
+				if (reservationValid && reservedAddr == ad) {
+					memWrite(ad, w, (uint64_t)b);
+					x[rd] = 0;
+				} else {
+					x[rd] = 1;
+				}
+				reservationValid = false;
+			} else { // AMO: rd = mem; mem = op(mem, rs2) -- atomic by construction on a single hart
+				uint64_t old = memRead(ad, w);
+				uint64_t res = 0;
+				switch (funct5) {
+				case 0x01: // AMOSWAP
+					res = (uint64_t)b;
+					break;
+				case 0x00: // AMOADD
+					res = old + (uint64_t)b;
+					break;
+				case 0x04: // AMOXOR
+					res = old ^ (uint64_t)b;
+					break;
+				case 0x0c: // AMOAND
+					res = old & (uint64_t)b;
+					break;
+				case 0x08: // AMOOR
+					res = old | (uint64_t)b;
+					break;
+				case 0x10: // AMOMIN (signed)
+				case 0x14: // AMOMAX (signed)
+				case 0x18: // AMOMINU (unsigned)
+				case 0x1c: // AMOMAXU (unsigned)
+					if (w == 4) {
+						int32_t os = (int32_t)old, rs = (int32_t)(uint32_t)b;
+						uint32_t ou = (uint32_t)old, ru = (uint32_t)b;
+						res = (funct5 == 0x10)   ? (uint32_t)((os < rs) ? os : rs)
+						      : (funct5 == 0x14) ? (uint32_t)((os > rs) ? os : rs)
+						      : (funct5 == 0x18) ? ((ou < ru) ? ou : ru)
+						                         : ((ou > ru) ? ou : ru);
+					} else {
+						int64_t os = (int64_t)old, rs = b;
+						uint64_t ou = old, ru = (uint64_t)b;
+						res = (funct5 == 0x10)   ? (uint64_t)((os < rs) ? os : rs)
+						      : (funct5 == 0x14) ? (uint64_t)((os > rs) ? os : rs)
+						      : (funct5 == 0x18) ? ((ou < ru) ? ou : ru)
+						                         : ((ou > ru) ? ou : ru);
+					}
+					break;
+				default:
+					return HALT;
+				}
+				x[rd] = (w == 4) ? (int64_t)(int32_t)(uint32_t)old : (int64_t)old;
+				memWrite(ad, w, res);
+			}
+		} break;
+		case 0x07: { // FP load: FLW (f3=2, NaN-boxed) / FLD (f3=3)
+			uint64_t ad = a + immI;
+			int w = (f3 == 2) ? 4 : 8;
+			if ((f3 != 2 && f3 != 3) || !inArena(ad, w))
+				return HALT;
+			if (w == 4)
+				writeSingleBits(rd, (uint32_t)memRead(ad, 4));
+			else
+				fpr[rd] = memRead(ad, 8);
+		} break;
+		case 0x27: { // FP store: FSW (f3=2, low 32 bits) / FSD (f3=3)
+			uint64_t ad = a + immS;
+			int w = (f3 == 2) ? 4 : 8;
+			if ((f3 != 2 && f3 != 3) || !inArena(ad, w))
+				return HALT;
+			memWrite(ad, w, (w == 4) ? (uint64_t)readSingleBits(rs2) : fpr[rs2]);
+		} break;
+		case 0x43: // FMADD
+		case 0x47: // FMSUB
+		case 0x4b: // FNMSUB
+		case 0x4f: { // FNMADD: R4-type, fmt in bits 26:25, rs3 in bits 31:27, computed as one host fma
+			uint32_t fmt = (ins >> 25) & 3, rs3 = (ins >> 27) & 0x1f;
+			bool negateProduct = (op == 0x4b || op == 0x4f); // FNMSUB / FNMADD negate the product
+			bool negateAddend = (op == 0x47 || op == 0x4f); // FMSUB / FNMADD subtract the addend
+			beginRounded(f3);
+			if (fmt == 1) {
+				double m1 = readDouble(rs1), m2 = readDouble(rs2), ad = readDouble(rs3);
+				writeDouble(rd, std::fma(negateProduct ? -m1 : m1, m2, negateAddend ? -ad : ad));
+			} else {
+				float m1 = readSingle(rs1), m2 = readSingle(rs2), ad = readSingle(rs3);
+				writeSingle(rd, std::fmaf(negateProduct ? -m1 : m1, m2, negateAddend ? -ad : ad));
+			}
+			endRounded();
+		} break;
+		case 0x53: { // OP-FP: all scalar F/D arithmetic, convert, compare, sign-inject, classify and move
+			StepR r = stepOpFp(ins, rd, f3, rs1, rs2, f7);
+			if (r != OK)
+				return r;
+		} break;
+		case 0x73: {
+			if (f3 == 0)
+				return ECALL; // ECALL / EBREAK -> host ABI
+			// Zicsr, modeling only the F/D status registers: fflags (0x001), frm (0x002), fcsr (0x003).
+			uint32_t csr = (ins >> 20) & 0xfff;
+			uint64_t cur;
+			if (csr == 0x001)
+				cur = fcsr & 0x1f;
+			else if (csr == 0x002)
+				cur = (fcsr >> 5) & 7;
+			else if (csr == 0x003)
+				cur = fcsr & 0xff;
+			else
+				return HALT;
+			uint64_t src = (f3 & 4) ? (uint64_t)rs1 : (uint64_t)x[rs1]; // immediate forms carry a 5-bit zimm
+			uint64_t wr = (f3 & 3) == 1 ? src : (f3 & 3) == 2 ? (cur | src) : (cur & ~src);
+			if ((f3 & 3) == 1 || src != 0) { // CSRRS/C with a zero source is a pure read
+				if (csr == 0x001)
+					fcsr = (fcsr & ~0x1fu) | (uint32_t)(wr & 0x1f);
+				else if (csr == 0x002)
+					fcsr = (fcsr & ~0xe0u) | (uint32_t)((wr & 7) << 5);
+				else
+					fcsr = (uint32_t)(wr & 0xff);
+			}
+			if (rd != 0)
+				x[rd] = (int64_t)cur;
+		} break;
 		default:
 			return HALT;
+		}
+		pc = next;
+		x[0] = 0;
+		instrs++;
+		return OK;
+	}
+
+	// RVC (16-bit) decode: expand one compressed parcel and execute it, advancing pc += 2 (jumps/branches set
+	// their own target). Quadrants are bits[1:0]; funct3 is bits[15:13]; x8..x15 are the 3-bit "prime" regs.
+	// This is the RV64 set (C.ADDIW replaces RV32's C.JAL) plus the ext:d[] compressed double load/stores
+	// (C.FLD/C.FSD/C.FLDSP/C.FSDSP); the all-zero parcel and reserved encodings trap.
+	StepR stepCompressed(uint32_t c) {
+		if (c == 0)
+			return HALT; // defined illegal instruction
+		uint64_t next = pc + 2;
+		uint32_t quadrant = c & 3, funct3 = (c >> 13) & 7;
+		uint32_t rdFull = (c >> 7) & 0x1f, rs2Full = (c >> 2) & 0x1f;
+		uint32_t rsPrimeHi = ((c >> 7) & 7) + 8; // rs1'/rd' (bits 9:7) -> x8..x15
+		uint32_t rsPrimeLo = ((c >> 2) & 7) + 8; // rs2'/rd' (bits 4:2) -> x8..x15
+		int32_t imm6 = (int32_t)((c >> 2) & 0x1f) | ((c & 0x1000) ? ~0x1f : 0); // sign-extended CI 6-bit
+		if (quadrant == 0) {
+			switch (funct3) {
+			case 0: { // C.ADDI4SPN: rd' = sp + nonzero scaled immediate
+				uint32_t imm =
+				    (((c >> 11) & 3) << 4) | (((c >> 7) & 0xf) << 6) | (((c >> 6) & 1) << 2) | (((c >> 5) & 1) << 3);
+				if (imm == 0)
+					return HALT; // reserved
+				x[rsPrimeLo] = x[2] + imm;
+			} break;
+			case 1: { // C.FLD (RV64DC): double load into fd', base rs1'
+				uint32_t imm = (((c >> 10) & 7) << 3) | (((c >> 5) & 3) << 6);
+				uint64_t ad = (uint64_t)x[rsPrimeHi] + imm;
+				if (!inArena(ad, 8))
+					return HALT;
+				fpr[rsPrimeLo] = memRead(ad, 8);
+			} break;
+			case 2: { // C.LW
+				uint32_t imm = (((c >> 10) & 7) << 3) | (((c >> 6) & 1) << 2) | (((c >> 5) & 1) << 6);
+				uint64_t ad = (uint64_t)x[rsPrimeHi] + imm;
+				if (!inArena(ad, 4))
+					return HALT;
+				x[rsPrimeLo] = (int64_t)(int32_t)(uint32_t)memRead(ad, 4);
+			} break;
+			case 3: { // C.LD
+				uint32_t imm = (((c >> 10) & 7) << 3) | (((c >> 5) & 3) << 6);
+				uint64_t ad = (uint64_t)x[rsPrimeHi] + imm;
+				if (!inArena(ad, 8))
+					return HALT;
+				x[rsPrimeLo] = (int64_t)memRead(ad, 8);
+			} break;
+			case 5: { // C.FSD (RV64DC): double store from fs2', base rs1'
+				uint32_t imm = (((c >> 10) & 7) << 3) | (((c >> 5) & 3) << 6);
+				uint64_t ad = (uint64_t)x[rsPrimeHi] + imm;
+				if (!inArena(ad, 8))
+					return HALT;
+				memWrite(ad, 8, fpr[rsPrimeLo]);
+			} break;
+			case 6: { // C.SW
+				uint32_t imm = (((c >> 10) & 7) << 3) | (((c >> 6) & 1) << 2) | (((c >> 5) & 1) << 6);
+				uint64_t ad = (uint64_t)x[rsPrimeHi] + imm;
+				if (!inArena(ad, 4))
+					return HALT;
+				memWrite(ad, 4, (uint64_t)x[rsPrimeLo]);
+			} break;
+			case 7: { // C.SD
+				uint32_t imm = (((c >> 10) & 7) << 3) | (((c >> 5) & 3) << 6);
+				uint64_t ad = (uint64_t)x[rsPrimeHi] + imm;
+				if (!inArena(ad, 8))
+					return HALT;
+				memWrite(ad, 8, (uint64_t)x[rsPrimeLo]);
+			} break;
+			default:
+				return HALT; // reserved
+			}
+		} else if (quadrant == 1) {
+			switch (funct3) {
+			case 0: // C.ADDI (rd==0,imm==0 is C.NOP)
+				if (rdFull != 0)
+					x[rdFull] = x[rdFull] + imm6;
+				break;
+			case 1: // C.ADDIW (RV64; replaces RV32 C.JAL)
+				if (rdFull != 0)
+					x[rdFull] = (int32_t)((int32_t)x[rdFull] + imm6);
+				break;
+			case 2: // C.LI
+				if (rdFull != 0)
+					x[rdFull] = imm6;
+				break;
+			case 3: // C.LUI / C.ADDI16SP
+				if (rdFull == 2) { // C.ADDI16SP: sp += nonzero scaled immediate
+					int32_t imm = (((c >> 12) & 1) << 9) | (((c >> 6) & 1) << 4) | (((c >> 5) & 1) << 6) |
+					              (((c >> 3) & 3) << 7) | (((c >> 2) & 1) << 5);
+					if (imm & 0x200)
+						imm |= 0xfffffc00; // sign-extend bit 9
+					x[2] = x[2] + imm;
+				} else if (rdFull != 0) { // C.LUI
+					int32_t imm = (int32_t)(((c >> 2) & 0x1f) << 12);
+					if (c & 0x1000)
+						imm |= 0xfffe0000; // sign-extend bit 17
+					x[rdFull] = imm;
+				}
+				break;
+			case 4: { // MISC-ALU: C.SRLI/C.SRAI/C.ANDI and the register-register group
+				uint32_t sel = (c >> 10) & 3;
+				if (sel == 0) { // C.SRLI (logical, RV64 6-bit shamt)
+					x[rsPrimeHi] = (int64_t)((uint64_t)x[rsPrimeHi] >> ((((c >> 12) & 1) << 5) | ((c >> 2) & 0x1f)));
+				} else if (sel == 1) { // C.SRAI (arithmetic)
+					x[rsPrimeHi] = x[rsPrimeHi] >> ((((c >> 12) & 1) << 5) | ((c >> 2) & 0x1f));
+				} else if (sel == 2) { // C.ANDI
+					x[rsPrimeHi] = x[rsPrimeHi] & imm6;
+				} else { // register-register: bit12 picks the word vs full-width group
+					int64_t rhs = x[rsPrimeLo];
+					if (((c >> 12) & 1) == 0) {
+						switch ((c >> 5) & 3) {
+						case 0: // C.SUB
+							x[rsPrimeHi] = x[rsPrimeHi] - rhs;
+							break;
+						case 1: // C.XOR
+							x[rsPrimeHi] = x[rsPrimeHi] ^ rhs;
+							break;
+						case 2: // C.OR
+							x[rsPrimeHi] = x[rsPrimeHi] | rhs;
+							break;
+						case 3: // C.AND
+							x[rsPrimeHi] = x[rsPrimeHi] & rhs;
+							break;
+						}
+					} else {
+						switch ((c >> 5) & 3) {
+						case 0: // C.SUBW
+							x[rsPrimeHi] = (int32_t)((uint32_t)x[rsPrimeHi] - (uint32_t)rhs);
+							break;
+						case 1: // C.ADDW
+							x[rsPrimeHi] = (int32_t)((uint32_t)x[rsPrimeHi] + (uint32_t)rhs);
+							break;
+						default:
+							return HALT; // reserved
+						}
+					}
+				}
+			} break;
+			case 5: { // C.J
+				int32_t off = (((c >> 12) & 1) << 11) | (((c >> 8) & 1) << 10) | (((c >> 9) & 3) << 8) |
+				              (((c >> 6) & 1) << 7) | (((c >> 7) & 1) << 6) | (((c >> 2) & 1) << 5) |
+				              (((c >> 11) & 1) << 4) | (((c >> 3) & 7) << 1);
+				if (off & 0x800)
+					off |= 0xfffff000; // sign-extend bit 11
+				next = pc + off;
+			} break;
+			case 6: { // C.BEQZ
+				int32_t off = (((c >> 12) & 1) << 8) | (((c >> 10) & 3) << 3) | (((c >> 5) & 3) << 6) |
+				              (((c >> 3) & 3) << 1) | (((c >> 2) & 1) << 5);
+				if (off & 0x100)
+					off |= 0xffffff00; // sign-extend bit 8
+				if (x[rsPrimeHi] == 0)
+					next = pc + off;
+			} break;
+			case 7: { // C.BNEZ
+				int32_t off = (((c >> 12) & 1) << 8) | (((c >> 10) & 3) << 3) | (((c >> 5) & 3) << 6) |
+				              (((c >> 3) & 3) << 1) | (((c >> 2) & 1) << 5);
+				if (off & 0x100)
+					off |= 0xffffff00; // sign-extend bit 8
+				if (x[rsPrimeHi] != 0)
+					next = pc + off;
+			} break;
+			}
+		} else { // quadrant == 2
+			switch (funct3) {
+			case 0: // C.SLLI (RV64 6-bit shamt)
+				if (rdFull != 0)
+					x[rdFull] = (int64_t)((uint64_t)x[rdFull] << ((((c >> 12) & 1) << 5) | ((c >> 2) & 0x1f)));
+				break;
+			case 1: { // C.FLDSP (RV64DC): double load from sp into fd
+				uint32_t imm = (((c >> 12) & 1) << 5) | (((c >> 5) & 3) << 3) | (((c >> 2) & 7) << 6);
+				uint64_t ad = (uint64_t)x[2] + imm;
+				if (!inArena(ad, 8))
+					return HALT;
+				fpr[rdFull] = memRead(ad, 8);
+			} break;
+			case 2: { // C.LWSP
+				uint32_t imm = (((c >> 12) & 1) << 5) | (((c >> 4) & 7) << 2) | (((c >> 2) & 3) << 6);
+				uint64_t ad = (uint64_t)x[2] + imm;
+				if (rdFull == 0 || !inArena(ad, 4))
+					return HALT;
+				x[rdFull] = (int64_t)(int32_t)(uint32_t)memRead(ad, 4);
+			} break;
+			case 3: { // C.LDSP
+				uint32_t imm = (((c >> 12) & 1) << 5) | (((c >> 5) & 3) << 3) | (((c >> 2) & 7) << 6);
+				uint64_t ad = (uint64_t)x[2] + imm;
+				if (rdFull == 0 || !inArena(ad, 8))
+					return HALT;
+				x[rdFull] = (int64_t)memRead(ad, 8);
+			} break;
+			case 4: // C.JR / C.MV / C.EBREAK / C.JALR / C.ADD
+				if (((c >> 12) & 1) == 0) {
+					if (rs2Full == 0) { // C.JR
+						if (rdFull == 0)
+							return HALT; // reserved
+						next = (uint64_t)x[rdFull] & ~1ULL;
+					} else if (rdFull != 0) { // C.MV
+						x[rdFull] = x[rs2Full];
+					}
+				} else {
+					if (rdFull == 0 && rs2Full == 0)
+						return HALT; // C.EBREAK -> trap
+					if (rs2Full == 0) { // C.JALR
+						uint64_t t = (uint64_t)x[rdFull] & ~1ULL;
+						x[1] = (int64_t)(pc + 2);
+						next = t;
+					} else if (rdFull != 0) { // C.ADD
+						x[rdFull] = x[rdFull] + x[rs2Full];
+					}
+				}
+				break;
+			case 5: { // C.FSDSP (RV64DC): double store to sp from fs2
+				uint32_t imm = (((c >> 10) & 7) << 3) | (((c >> 7) & 7) << 6);
+				uint64_t ad = (uint64_t)x[2] + imm;
+				if (!inArena(ad, 8))
+					return HALT;
+				memWrite(ad, 8, fpr[rs2Full]);
+			} break;
+			case 6: { // C.SWSP
+				uint32_t imm = (((c >> 9) & 0xf) << 2) | (((c >> 7) & 3) << 6);
+				uint64_t ad = (uint64_t)x[2] + imm;
+				if (!inArena(ad, 4))
+					return HALT;
+				memWrite(ad, 4, (uint64_t)x[rs2Full]);
+			} break;
+			case 7: { // C.SDSP
+				uint32_t imm = (((c >> 10) & 7) << 3) | (((c >> 7) & 7) << 6);
+				uint64_t ad = (uint64_t)x[2] + imm;
+				if (!inArena(ad, 8))
+					return HALT;
+				memWrite(ad, 8, (uint64_t)x[rs2Full]);
+			} break;
+			}
 		}
 		pc = next;
 		x[0] = 0;
