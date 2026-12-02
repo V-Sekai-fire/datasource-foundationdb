@@ -21,6 +21,9 @@ file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/workloads)
 
 add_flow_target(EXECUTABLE NAME fdbserver SRCS ${FDBSERVER_SRCS})
 
+# spike 5014: the HidamaWt workload drives fz_quic (WebTransport/HTTP-3) + the REBAC commit in-sim.
+target_link_libraries(fdbserver PUBLIC fz_quic fz_ca)
+
 target_include_directories(fdbserver PRIVATE
   ${CMAKE_SOURCE_DIR}/bindings/c
   ${CMAKE_BINARY_DIR}/bindings/c

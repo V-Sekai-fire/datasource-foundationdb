@@ -1,0 +1,21 @@
+# The netphys RISC-V guest is cross-compiled for rv64i (freestanding, no libc, no startfiles) by
+# netphys_guest_build.sh — NOT the host target. It is not a CMake target, so it has no
+# compile_commands.json entry and clangd falls back to the host (x86-64) target, under which the
+# a0..a7 RISC-V ABI register names in the ECALL shim read as "unknown register". This block gives
+# clangd the guest's real cross-compile flags for that one file. Scoped by PathMatch, so the host
+# C++ workloads (HidamaWt/FlowRVStore/etc.) are untouched and keep their compile_commands flags.
+If:
+  PathMatch: .*/netphys_authority_guest\.c
+CompileFlags:
+  Compiler: clang
+  Add:
+    - --target=riscv64
+    - -march=rv64i
+    - -mabi=lp64
+    - -ffreestanding
+    - -fno-builtin
+    - -nostdlib
+  Remove:
+    - --target=*
+    - -march=*
+    - -mabi=*

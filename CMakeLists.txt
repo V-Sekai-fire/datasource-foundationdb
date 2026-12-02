@@ -184,6 +184,7 @@ endif()
 include(CompileBoost)
 include(GetMsgpack)
 add_subdirectory(contrib)
+add_subdirectory(contrib/fz)  # spike 5014: fz WebTransport/QUIC libs for the HidamaWt in-sim workload
 add_subdirectory(flow)
 option(FLOWQUIC "Build flowquic: picoquic driven by Net2, the HTTP/3 echo test" OFF)
 if(FLOWQUIC)
