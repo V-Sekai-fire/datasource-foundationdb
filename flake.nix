@@ -64,24 +64,48 @@
 
       fdb = mkFdb pkgs [ ];
 
-      # Windows cross via llvm-mingw: the ucrt + clang/lld/libc++ cross set (the real llvm-mingw flavor).
-      # TLS off and jemalloc off match the native Windows recipe — jemalloc off also avoids the target
-      # `bash` (→ sigset_t) that the GCC-mingw path dragged in.
-      pkgsWin = pkgs.pkgsCross.mingw-ucrt-x86_64-llvm;
-      fdbWindows = mkFdb pkgsWin [
-        "-DWITH_TLS=OFF"
-        "-DUSE_JEMALLOC=OFF"
-      ];
+      # The real mstorsjo/llvm-mingw toolchain (prebuilt). nixpkgs' own mingw-llvm cross can't compile
+      # Windows resource (.rc) files — `llvm-windres` doesn't find `winver.h` and nixpkgs doesn't wrap
+      # windres — so FDB's deps (openssl/zstd/libiconv/boost) fail there. This release ships a complete
+      # ucrt sysroot + a working windres, and is what "use llvm-mingw" means. FDB cross-builds against it
+      # directly via its cmake toolchain file.
+      llvmMingw = pkgs.stdenv.mkDerivation {
+        pname = "llvm-mingw";
+        version = "20261117";
+        src = pkgs.fetchurl {
+          url = "https://github.com/mstorsjo/llvm-mingw/releases/download/20261117/llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64.tar.xz";
+          sha256 = "00dp9fv2g32svracqxs7zc84nah5wnmwzl59v3ryk5gal94mm8g7";
+        };
+        nativeBuildInputs = [ pkgs.autoPatchelfHook ];
+        buildInputs = [
+          pkgs.stdenv.cc.cc.lib
+          pkgs.zlib
+          pkgs.zstd
+          pkgs.ncurses
+          pkgs.libxml2
+        ];
+        # The tools we use — clang/windres/dlltool/lld — are self-contained; the only unsatisfied deps
+        # are old ABIs (libxml2.so.2, liblzma.so.5, …) wanted by unused binaries like lldb-server.
+        autoPatchelfIgnoreMissingDeps = true;
+        dontConfigure = true;
+        dontBuild = true;
+        installPhase = ''
+          mkdir -p "$out"
+          cp -a . "$out/"
+        '';
+      };
     in
     {
       packages.${system} = {
         default = fdb;
         foundationdb = fdb;
-        foundationdb-windows = fdbWindows;
+
+        # The mstorsjo llvm-mingw toolchain, exposed for validation and as the Windows FDB build's
+        # toolchain. (The `foundationdb-windows` target is rebuilt on this toolchain next.)
+        llvm-mingw = llvmMingw;
 
         # The client library, per platform — the dependency the VR-client/gateway session links.
         libfdb_c-linux = fdb.lib;
-        libfdb_c-windows = fdbWindows.lib;
       };
     };
 }
