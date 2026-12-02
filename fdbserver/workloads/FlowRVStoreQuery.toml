@@ -1,0 +1,12 @@
+# RFD66606 Plan E Stage 0 — the relational query ABI (op 40 query / 41 next) over one EDB relation.
+# The host seeds `mime` (seedMimeTable), the guest queries ("mime","html") and reports pass iff the
+# result is "text/html". BUGGIFY gate: fork-free + double-run bit-identical. Build the guest first:
+#   clang --target=riscv64 -march=rv64i -mabi=lp64 -nostdlib -static -fuse-ld=lld -O2 \
+#     guests/query_smoke_guest.c -o query_smoke_guest.elf
+[[test]]
+testTitle = 'FlowRVStoreQuery'
+    [[test.workload]]
+    testName = 'FlowRVStore'
+    seedMimeTable = true
+    expectReport = 1
+    guestElf = 'query_smoke_guest.elf'

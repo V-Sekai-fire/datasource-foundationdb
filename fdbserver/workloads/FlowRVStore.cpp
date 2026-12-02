@@ -32,9 +32,18 @@ struct FlowRVStoreWorkload : TestWorkload {
 	// txn, so they survive a tr.onError() retry on a transient read/commit. nullopt value = clear.
 	std::vector<std::pair<Key, Optional<Value>>> pending;
 
+	// Plan E Stage 0: the relational query ABI (op 40 query / 41 next). A host-side, key-ordered result
+	// cursor — the engine's lower shim owns key encoding, so the guest names a relation + arg as raw bytes
+	// and never builds keys. Stage 0 resolves the single EDB relation `mime`; Stage 1 replaces doQuery with
+	// a rules-as-data evaluator (RelEngine). std::vector (not a hash map) keeps iteration deterministic.
+	std::vector<Value> queryResults;
+	size_t queryCursor = 0;
+	bool seedMimeTable = false;
+
 	FlowRVStoreWorkload(WorkloadContext const& wcx) : TestWorkload(wcx) {
 		prefix = "flowrv/"_sr;
 		expectReport = getOption(options, "expectReport"_sr, (int64_t)376);
+		seedMimeTable = getOption(options, "seedMimeTable"_sr, false);
 		std::string guestElf = getOption(options, "guestElf"_sr, ""_sr).toString();
 		if (!guestElf.empty() && loadElf(guestElf)) {
 			TraceEvent("FlowRVStoreGuestLoaded").detail("Path", guestElf).detail("Entry", entry)
@@ -124,6 +133,20 @@ struct FlowRVStoreWorkload : TestWorkload {
 		return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
 	}
 
+	// FDB tuple encoding of a 2-element string tuple ("rel", arg) — the relational engine owns key
+	// encoding (the guest passes raw bytes, never builds keys). String element: 0x02, bytes (0x00 escaped
+	// as 0x00 0xff), 0x00 terminator. Matches the peer's libfdb_c TupleCodec for the agreed keyspaces.
+	static Key tuple2(StringRef rel, StringRef arg) {
+		std::string s;
+		auto enc = [&](StringRef e) {
+			s.push_back('\x02');
+			for (int i = 0; i < e.size(); i++) { s.push_back((char)e[i]); if (e[i] == 0) s.push_back('\xff'); }
+			s.push_back('\x00');
+		};
+		enc(rel); enc(arg);
+		return Key(StringRef(s));
+	}
+
 	enum StepR { OK, ECALL, HALT };
 	StepR step() { // full RV64I base decode (FlowRV 5010) + load/store against the arena; ECALL handed up
 		uint32_t ins = fetch(pc);
@@ -173,6 +196,26 @@ struct FlowRVStoreWorkload : TestWorkload {
 	Future<Void> start(Database const& cx) override { if (clientId != 0) return Void(); return _run(this, cx); }
 	Future<bool> check(Database const& cx) override { (void)cx; return clientId != 0 ? true : verified; }
 	void getMetrics(std::vector<PerfMetric>& m) override {}
+
+	// Plan E Stage 0: resolve a relational query into the host-side result cursor (op 40). The guest names
+	// the relation + bound arg as raw bytes; the engine owns the key. Stage 0 knows one relation, `mime`
+	// (ext -> content-type), a single tracked FDB read. Stage 1 replaces this body with RelEngine
+	// evaluating rules-as-data. Results are appended in key order; op 41 drains them.
+	static Future<Void> doQuery(FlowRVStoreWorkload* self, Transaction* tr, Key rel, Key arg) {
+		self->queryResults.clear();
+		self->queryCursor = 0;
+		if (rel == "mime"_sr) {
+			Optional<Value> v;
+			while (true) {
+				Error err;
+				try { v = co_await tr->get(tuple2("mime"_sr, arg)); break; }
+				catch (Error& e) { if (e.code() == error_code_actor_cancelled) throw; err = e; }
+				co_await tr->onError(err);
+			}
+			if (v.present()) self->queryResults.push_back(v.get());
+		}
+		co_return;
+	}
 
 	static Future<Void> doByteGet(FlowRVStoreWorkload* self, Transaction* tr, Key k, uint64_t outPtr, uint64_t outCap) {
 		Optional<Value> v;
@@ -239,6 +282,20 @@ struct FlowRVStoreWorkload : TestWorkload {
 		for (int i = 0; i < 32; i++) self->x[i] = 0;
 		self->pc = self->entry;
 		self->x[2] = (int64_t)(self->memBase + self->mem.size() - 16); // sp at the 16-aligned arena top
+		if (self->seedMimeTable) { // Plan E Stage-0 EDB fixture for the `mime` relation (test-only)
+			Transaction st(cx);
+			while (true) {
+				Error err;
+				try {
+					st.set(tuple2("mime"_sr, "html"_sr), "text/html"_sr);
+					st.set(tuple2("mime"_sr, "css"_sr), "text/css"_sr);
+					st.set(tuple2("mime"_sr, "mjs"_sr), "application/javascript"_sr);
+					co_await st.commit();
+					break;
+				} catch (Error& e) { err = e; }
+				co_await st.onError(err);
+			}
+		}
 		Transaction tr(cx);
 		while (true) {
 			StepR r = self->step();
@@ -263,6 +320,17 @@ struct FlowRVStoreWorkload : TestWorkload {
 					co_await doByteGet(self, &tr, self->arenaBytes(a0, a1), a2, a3);
 				} else if (opn == 32) {                       // REFEREE guarded commit: a0,a1 authKey; a2 writer; a3 mode(0 claim/1 keep/2 release)
 					co_await doGuardedCommit(self, &tr, cx, self->arenaBytes(a0, a1), (uint32_t)a2, a3);
+				} else if (opn == 40) {                       // query: a0,a1 relation name; a2,a3 bound arg -> fills the result cursor
+					co_await doQuery(self, &tr, self->arenaBytes(a0, a1), self->arenaBytes(a2, a3));
+				} else if (opn == 41) {                       // next: a0 outPtr, a1 outCap -> len of next result, or -1 when drained
+					if (self->queryCursor < self->queryResults.size()) {
+						const Value& rv = self->queryResults[self->queryCursor++];
+						uint64_t n = std::min<uint64_t>(rv.size(), a1);
+						if (self->inArena(a0, n)) std::copy(rv.begin(), rv.begin() + n, self->mem.begin() + (a0 - self->memBase));
+						self->x[10] = (int64_t)rv.size();
+					} else {
+						self->x[10] = (int64_t)-1;
+					}
 				} else if (opn == 1) {                        // report
 					self->report = a0;
 				} else if (opn == 93) {                       // exit
