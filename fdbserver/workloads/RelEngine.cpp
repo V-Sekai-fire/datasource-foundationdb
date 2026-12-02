@@ -310,7 +310,8 @@ static Future<Void> continueBody(Transaction* transaction,
 	for (Term const& argument : literal.arguments)
 		subPattern.push_back(resolveTerm(argument, bindings));
 	std::vector<std::vector<Value>> subSolutions;
-	co_await evaluateGoal(transaction, StringRef(literal.predicate), subPattern, subSolutions, fuelRemaining, depth - 1);
+	co_await evaluateGoal(
+	    transaction, StringRef(literal.predicate), subPattern, subSolutions, fuelRemaining, depth - 1);
 	for (std::vector<Value> const& subSolution : subSolutions) {
 		if (subSolution.size() != literal.arguments.size())
 			continue;
