@@ -11,6 +11,10 @@ packaging/msi/FDBInstaller.msi
 build/
 cmake-build-*/
 
+# Nix: `nix build` result symlinks (the incremental build/ dir is covered above)
+/result
+/result-*
+
 # Generated source, build, and packaging files
 *.g.cpp
 *.g.h
