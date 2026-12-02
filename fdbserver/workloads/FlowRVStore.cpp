@@ -40,11 +40,13 @@ struct FlowRVStoreWorkload : TestWorkload {
 	std::vector<Value> queryResults;
 	size_t queryCursor = 0;
 	bool seedMimeTable = false;
+	bool seedRebacGraph = false;
 
 	FlowRVStoreWorkload(WorkloadContext const& wcx) : TestWorkload(wcx) {
 		prefix = "flowrv/"_sr;
 		expectReport = getOption(options, "expectReport"_sr, (int64_t)376);
 		seedMimeTable = getOption(options, "seedMimeTable"_sr, false);
+		seedRebacGraph = getOption(options, "seedRebacGraph"_sr, false);
 		std::string guestElf = getOption(options, "guestElf"_sr, ""_sr).toString();
 		if (!guestElf.empty() && loadElf(guestElf)) {
 			TraceEvent("FlowRVStoreGuestLoaded")
@@ -183,6 +185,27 @@ struct FlowRVStoreWorkload : TestWorkload {
 		appendVariableLiteral(rule, "ctype", { 0, 1 }); // head
 		appendVariableLiteral(rule, "ext_of", { 0, 2 }); // body 0
 		appendVariableLiteral(rule, "mime", { 2, 1 }); // body 1
+		return Value(StringRef(rule));
+	}
+	// Serialize  member(U0,G1) :- member(U0,G2), subgroup(G2,G1)  — recursive transitive membership, the
+	// REBAC tuple-to-userset join, as DATA (spike 5021 fixture). Terminates on a cyclic subgroup graph by
+	// the engine's depth bound.
+	static Value memberTransitiveRuleBytes() {
+		std::string rule;
+		rule.push_back('\x02'); // bodyCount = 2
+		appendVariableLiteral(rule, "member", { 0, 1 }); // head   member(U,G)
+		appendVariableLiteral(rule, "member", { 0, 2 }); // body 0 member(U,G2)
+		appendVariableLiteral(rule, "subgroup", { 2, 1 }); // body 1 subgroup(G2,G)
+		return Value(StringRef(rule));
+	}
+	// Serialize  can_read(U0,O1) :- member(U0,G2), grant(G2,O1)  — object access through a group grant, as
+	// DATA. Body is member-first so the bound subject drives the join (the goal-directed evaluation order).
+	static Value canReadRuleBytes() {
+		std::string rule;
+		rule.push_back('\x02'); // bodyCount = 2
+		appendVariableLiteral(rule, "can_read", { 0, 1 }); // head   can_read(U,O)
+		appendVariableLiteral(rule, "member", { 0, 2 }); // body 0 member(U,G)
+		appendVariableLiteral(rule, "grant", { 2, 1 }); // body 1 grant(G,O)
 		return Value(StringRef(rule));
 	}
 
@@ -483,15 +506,40 @@ struct FlowRVStoreWorkload : TestWorkload {
 			self->x[i] = 0;
 		self->pc = self->entry;
 		self->x[2] = (int64_t)(self->memBase + self->mem.size() - 16); // sp at the 16-aligned arena top
-		if (self->seedMimeTable) { // Plan E test fixture: `mime` EDB facts + the `ctype` IDB rule, as data
+		if (self->seedMimeTable || self->seedRebacGraph) { // Plan E / spike 5021 fixtures: rules + facts as data
 			Transaction st(cx);
 			while (true) {
 				Error err;
 				try {
-					st.set(encodeTuple({ "edb"_sr, "mime"_sr, "html"_sr }), "text/html"_sr);
-					st.set(encodeTuple({ "edb"_sr, "mime"_sr, "css"_sr }), "text/css"_sr);
-					st.set(encodeTuple({ "edb"_sr, "mime"_sr, "mjs"_sr }), "application/javascript"_sr);
-					st.set(encodeTuple({ "rule"_sr, "ctype"_sr, "0"_sr }), contentTypeRuleBytes());
+					if (self->seedMimeTable) {
+						// `mime` EDB facts (multi-valued tuple keys) + the `ctype` IDB rule.
+						st.set(encodeTuple({ "edb"_sr, "mime"_sr, "html"_sr, "text/html"_sr }), ""_sr);
+						st.set(encodeTuple({ "edb"_sr, "mime"_sr, "css"_sr, "text/css"_sr }), ""_sr);
+						st.set(encodeTuple({ "edb"_sr, "mime"_sr, "mjs"_sr, "application/javascript"_sr }), ""_sr);
+						st.set(encodeTuple({ "rule"_sr, "ctype"_sr, "0"_sr }), contentTypeRuleBytes());
+					}
+					if (self->seedRebacGraph) {
+						// REBAC graph as data. Each binary fact has a forward ("edb") and reverse ("edbr")
+						// index. Membership: alice in admins, carol in guests (base facts).
+						st.set(encodeTuple({ "edb"_sr, "member"_sr, "alice"_sr, "admins"_sr }), ""_sr);
+						st.set(encodeTuple({ "edbr"_sr, "member"_sr, "admins"_sr, "alice"_sr }), ""_sr);
+						st.set(encodeTuple({ "edb"_sr, "member"_sr, "carol"_sr, "guests"_sr }), ""_sr);
+						st.set(encodeTuple({ "edbr"_sr, "member"_sr, "guests"_sr, "carol"_sr }), ""_sr);
+						// Subgroup chain admins -> staff -> everyone, plus a back edge everyone -> admins that
+						// makes the graph CYCLIC: the recursion must still terminate (the depth-bound canary).
+						st.set(encodeTuple({ "edb"_sr, "subgroup"_sr, "admins"_sr, "staff"_sr }), ""_sr);
+						st.set(encodeTuple({ "edbr"_sr, "subgroup"_sr, "staff"_sr, "admins"_sr }), ""_sr);
+						st.set(encodeTuple({ "edb"_sr, "subgroup"_sr, "staff"_sr, "everyone"_sr }), ""_sr);
+						st.set(encodeTuple({ "edbr"_sr, "subgroup"_sr, "everyone"_sr, "staff"_sr }), ""_sr);
+						st.set(encodeTuple({ "edb"_sr, "subgroup"_sr, "everyone"_sr, "admins"_sr }), ""_sr);
+						st.set(encodeTuple({ "edbr"_sr, "subgroup"_sr, "admins"_sr, "everyone"_sr }), ""_sr);
+						// Grant: everyone may read /secret.
+						st.set(encodeTuple({ "edb"_sr, "grant"_sr, "everyone"_sr, "/secret"_sr }), ""_sr);
+						st.set(encodeTuple({ "edbr"_sr, "grant"_sr, "/secret"_sr, "everyone"_sr }), ""_sr);
+						// The recursive membership rule and the object-access rule, as data.
+						st.set(encodeTuple({ "rule"_sr, "member"_sr, "0"_sr }), memberTransitiveRuleBytes());
+						st.set(encodeTuple({ "rule"_sr, "can_read"_sr, "0"_sr }), canReadRuleBytes());
+					}
 					co_await st.commit();
 					break;
 				} catch (Error& e) {
@@ -513,11 +561,34 @@ struct FlowRVStoreWorkload : TestWorkload {
 				uint64_t a2 = (uint64_t)self->x[12], a3 = (uint64_t)self->x[13];
 				if (opn == 20) { // set
 					tr.set(self->keyFor(a0), valFor(a1));
-				} else if (opn == 21) { // commit  (async -> co_await)
-					co_await tr.commit();
+				} else if (opn == 21) { // commit  (async -> co_await; transient retried via onError)
+					while (true) {
+						Error err;
+						try {
+							co_await tr.commit();
+							break;
+						} catch (Error& e) {
+							if (e.code() == error_code_actor_cancelled)
+								throw;
+							err = e; // co_await forbidden in a catch handler (C++20) -> onError after
+						}
+						co_await tr.onError(err);
+					}
 					tr = Transaction(cx); // fresh read version sees the commit
-				} else if (opn == 22) { // get     (async -> co_await)
-					Optional<Value> v = co_await tr.get(self->keyFor(a0));
+				} else if (opn == 22) { // get     (async -> co_await; transient retried via onError)
+					Optional<Value> v;
+					while (true) {
+						Error err;
+						try {
+							v = co_await tr.get(self->keyFor(a0));
+							break;
+						} catch (Error& e) {
+							if (e.code() == error_code_actor_cancelled)
+								throw;
+							err = e; // co_await forbidden in a catch handler (C++20) -> onError after
+						}
+						co_await tr.onError(err);
+					}
 					self->x[10] = v.present() ? (int64_t)strtoull(v.get().toString().c_str(), nullptr, 10) : 0;
 				} else if (opn == 30) { // byte set/clear (NON-authority) -> host pending buffer: a0,a1 key; a2,a3 val
 					                    // (a3==0 clears)
@@ -532,7 +603,19 @@ struct FlowRVStoreWorkload : TestWorkload {
 				           32) { // REFEREE guarded commit: a0,a1 authKey; a2 writer; a3 mode(0 claim/1 keep/2 release)
 					co_await doGuardedCommit(self, &tr, cx, self->arenaBytes(a0, a1), (uint32_t)a2, a3);
 				} else if (opn == 40) { // query: a0,a1 relation name; a2,a3 bound arg -> fills the result cursor
-					co_await resolveQuery(self, &tr, self->arenaBytes(a0, a1), self->arenaBytes(a2, a3));
+					// resolveQuery clears the cursor on entry, so a transient replays it cleanly via onError
+					while (true) {
+						Error err;
+						try {
+							co_await resolveQuery(self, &tr, self->arenaBytes(a0, a1), self->arenaBytes(a2, a3));
+							break;
+						} catch (Error& e) {
+							if (e.code() == error_code_actor_cancelled)
+								throw;
+							err = e; // co_await forbidden in a catch handler (C++20) -> onError after
+						}
+						co_await tr.onError(err);
+					}
 				} else if (opn == 41) { // next: a0 outPtr, a1 outCap -> len of next result, or -1 when drained
 					if (self->queryCursor < self->queryResults.size()) {
 						const Value& rv = self->queryResults[self->queryCursor++];

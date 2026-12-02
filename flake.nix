@@ -121,12 +121,28 @@
 
         dontStrip = false;
       };
+
+      # The simulation server: the same from-scratch 8.0 derivation, but built to the `fdbserver` binary
+      # (which compiles the FlowRVStore/RelEngine/HidamaWt/fz workloads) so the BUGGIFY determinism gate
+      # can run `fdbserver -r simulation -b on`. ROCKSDB stays off — simulation uses the memory/ssd
+      # engines, not rocksdb — so this avoids the heavy rocksdb ExternalProject.
+      fdbserverDrv = fdb.overrideAttrs (old: {
+        pname = "foundationdb-vsekai-fdbserver";
+        ninjaFlags = [ "fdbserver" ];
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out/bin"
+          cp "$(find . -name fdbserver -type f -executable | head -1)" "$out/bin/fdbserver"
+          runHook postInstall
+        '';
+      });
     in
     {
       packages.${system} = {
         default = fdb;
         foundationdb = fdb;
         libfdb_c = fdb;
+        fdbserver = fdbserverDrv;
       };
     };
 }
