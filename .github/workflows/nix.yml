@@ -1,0 +1,89 @@
+name: nix flake
+
+# On PRs and pushes, only EVALUATE the flake — `nix flake metadata` + `nix build --dry-run` resolve the
+# whole derivation graph (catching a broken flake, a renamed nixpkgs attr, bad overrides) in seconds,
+# without compiling. The full `nix build` of the FoundationDB fork runs ONLY on a release (or manual
+# dispatch): a full FDB compile is slow and must not gate every PR. The release build signs its result
+# and copies it to the hidama-fdb nix binary cache (a Tigris S3 bucket; see contrib/nix-cache), and the
+# flake's substituter pulls it on later runs, so a store path built once is reused for the same
+# derivation hash.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, nix-flake-ci]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  flake:
+    name: flake eval (metadata + dry-run)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          # check the PR's head, not the virtual merge commit
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Install Nix (flakes enabled)
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Flake structure + inputs resolve
+        run: nix flake metadata
+
+      - name: Resolve the FoundationDB build graph (eval + deps, no compile)
+        run: nix build '.#default' --dry-run
+
+  build:
+    name: full build (release only)
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    # Job-level so the per-step `if` can test them; empty until the owner sets the Actions secrets.
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      NIX_CACHE_SIGNING_KEY: ${{ secrets.NIX_CACHE_SIGNING_KEY }}
+      NIX_CACHE_SUBSTITUTER: "s3://hidama-fdb?endpoint=https://fly.storage.tigris.dev&region=auto"
+    steps:
+      - name: Free disk space (FoundationDB's build tree is large)
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          large-packages: false
+
+      - name: Checkout code
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+
+      - name: Install Nix (flakes enabled)
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Run-to-run Nix store cache
+        uses: DeterminateSystems/magic-nix-cache-action@main
+
+      # Build. The flake's nixConfig offers the Tigris substituter, so if this derivation hash was
+      # already pushed by an earlier run or a dev box, nix fetches the store path instead of
+      # recompiling. --accept-flake-config lets CI honour the in-flake substituter + public key.
+      - name: Build the FoundationDB fork
+        run: nix build '.#default' --print-build-logs --accept-flake-config
+
+      # Sign the result with the cache key, then copy it (and its closure) to the Tigris bucket so the
+      # next run / another box reuses it. All three secrets must be set; the step skips cleanly if any
+      # is missing, so the build still works (just without repopulating the cache) before they are set.
+      - name: Sign and push the build result to the Tigris nix cache
+        if: ${{ success() && env.AWS_ACCESS_KEY_ID != '' && env.AWS_SECRET_ACCESS_KEY != '' && env.NIX_CACHE_SIGNING_KEY != '' }}
+        run: |
+          KEYFILE="$(mktemp)"
+          printf '%s' "$NIX_CACHE_SIGNING_KEY" > "$KEYFILE"
+          nix store sign -k "$KEYFILE" -r ./result
+          nix copy --to "$NIX_CACHE_SUBSTITUTER" ./result
+          rm -f "$KEYFILE"
