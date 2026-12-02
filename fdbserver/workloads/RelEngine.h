@@ -6,13 +6,16 @@
  * evaluation is bit-identical under Sim2/BUGGIFY. This is the fixed, generic engine — rules are data, so
  * new "methods" (web_serve, rebac_apply, content_type) are stored rules, never new engine code.
  *
- * Stage 1 scope: conjunctive rules (head :- lit1, lit2, ...) over functional binary EDB relations plus
- * the `ext_of` builtin — enough to evaluate `content_type` as a stored 2-literal rule. The term/rule
- * model and the solver generalize to web_serve/rebac_apply in later stages.
+ * Scope: conjunctive rules (head :- lit1, lit2, ...) with SAFE RECURSION under a depth-bounded least
+ * fixpoint, over multi-valued binary EDB relations, plus the `ext_of` builtin. A predicate may be both
+ * EDB and IDB (a REBAC relation has base facts and a recursive rule), so facts and rules are unioned. The
+ * depth bound terminates recursion on cyclic data — enough to evaluate `content_type` as a stored rule
+ * and a REBAC `check` as the recursive tuple-to-userset join `member`/`can_read`.
  *
  * Keyspaces (FDB string tuples; the engine owns key encoding):
- *   ("edb", <relation>, <arg0>)  -> <arg1>     a functional binary EDB fact (e.g. mime: ext -> type)
- *   ("rule", <headPred>, <id>)   -> <serialized Rule>   an IDB rule (see RelEngine.cpp for the format)
+ *   ("edb",  <relation>, <arg0>, <arg1>) -> ""   a binary EDB fact, multi-valued, enumerable by arg0
+ *   ("edbr", <relation>, <arg1>, <arg0>) -> ""   its reverse index, enumerable by arg1 (Zanzibar-style)
+ *   ("rule", <headPred>, <id>)           -> <serialized Rule>   an IDB rule (format in RelEngine.cpp)
  */
 #ifndef FDBSERVER_RELENGINE_H
 #define FDBSERVER_RELENGINE_H
