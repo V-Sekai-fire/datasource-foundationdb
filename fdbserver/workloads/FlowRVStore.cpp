@@ -561,11 +561,34 @@ struct FlowRVStoreWorkload : TestWorkload {
 				uint64_t a2 = (uint64_t)self->x[12], a3 = (uint64_t)self->x[13];
 				if (opn == 20) { // set
 					tr.set(self->keyFor(a0), valFor(a1));
-				} else if (opn == 21) { // commit  (async -> co_await)
-					co_await tr.commit();
+				} else if (opn == 21) { // commit  (async -> co_await; transient retried via onError)
+					while (true) {
+						Error err;
+						try {
+							co_await tr.commit();
+							break;
+						} catch (Error& e) {
+							if (e.code() == error_code_actor_cancelled)
+								throw;
+							err = e; // co_await forbidden in a catch handler (C++20) -> onError after
+						}
+						co_await tr.onError(err);
+					}
 					tr = Transaction(cx); // fresh read version sees the commit
-				} else if (opn == 22) { // get     (async -> co_await)
-					Optional<Value> v = co_await tr.get(self->keyFor(a0));
+				} else if (opn == 22) { // get     (async -> co_await; transient retried via onError)
+					Optional<Value> v;
+					while (true) {
+						Error err;
+						try {
+							v = co_await tr.get(self->keyFor(a0));
+							break;
+						} catch (Error& e) {
+							if (e.code() == error_code_actor_cancelled)
+								throw;
+							err = e; // co_await forbidden in a catch handler (C++20) -> onError after
+						}
+						co_await tr.onError(err);
+					}
 					self->x[10] = v.present() ? (int64_t)strtoull(v.get().toString().c_str(), nullptr, 10) : 0;
 				} else if (opn == 30) { // byte set/clear (NON-authority) -> host pending buffer: a0,a1 key; a2,a3 val
 					                    // (a3==0 clears)
@@ -580,7 +603,19 @@ struct FlowRVStoreWorkload : TestWorkload {
 				           32) { // REFEREE guarded commit: a0,a1 authKey; a2 writer; a3 mode(0 claim/1 keep/2 release)
 					co_await doGuardedCommit(self, &tr, cx, self->arenaBytes(a0, a1), (uint32_t)a2, a3);
 				} else if (opn == 40) { // query: a0,a1 relation name; a2,a3 bound arg -> fills the result cursor
-					co_await resolveQuery(self, &tr, self->arenaBytes(a0, a1), self->arenaBytes(a2, a3));
+					// resolveQuery clears the cursor on entry, so a transient replays it cleanly via onError
+					while (true) {
+						Error err;
+						try {
+							co_await resolveQuery(self, &tr, self->arenaBytes(a0, a1), self->arenaBytes(a2, a3));
+							break;
+						} catch (Error& e) {
+							if (e.code() == error_code_actor_cancelled)
+								throw;
+							err = e; // co_await forbidden in a catch handler (C++20) -> onError after
+						}
+						co_await tr.onError(err);
+					}
 				} else if (opn == 41) { // next: a0 outPtr, a1 outCap -> len of next result, or -1 when drained
 					if (self->queryCursor < self->queryResults.size()) {
 						const Value& rv = self->queryResults[self->queryCursor++];
