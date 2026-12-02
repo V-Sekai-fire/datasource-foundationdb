@@ -1,0 +1,9 @@
+# Spike 5014 slice B — drive the HidamaWt WebTransport/HTTP-3 -> REBAC authority workload under the
+# deterministic simulator. fz_quic (sans-io) runs in-process on a logical-us clock fed sim entropy, so
+# two runs at one seed are bit-identical. The workload asserts the REBAC outcome sequence
+# (grab/denied/committed/denied/denied/committed/committed) across HTTP/3 into the serializable store.
+[[test]]
+testTitle = 'HidamaWt'
+    [[test.workload]]
+    testName = 'HidamaWt'
+    zone = 7777

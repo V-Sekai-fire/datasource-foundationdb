@@ -1,0 +1,10 @@
+[[test]]
+testTitle = 'FlowRVStoreByteSmoke'
+    [[test.workload]]
+    testName = 'FlowRVStore'
+    expectReport = 0
+    # Byte-key + referee guarded-commit ECALL smoke test. Build the guest, then set guestElf to its path:
+    #   clang --target=riscv64 -march=rv64i -nostdlib -static -fuse-ld=lld byte_smoke_guest.c -o byte_smoke_guest.elf
+    # It claims an owner (committed), reproves a second claimant is denied, keep/release-mode guards, and
+    # that release clears the owner. report(0) == all pass.
+    guestElf = 'byte_smoke_guest.elf'
