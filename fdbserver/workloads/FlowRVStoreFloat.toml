@@ -1,0 +1,11 @@
+# RFD66606 Stage 1 (MuJoCo-on-FlowRV) — scalar floating point. The guest exercises the RV64F/D path added
+# to FlowRVStore::step() (FADD/FSUB/FMUL/FDIV/FSQRT/FMADD/FMSUB/FNMADD/FNMSUB .S/.D, FMIN/FMAX,
+# FSGNJ[N/X], FCVT int<->float<->double, FEQ/FLT/FLE, FCLASS, FMV) and checks every result's IEEE 754
+# bit pattern against values from a real RISC-V F/D implementation. f64 is run-to-run deterministic on a
+# fixed host with strict IEEE ops, so the BUGGIFY gate holds: fork-free + double-run bit-identical Unseed.
+[[test]]
+testTitle = 'FlowRVStoreFloat'
+    [[test.workload]]
+    testName = 'FlowRVStore'
+    expectReport = 1
+    guestElf = 'float_smoke_guest.elf'
