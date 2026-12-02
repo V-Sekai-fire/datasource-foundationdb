@@ -19,19 +19,22 @@ static i64 ecall(u64 op, u64 a0, u64 a1, u64 a2, u64 a3) {
 	return (i64)A0;
 }
 
-static const char REL[]  = "ctype";
-static const char ARG[]  = "/index.html";
+static const char REL[] = "ctype";
+static const char ARG[] = "/index.html";
 static const char WANT[] = "text/html";
 
 void _start(void) {
 	char buf[64];
-	ecall(40, (u64)REL, 5, (u64)ARG, 11);                // query ctype("/index.html")
-	i64 n = ecall(41, (u64)buf, sizeof buf, 0, 0);       // next -> derived content-type length (expect 9)
+	ecall(40, (u64)REL, 5, (u64)ARG, 11); // query ctype("/index.html")
+	i64 n = ecall(41, (u64)buf, sizeof buf, 0, 0); // next -> derived content-type length (expect 9)
 	int ok = (n == 9);
 	for (int i = 0; ok && i < 9; i++)
-		if (buf[i] != WANT[i]) ok = 0;
-	if (ecall(41, 0, 0, 0, 0) != -1) ok = 0;             // exactly one derivation
-	ecall(1, ok ? 1 : 0, 0, 0, 0);                       // report pass(1)/fail(0)
-	ecall(93, 0, 0, 0, 0);                               // exit
-	for (;;) {}
+		if (buf[i] != WANT[i])
+			ok = 0;
+	if (ecall(41, 0, 0, 0, 0) != -1)
+		ok = 0; // exactly one derivation
+	ecall(1, ok ? 1 : 0, 0, 0, 0); // report pass(1)/fail(0)
+	ecall(93, 0, 0, 0, 0); // exit
+	for (;;) {
+	}
 }

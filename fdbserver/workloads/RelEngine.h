@@ -21,14 +21,15 @@
 #include "fdbclient/NativeAPI.h"
 
 struct RelEngine {
-	// Evaluate pred(pattern): each entry of `pattern` is a bound argument (present) or an output variable
-	// (absent). Appends one tuple per solution to `results` — the full argument list with the output
-	// positions filled. `fuel` bounds the derivation (rule-expansion steps) so recursion can't diverge.
-	// Async: co_awaits the FDB reads for EDB facts and sub-goals, all on the ambient transaction.
-	static Future<Void> query(Transaction* tr,
-	                          StringRef pred,
-	                          std::vector<Optional<Value>> const& pattern,
-	                          std::vector<std::vector<Value>>& results,
+	// Evaluate predicate(argumentPattern): each entry of `argumentPattern` is a bound argument (present)
+	// or an output variable (absent). Appends one tuple per solution to `solutions` — the full argument
+	// list with the output positions filled. `fuel` bounds the derivation (rule-expansion steps) so
+	// recursion can't diverge. Async: co_awaits the FDB reads for facts and sub-goals, on the ambient
+	// transaction.
+	static Future<Void> query(Transaction* transaction,
+	                          StringRef predicate,
+	                          std::vector<Optional<Value>> const& argumentPattern,
+	                          std::vector<std::vector<Value>>& solutions,
 	                          int fuel = 10000);
 };
 

@@ -1,10 +1,10 @@
 /*
  * RelEngine.cpp — the Plan E relational-logic evaluator. See RelEngine.h.
  *
- * Rule serialization (the value stored under ("rule", headPred, id)):
- *   Rule    := u8 nbody, Literal head, Literal body[nbody]
- *   Literal := u8 predLen, pred[predLen], u8 nargs, Term args[nargs]
- *   Term    := u8 kind; kind 0 (var) => u8 varIdx; kind 1 (const) => u16 len (LE), bytes[len]
+ * Rule serialization (the value stored under ("rule", headPredicate, id)):
+ *   Rule     := u8 bodyCount, Literal head, Literal body[bodyCount]
+ *   Literal  := u8 predicateLength, predicate[predicateLength], u8 argumentCount, Term argument[argumentCount]
+ *   Term     := u8 kind; kind 0 (variable) => u8 variableIndex; kind 1 (constant) => u16 length, bytes[length]
  * Variables are small per-rule indices; the solver keeps one binding slot per index.
  */
 #include "RelEngine.h"
@@ -13,203 +13,259 @@
 namespace {
 
 struct Term {
-	bool isVar = false;
-	int var = 0;
-	Value konst;
+	bool isVariable = false;
+	int variableIndex = 0;
+	Value constant;
 };
 struct Literal {
-	std::string pred;
-	std::vector<Term> args;
+	std::string predicate;
+	std::vector<Term> arguments;
 };
 struct Rule {
 	Literal head;
 	std::vector<Literal> body;
-	int nvars = 0;
+	int variableCount = 0;
 };
 
 // --- FDB string-tuple encoding (the engine owns keys; 0x00 escaped as 0x00 0xff) -----------------
-void encElem(std::string& s, StringRef e) {
-	s.push_back('\x02');
-	for (int i = 0; i < e.size(); i++) {
-		s.push_back((char)e[i]);
-		if (e[i] == 0) s.push_back('\xff');
+void encodeElement(std::string& out, StringRef element) {
+	out.push_back('\x02');
+	for (int i = 0; i < element.size(); i++) {
+		out.push_back((char)element[i]);
+		if (element[i] == 0)
+			out.push_back('\xff');
 	}
-	s.push_back('\x00');
+	out.push_back('\x00');
 }
-Key packTuple(std::vector<StringRef> const& elems) {
-	std::string s;
-	for (auto const& e : elems) encElem(s, e);
-	return Key(StringRef(s));
+Key encodeTuple(std::vector<StringRef> const& elements) {
+	std::string encoded;
+	for (StringRef element : elements)
+		encodeElement(encoded, element);
+	return Key(StringRef(encoded));
 }
 
 // --- Rule deserialization ------------------------------------------------------------------------
-struct Reader {
-	const uint8_t* p;
+struct ByteReader {
+	const uint8_t* position;
 	const uint8_t* end;
 	bool ok = true;
-	uint8_t u8() { if (p >= end) { ok = false; return 0; } return *p++; }
-	uint16_t u16() { uint16_t lo = u8(), hi = u8(); return (uint16_t)(lo | (hi << 8)); }
-	StringRef bytes(int n) {
-		if (p + n > end) { ok = false; return StringRef(); }
-		StringRef r(p, n);
-		p += n;
-		return r;
+	uint8_t readByte() {
+		if (position >= end) {
+			ok = false;
+			return 0;
+		}
+		return *position++;
+	}
+	uint16_t readUint16() {
+		uint16_t low = readByte(), high = readByte();
+		return (uint16_t)(low | (high << 8));
+	}
+	StringRef readBytes(int count) {
+		if (position + count > end) {
+			ok = false;
+			return StringRef();
+		}
+		StringRef result(position, count);
+		position += count;
+		return result;
 	}
 };
-Term readTerm(Reader& r, int& nvars) {
-	Term t;
-	uint8_t kind = r.u8();
+Term readTerm(ByteReader& reader, int& variableCount) {
+	Term term;
+	uint8_t kind = reader.readByte();
 	if (kind == 0) {
-		t.isVar = true;
-		t.var = r.u8();
-		if (t.var + 1 > nvars) nvars = t.var + 1;
+		term.isVariable = true;
+		term.variableIndex = reader.readByte();
+		if (term.variableIndex + 1 > variableCount)
+			variableCount = term.variableIndex + 1;
 	} else {
-		t.isVar = false;
-		t.konst = Value(r.bytes(r.u16()));
+		term.isVariable = false;
+		term.constant = Value(reader.readBytes(reader.readUint16()));
 	}
-	return t;
+	return term;
 }
-Literal readLiteral(Reader& r, int& nvars) {
-	Literal l;
-	int pl = r.u8();
-	StringRef pb = r.bytes(pl);
-	l.pred.assign((const char*)pb.begin(), pb.size());
-	int na = r.u8();
-	for (int i = 0; i < na && r.ok; i++) l.args.push_back(readTerm(r, nvars));
-	return l;
+Literal readLiteral(ByteReader& reader, int& variableCount) {
+	Literal literal;
+	int predicateLength = reader.readByte();
+	StringRef predicateBytes = reader.readBytes(predicateLength);
+	literal.predicate.assign((const char*)predicateBytes.begin(), predicateBytes.size());
+	int argumentCount = reader.readByte();
+	for (int i = 0; i < argumentCount && reader.ok; i++)
+		literal.arguments.push_back(readTerm(reader, variableCount));
+	return literal;
 }
-bool deserializeRule(ValueRef v, Rule& out) {
-	Reader r{ v.begin(), v.end() };
-	int nbody = r.u8();
-	out.head = readLiteral(r, out.nvars);
-	for (int i = 0; i < nbody && r.ok; i++) out.body.push_back(readLiteral(r, out.nvars));
-	return r.ok;
+bool deserializeRule(ValueRef serialized, Rule& out) {
+	ByteReader reader{ serialized.begin(), serialized.end() };
+	int bodyCount = reader.readByte();
+	out.head = readLiteral(reader, out.variableCount);
+	for (int i = 0; i < bodyCount && reader.ok; i++)
+		out.body.push_back(readLiteral(reader, out.variableCount));
+	return reader.ok;
 }
 
-// --- bindings + the `ext_of` builtin -------------------------------------------------------------
-using Env = std::vector<Optional<Value>>;
+// --- bindings + the `extensionOf` builtin --------------------------------------------------------
+using Bindings = std::vector<Optional<Value>>;
 
-Optional<Value> resolve(Term const& t, Env const& env) {
-	if (!t.isVar) return t.konst;
-	if (t.var < (int)env.size()) return env[t.var];
+Optional<Value> resolveTerm(Term const& term, Bindings const& bindings) {
+	if (!term.isVariable)
+		return term.constant;
+	if (term.variableIndex < (int)bindings.size())
+		return bindings[term.variableIndex];
 	return Optional<Value>();
 }
 // Extension after the last '.' of `path`; empty if none. Deterministic, pure.
-Value extOf(ValueRef path) {
-	int dot = -1;
+Value extensionOf(ValueRef path) {
+	int dotIndex = -1;
 	for (int i = 0; i < path.size(); i++)
-		if (path[i] == '.') dot = i;
-	if (dot < 0 || dot + 1 >= path.size()) return Value(StringRef());
-	return Value(StringRef(path.begin() + dot + 1, path.size() - dot - 1));
+		if (path[i] == '.')
+			dotIndex = i;
+	if (dotIndex < 0 || dotIndex + 1 >= path.size())
+		return Value(StringRef());
+	return Value(StringRef(path.begin() + dotIndex + 1, path.size() - dotIndex - 1));
 }
 
 } // namespace
 
-// Forward decls for the mutually-recursive coroutines (Rule/Env by value: coroutine-frame safety).
-static Future<Void> query_impl(Transaction* tr, StringRef pred, std::vector<Optional<Value>> const& pattern,
-                               std::vector<std::vector<Value>>& results, int* fuel);
-static Future<Void> solveFrom(Transaction* tr, Rule rule, int i, Env env,
-                              std::vector<std::vector<Value>>& results, int* fuel);
+// Forward decls for the mutually-recursive coroutines (Rule/Bindings by value: coroutine-frame safety).
+static Future<Void> evaluateGoal(Transaction* transaction,
+                                 StringRef predicate,
+                                 std::vector<Optional<Value>> const& argumentPattern,
+                                 std::vector<std::vector<Value>>& solutions,
+                                 int* fuelRemaining);
+static Future<Void> continueBody(Transaction* transaction,
+                                 Rule rule,
+                                 int literalIndex,
+                                 Bindings bindings,
+                                 std::vector<std::vector<Value>>& solutions,
+                                 int* fuelRemaining);
 
-// Solve goal pred(pattern) over rules + EDB. Appends full-arg solution tuples to `results`.
-Future<Void> RelEngine::query(Transaction* tr, StringRef pred, std::vector<Optional<Value>> const& pattern,
-                              std::vector<std::vector<Value>>& results, int fuel) {
-	int fuelStore = fuel;
-	co_await query_impl(tr, pred, pattern, results, &fuelStore);
+// Solve predicate(argumentPattern) over rules + facts. Appends full-argument solution tuples.
+Future<Void> RelEngine::query(Transaction* transaction,
+                              StringRef predicate,
+                              std::vector<Optional<Value>> const& argumentPattern,
+                              std::vector<std::vector<Value>>& solutions,
+                              int fuel) {
+	int fuelRemaining = fuel;
+	co_await evaluateGoal(transaction, predicate, argumentPattern, solutions, &fuelRemaining);
 }
 
-// (query delegates to query_impl so the fuel lives in one place and recursion shares it.)
-static Future<Void> query_impl(Transaction* tr, StringRef pred, std::vector<Optional<Value>> const& pattern,
-                               std::vector<std::vector<Value>>& results, int* fuel) {
-	if (*fuel <= 0) co_return;
-	--*fuel;
+// Evaluate one goal: expand matching rules, else resolve the functional binary EDB relation.
+static Future<Void> evaluateGoal(Transaction* transaction,
+                                 StringRef predicate,
+                                 std::vector<Optional<Value>> const& argumentPattern,
+                                 std::vector<std::vector<Value>>& solutions,
+                                 int* fuelRemaining) {
+	if (*fuelRemaining <= 0)
+		co_return;
+	--*fuelRemaining;
 
-	// Load any rules whose head predicate is `pred`: range over ("rule", pred, *).
-	Key begin = packTuple({ "rule"_sr, pred });
-	RangeResult rules = co_await tr->getRange(KeyRangeRef(begin, strinc(begin)), 1000);
+	// Load any rules whose head predicate is `predicate`: range over ("rule", predicate, *).
+	Key rangeBegin = encodeTuple({ "rule"_sr, predicate });
+	RangeResult rules = co_await transaction->getRange(KeyRangeRef(rangeBegin, strinc(rangeBegin)), 1000);
 
 	if (rules.size() > 0) {
-		for (auto const& kv : rules) {
+		for (KeyValueRef const& ruleRow : rules) {
 			Rule rule;
-			if (!deserializeRule(kv.value, rule)) continue;
-			if (rule.head.args.size() != pattern.size()) continue;
+			if (!deserializeRule(ruleRow.value, rule))
+				continue;
+			if (rule.head.arguments.size() != argumentPattern.size())
+				continue;
 			// Unify the head with the bound pattern positions.
-			Env env(rule.nvars);
-			bool ok = true;
-			for (int a = 0; a < (int)pattern.size() && ok; a++) {
-				if (!pattern[a].present()) continue; // output position: head var filled by the body
-				Term const& h = rule.head.args[a];
-				if (h.isVar) {
-					if (env[h.var].present() && env[h.var].get() != pattern[a].get()) ok = false;
-					else env[h.var] = pattern[a];
-				} else if (h.konst != pattern[a].get()) {
-					ok = false;
+			Bindings bindings(rule.variableCount);
+			bool unified = true;
+			for (int argument = 0; argument < (int)argumentPattern.size() && unified; argument++) {
+				if (!argumentPattern[argument].present())
+					continue; // output position: the head variable is filled by the body
+				Term const& headArgument = rule.head.arguments[argument];
+				if (headArgument.isVariable) {
+					if (bindings[headArgument.variableIndex].present() &&
+					    bindings[headArgument.variableIndex].get() != argumentPattern[argument].get())
+						unified = false;
+					else
+						bindings[headArgument.variableIndex] = argumentPattern[argument];
+				} else if (headArgument.constant != argumentPattern[argument].get()) {
+					unified = false;
 				}
 			}
-			if (ok) co_await solveFrom(tr, rule, 0, env, results, fuel);
+			if (unified)
+				co_await continueBody(transaction, rule, 0, bindings, solutions, fuelRemaining);
 		}
 		co_return;
 	}
 
-	// No rules: `pred` is a functional binary EDB relation ("edb", pred, arg0) -> arg1.
-	if (pattern.size() == 2 && pattern[0].present() && !pattern[1].present()) {
-		Optional<Value> v = co_await tr->get(packTuple({ "edb"_sr, pred, pattern[0].get() }));
-		if (v.present()) results.push_back({ pattern[0].get(), v.get() });
+	// No rules: `predicate` is a functional binary EDB relation ("edb", predicate, arg0) -> arg1.
+	if (argumentPattern.size() == 2 && argumentPattern[0].present() && !argumentPattern[1].present()) {
+		Optional<Value> stored =
+		    co_await transaction->get(encodeTuple({ "edb"_sr, predicate, argumentPattern[0].get() }));
+		if (stored.present())
+			solutions.push_back({ argumentPattern[0].get(), stored.get() });
 	}
 	co_return;
 }
 
-// Solve the rule body from literal i under env; on completion snapshot the head's bound args as a result.
-static Future<Void> solveFrom(Transaction* tr, Rule rule, int i, Env env,
-                              std::vector<std::vector<Value>>& results, int* fuel) {
-	if (*fuel <= 0) co_return;
-	if (i == (int)rule.body.size()) {
-		std::vector<Value> tuple;
-		for (Term const& h : rule.head.args) {
-			Optional<Value> rv = resolve(h, env);
-			tuple.push_back(rv.present() ? rv.get() : Value(StringRef()));
+// Solve the rule body from `literalIndex` under `bindings`; on completion snapshot the head as a solution.
+static Future<Void> continueBody(Transaction* transaction,
+                                 Rule rule,
+                                 int literalIndex,
+                                 Bindings bindings,
+                                 std::vector<std::vector<Value>>& solutions,
+                                 int* fuelRemaining) {
+	if (*fuelRemaining <= 0)
+		co_return;
+	if (literalIndex == (int)rule.body.size()) {
+		std::vector<Value> solution;
+		for (Term const& headArgument : rule.head.arguments) {
+			Optional<Value> resolved = resolveTerm(headArgument, bindings);
+			solution.push_back(resolved.present() ? resolved.get() : Value(StringRef()));
 		}
-		results.push_back(std::move(tuple));
+		solutions.push_back(std::move(solution));
 		co_return;
 	}
-	Literal const& lit = rule.body[i];
+	Literal const& literal = rule.body[literalIndex];
 
-	// Builtin: ext_of(Path, Ext) — Path must be bound; bind Ext, continue.
-	if (lit.pred == "ext_of" && lit.args.size() == 2) {
-		Optional<Value> path = resolve(lit.args[0], env);
-		if (!path.present()) co_return;
-		Value e = extOf(path.get());
-		Term const& out = lit.args[1];
-		if (out.isVar) {
-			Optional<Value> saved = env[out.var];
-			env[out.var] = e;
-			co_await solveFrom(tr, rule, i + 1, env, results, fuel);
-			env[out.var] = saved;
-		} else if (out.konst == e) {
-			co_await solveFrom(tr, rule, i + 1, env, results, fuel);
+	// Builtin: extensionOf(Path, Extension) — Path must be bound; bind Extension, continue.
+	if (literal.predicate == "ext_of" && literal.arguments.size() == 2) {
+		Optional<Value> path = resolveTerm(literal.arguments[0], bindings);
+		if (!path.present())
+			co_return;
+		Value extension = extensionOf(path.get());
+		Term const& output = literal.arguments[1];
+		if (output.isVariable) {
+			Optional<Value> saved = bindings[output.variableIndex];
+			bindings[output.variableIndex] = extension;
+			co_await continueBody(transaction, rule, literalIndex + 1, bindings, solutions, fuelRemaining);
+			bindings[output.variableIndex] = saved;
+		} else if (output.constant == extension) {
+			co_await continueBody(transaction, rule, literalIndex + 1, bindings, solutions, fuelRemaining);
 		}
 		co_return;
 	}
 
-	// Relation literal: build a sub-pattern from the resolved args, solve it, bind outputs, continue.
-	std::vector<Optional<Value>> sub;
-	for (Term const& t : lit.args) sub.push_back(resolve(t, env));
-	std::vector<std::vector<Value>> subResults;
-	co_await query_impl(tr, StringRef(lit.pred), sub, subResults, fuel);
-	for (auto const& row : subResults) {
-		if (row.size() != lit.args.size()) continue;
-		Env env2 = env;
-		bool ok = true;
-		for (int a = 0; a < (int)lit.args.size() && ok; a++) {
-			Term const& t = lit.args[a];
-			if (t.isVar) {
-				if (env2[t.var].present() && env2[t.var].get() != row[a]) ok = false;
-				else env2[t.var] = row[a];
-			} else if (t.konst != row[a]) {
-				ok = false;
+	// Relation literal: build a sub-pattern from the resolved arguments, solve it, bind outputs, continue.
+	std::vector<Optional<Value>> subPattern;
+	for (Term const& argument : literal.arguments)
+		subPattern.push_back(resolveTerm(argument, bindings));
+	std::vector<std::vector<Value>> subSolutions;
+	co_await evaluateGoal(transaction, StringRef(literal.predicate), subPattern, subSolutions, fuelRemaining);
+	for (std::vector<Value> const& subSolution : subSolutions) {
+		if (subSolution.size() != literal.arguments.size())
+			continue;
+		Bindings extended = bindings;
+		bool unified = true;
+		for (int argument = 0; argument < (int)literal.arguments.size() && unified; argument++) {
+			Term const& term = literal.arguments[argument];
+			if (term.isVariable) {
+				if (extended[term.variableIndex].present() &&
+				    extended[term.variableIndex].get() != subSolution[argument])
+					unified = false;
+				else
+					extended[term.variableIndex] = subSolution[argument];
+			} else if (term.constant != subSolution[argument]) {
+				unified = false;
 			}
 		}
-		if (ok) co_await solveFrom(tr, rule, i + 1, env2, results, fuel);
+		if (unified)
+			co_await continueBody(transaction, rule, literalIndex + 1, extended, solutions, fuelRemaining);
 	}
 	co_return;
 }
