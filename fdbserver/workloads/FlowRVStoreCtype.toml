@@ -1,0 +1,10 @@
+# RFD66606 Plan E Stage 1 — content-type as a stored RULE evaluated by RelEngine (not code).
+# Host seeds the `mime` EDB facts + the rule  ctype(P,T) :- ext_of(P,E), mime(E,T)  as data; the guest
+# queries ctype("/index.html") and reports pass iff the engine derives "text/html". BUGGIFY gate.
+[[test]]
+testTitle = 'FlowRVStoreCtype'
+    [[test.workload]]
+    testName = 'FlowRVStore'
+    seedMimeTable = true
+    expectReport = 1
+    guestElf = 'query_ctype_guest.elf'

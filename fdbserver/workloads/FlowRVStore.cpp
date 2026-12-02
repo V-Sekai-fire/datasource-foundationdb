@@ -14,6 +14,7 @@
 #include <fstream>
 #include "fdbclient/NativeAPI.h"
 #include "fdbserver/tester/workloads.h"
+#include "RelEngine.h"
 #include "flowrvstore_guest.h"
 #include "flow/Trace.h"
 
@@ -133,18 +134,31 @@ struct FlowRVStoreWorkload : TestWorkload {
 		return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
 	}
 
-	// FDB tuple encoding of a 2-element string tuple ("rel", arg) — the relational engine owns key
-	// encoding (the guest passes raw bytes, never builds keys). String element: 0x02, bytes (0x00 escaped
-	// as 0x00 0xff), 0x00 terminator. Matches the peer's libfdb_c TupleCodec for the agreed keyspaces.
-	static Key tuple2(StringRef rel, StringRef arg) {
+	// FDB string-tuple encoding (the engine owns key encoding; the guest passes raw bytes). Each element:
+	// 0x02, bytes (0x00 escaped as 0x00 0xff), 0x00 terminator. Matches the peer's libfdb_c TupleCodec.
+	static Key tupleN(std::vector<StringRef> const& elems) {
 		std::string s;
-		auto enc = [&](StringRef e) {
+		for (StringRef e : elems) {
 			s.push_back('\x02');
 			for (int i = 0; i < e.size(); i++) { s.push_back((char)e[i]); if (e[i] == 0) s.push_back('\xff'); }
 			s.push_back('\x00');
-		};
-		enc(rel); enc(arg);
+		}
 		return Key(StringRef(s));
+	}
+
+	// Serialize the rule  ctype(P0,T1) :- ext_of(P0,E2), mime(E2,T1)  in RelEngine's TLV format (test
+	// fixture for Stage 1 — the website/content-type logic as DATA, not code). Var term = 0x00, idx.
+	static Value ctypeRuleBytes() {
+		std::string r;
+		r.push_back('\x02'); // nbody = 2
+		auto lit = [&](const char* p, std::vector<uint8_t> vs) {
+			r.push_back((char)strlen(p)); r.append(p); r.push_back((char)vs.size());
+			for (uint8_t v : vs) { r.push_back('\x00'); r.push_back((char)v); } // each arg = var term
+		};
+		lit("ctype", { 0, 1 });  // head
+		lit("ext_of", { 0, 2 }); // body 0
+		lit("mime", { 2, 1 });   // body 1
+		return Value(StringRef(r));
 	}
 
 	enum StepR { OK, ECALL, HALT };
@@ -204,16 +218,13 @@ struct FlowRVStoreWorkload : TestWorkload {
 	static Future<Void> doQuery(FlowRVStoreWorkload* self, Transaction* tr, Key rel, Key arg) {
 		self->queryResults.clear();
 		self->queryCursor = 0;
-		if (rel == "mime"_sr) {
-			Optional<Value> v;
-			while (true) {
-				Error err;
-				try { v = co_await tr->get(tuple2("mime"_sr, arg)); break; }
-				catch (Error& e) { if (e.code() == error_code_actor_cancelled) throw; err = e; }
-				co_await tr->onError(err);
-			}
-			if (v.present()) self->queryResults.push_back(v.get());
-		}
+		// Goal rel(arg, ?Out): a binary relation, input bound + output derived, evaluated by the engine
+		// over rules-and-facts-as-data. Covers the EDB `mime` AND the IDB rule `ctype` uniformly.
+		std::vector<Optional<Value>> pattern = { Optional<Value>(arg), Optional<Value>() };
+		std::vector<std::vector<Value>> rows;
+		co_await RelEngine::query(tr, rel, pattern, rows);
+		for (auto const& row : rows)
+			if (row.size() == 2) self->queryResults.push_back(row[1]); // the derived output column
 		co_return;
 	}
 
@@ -282,14 +293,15 @@ struct FlowRVStoreWorkload : TestWorkload {
 		for (int i = 0; i < 32; i++) self->x[i] = 0;
 		self->pc = self->entry;
 		self->x[2] = (int64_t)(self->memBase + self->mem.size() - 16); // sp at the 16-aligned arena top
-		if (self->seedMimeTable) { // Plan E Stage-0 EDB fixture for the `mime` relation (test-only)
+		if (self->seedMimeTable) { // Plan E test fixture: `mime` EDB facts + the `ctype` IDB rule, as data
 			Transaction st(cx);
 			while (true) {
 				Error err;
 				try {
-					st.set(tuple2("mime"_sr, "html"_sr), "text/html"_sr);
-					st.set(tuple2("mime"_sr, "css"_sr), "text/css"_sr);
-					st.set(tuple2("mime"_sr, "mjs"_sr), "application/javascript"_sr);
+					st.set(tupleN({ "edb"_sr, "mime"_sr, "html"_sr }), "text/html"_sr);
+					st.set(tupleN({ "edb"_sr, "mime"_sr, "css"_sr }), "text/css"_sr);
+					st.set(tupleN({ "edb"_sr, "mime"_sr, "mjs"_sr }), "application/javascript"_sr);
+					st.set(tupleN({ "rule"_sr, "ctype"_sr, "0"_sr }), ctypeRuleBytes());
 					co_await st.commit();
 					break;
 				} catch (Error& e) { err = e; }
