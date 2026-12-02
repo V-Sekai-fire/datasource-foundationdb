@@ -31,8 +31,9 @@ jobs:
 
       - name: Configure build
         run: |
-          # git somehow worried that this repo was checked-out by a different user
-          git config --global --add safe.directory /__w/foundationdb/foundationdb
+          # git somehow worried that this repo was checked-out by a different user.
+          # Use the actual checkout path so the later git diff works after the repo rename.
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
 
           mkdir -v build_output
           cd       build_output
