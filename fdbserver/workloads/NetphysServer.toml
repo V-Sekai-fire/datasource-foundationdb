@@ -1,0 +1,11 @@
+# Plan H S0 — the externally-reachable netphys WebTransport server role. Accepts many sessions over the
+# sans-io fz_quic core on a real Net2/Sim2 IUDPSocket, routes GRAB/TAKE/RELEASE to the serializable REBAC
+# authority (rebacApply, verbatim from HidamaWt), and pushes a STATE EntityPacket feed to all sessions.
+# BUGGIFY-gated: fork-free + double-run bit-identical on the authority path. The two sim peers stand in
+# for two browsers (which cannot run in-sim); a Net2 edge swaps real time/entropy, the driver unchanged.
+[[test]]
+testTitle = 'NetphysServer'
+    [[test.workload]]
+    testName = 'NetphysServer'
+    zone = 7777
+    peers = 2
