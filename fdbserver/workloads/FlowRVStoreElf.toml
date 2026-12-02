@@ -1,0 +1,11 @@
+[[test]]
+testTitle = 'FlowRVStoreElfTest'
+    [[test.workload]]
+    testName = 'FlowRVStore'
+    # The RISC-V guest loads from an ELF FILE (the dev-iteration win: rebuild the ~1.7 KB guest in
+    # seconds with clang, instead of recompiling fdbserver). Build one from spike 5011's guest.c:
+    #   clang --target=riscv64 -march=rv64i -nostdlib -static -fuse-ld=lld guest.c -o flowrvstore_guest.elf
+    # then set guestElf to its path. Empty/absent -> the actor falls back to the embedded
+    # flowrvstore_guest.h array, so this test passes out-of-box; a real path exercises the file loader
+    # (verified: FlowRVStoreGuestLoaded, Report=376, Faulted=0, bit-identical across two seed-1 runs).
+    guestElf = ''
