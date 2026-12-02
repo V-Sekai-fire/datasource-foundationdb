@@ -1,0 +1,7 @@
+# RFD66606-5018 increment 1 — the sans-io fz_quic core over a real Net2/Sim2 IUDPSocket. Stands up a
+# QUIC+mTLS WebTransport session between two loopback endpoints and round-trips a datagram. BUGGIFY-
+# gated: fork-free + double-run bit-identical (the transport foundation for the HTTP/3 request path).
+[[test]]
+testTitle = 'FlowQuicUdp'
+    [[test.workload]]
+    testName = 'FlowQuicUdp'
