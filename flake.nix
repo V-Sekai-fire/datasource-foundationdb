@@ -30,6 +30,32 @@
         sha256 = "6a3d20080ecca5ea42102c078d3415bef80920f6c4ea2258e87572876af77849";
       };
 
+      # Shared by the hermetic derivation AND the `nix develop` shell so a shell-driven build
+      # configures with byte-identical flags — same Release build, no -ffast-math/-ffp-contract=fast —
+      # keeping a dev-built fdbserver determinism-equivalent to the `nix build` gate binary.
+      fdbCmakeFlags = [
+        "-DCMAKE_BUILD_TYPE=Release"
+        "-DWITH_ROCKSDB=OFF" # avoids the rocksdb 11.1.2 ExternalProject; unused by libfdb_c
+        "-DWITH_SWIFT=OFF"
+        "-DBUILD_TESTING=OFF"
+        "-DWITH_PYTHON_BINDING=OFF"
+        "-DWITH_JAVA_BINDING=OFF"
+        "-DWITH_GO_BINDING=OFF"
+        "-DWITH_RUBY_BINDING=OFF"
+        "-DWITH_TLS=ON"
+        # nixpkgs splits openssl (dev=headers, out=libs); FindOpenSSL finds the version but not
+        # libcrypto, so point it at both outputs explicitly.
+        "-DOPENSSL_ROOT_DIR=${pkgs.openssl.dev}"
+        "-DOPENSSL_INCLUDE_DIR=${pkgs.openssl.dev}/include"
+        "-DOPENSSL_CRYPTO_LIBRARY=${pkgs.lib.getLib pkgs.openssl}/lib/libcrypto.so"
+        "-DOPENSSL_SSL_LIBRARY=${pkgs.lib.getLib pkgs.openssl}/lib/libssl.so"
+        "-Ddotnet_EXECUTABLE=${pkgs.dotnet-sdk_9}/bin/dotnet"
+        # the bench/ dirs call find_package(benchmark); point it at nixpkgs gbenchmark so configure
+        # doesn't git-clone google/benchmark (no network in the sandbox). The bench targets aren't in
+        # libfdb_c's dep graph, so they configure but never build.
+        "-Dbenchmark_ROOT=${pkgs.gbenchmark}"
+      ];
+
       # The default nixos-unstable stdenv is already gcc 16.2.0, which has the -fcoroutines FindCoroutines
       # needs (clang 21 dropped the flag); no stdenv override required.
       fdb = pkgs.stdenv.mkDerivation {
@@ -84,28 +110,7 @@
           export DOTNET_CLI_HOME="$HOME"
         '';
 
-        cmakeFlags = [
-          "-DCMAKE_BUILD_TYPE=Release"
-          "-DWITH_ROCKSDB=OFF" # avoids the rocksdb 11.1.2 ExternalProject; unused by libfdb_c
-          "-DWITH_SWIFT=OFF"
-          "-DBUILD_TESTING=OFF"
-          "-DWITH_PYTHON_BINDING=OFF"
-          "-DWITH_JAVA_BINDING=OFF"
-          "-DWITH_GO_BINDING=OFF"
-          "-DWITH_RUBY_BINDING=OFF"
-          "-DWITH_TLS=ON"
-          # nixpkgs splits openssl (dev=headers, out=libs); FindOpenSSL finds the version but not
-          # libcrypto, so point it at both outputs explicitly.
-          "-DOPENSSL_ROOT_DIR=${pkgs.openssl.dev}"
-          "-DOPENSSL_INCLUDE_DIR=${pkgs.openssl.dev}/include"
-          "-DOPENSSL_CRYPTO_LIBRARY=${pkgs.lib.getLib pkgs.openssl}/lib/libcrypto.so"
-          "-DOPENSSL_SSL_LIBRARY=${pkgs.lib.getLib pkgs.openssl}/lib/libssl.so"
-          "-Ddotnet_EXECUTABLE=${pkgs.dotnet-sdk_9}/bin/dotnet"
-          # the bench/ dirs call find_package(benchmark); point it at nixpkgs gbenchmark so configure
-          # doesn't git-clone google/benchmark (no network in the sandbox). The bench targets aren't in
-          # libfdb_c's dep graph, so they configure but never build.
-          "-Dbenchmark_ROOT=${pkgs.gbenchmark}"
-        ];
+        cmakeFlags = fdbCmakeFlags;
 
         # Client library first: the dependency the cube-sandbox / VR-client session links.
         ninjaFlags = [ "lib/libfdb_c.so" ];
@@ -136,6 +141,66 @@
           runHook postInstall
         '';
       });
+      # Fast incremental dev loop. Same toolchain and inputs as `fdb` (inputsFrom pulls in its
+      # stdenv gcc-16, cmake/ninja/pkg-config/git/which/dotnet-sdk_9/python-with-jinja2, and
+      # openssl/lz4/zlib/jemalloc with their NIX_CFLAGS_COMPILE), so a `ninja` build in the shell
+      # sees the same -I/-L as the hermetic build — bare `ninja` otherwise fails on openssl/evp.h,
+      # because the gcc-wrapper ignores /usr/include and only the shell's NIX_CFLAGS carries the -I.
+      #
+      # Split: this shell is for iteration; the determinism gate still uses `nix build .#fdbserver`
+      # (hermetic, sandboxed, reproducible). Both share fdbCmakeFlags, so a dev binary is built with
+      # identical flags (Release, no fast-math) and stays functionally equivalent.
+      devShell = pkgs.mkShell {
+        name = "fdb-dev";
+        inputsFrom = [ fdb ];
+
+        DOTNET_CLI_TELEMETRY_OPTOUT = "1";
+        DOTNET_NOLOGO = "1";
+        DOTNET_SKIP_FIRST_TIME_EXPERIENCE = "1";
+
+        # The exact pins the hermetic build routes in via postPatch, as local store paths, so a dev
+        # configure can be pointed at them for an offline/cache-free resolve (see `fdb-use-local-deps`
+        # in the shellHook). Without it, cmake fetches the identical versions from the same URLs.
+        BOOST_TARBALL = boostTar;
+        FMT_TARBALL = fmtTar;
+        MSGPACK_TARBALL = msgpackTar;
+        TOML11_TARBALL = toml11Tar;
+
+        # Same flags the derivation configures with, for the one-time `cmake` below.
+        FDB_CMAKE_FLAGS = toString fdbCmakeFlags;
+
+        shellHook = ''
+          cat <<'LOOP'
+          ── datasource-foundationdb nix dev shell ─────────────────────────────────────
+          Incremental fdbserver loop (recompiles only changed TUs; ~seconds, not ~40 min):
+
+            1. Configure ONCE into a persistent, gitignored build/ dir (outside the nix store):
+                 cmake -G Ninja -B build -S . $FDB_CMAKE_FLAGS
+            2. Build (repeat after each edit):
+                 ninja -C build fdbserver
+               libfdb_c instead:  ninja -C build lib/libfdb_c.so
+
+          build/ persists across shells, branches and rebases, so only touched TUs rebuild.
+
+          Dep sources: step 1 fetches boost/fmt/msgpack/toml11 (the exact pinned versions) over
+          the network. For an offline/store-backed configure, run `fdb-use-local-deps` FIRST — it
+          rewrites the 4 cmake URLs to the $*_TARBALL store paths (same as the hermetic postPatch;
+          it edits tracked cmake files — revert with `git checkout cmake/ CMakeLists.txt`).
+
+          This shell is for fast iteration. The BUGGIFY determinism gate still runs the hermetic
+          build:  nix build .#fdbserver   (same flags, sandboxed, reproducible).
+          ──────────────────────────────────────────────────────────────────────────────
+          LOOP
+
+          fdb-use-local-deps() {
+            sed -i "s|https://archives.boost.io/release/1.89.0/source/boost_1_89_0.tar.bz2|file://$BOOST_TARBALL|" cmake/CompileBoost.cmake
+            sed -i "s|https://github.com/fmtlib/fmt/archive/11.1.4.tar.gz|file://$FMT_TARBALL|" cmake/GetFmt.cmake
+            sed -i "s|https://github.com/msgpack/msgpack-c/releases/download/cpp-3.3.0/msgpack-3.3.0.tar.gz|file://$MSGPACK_TARBALL|" cmake/GetMsgpack.cmake
+            sed -i "s|https://github.com/ToruNiina/toml11/archive/v3.8.1.tar.gz|file://$TOML11_TARBALL|" cmake/FDBComponents.cmake
+            echo "cmake dep URLs now point at the pinned store tarballs (reconfigure build/ to take effect)."
+          }
+        '';
+      };
     in
     {
       packages.${system} = {
@@ -144,5 +209,7 @@
         libfdb_c = fdb;
         fdbserver = fdbserverDrv;
       };
+
+      devShells.${system}.default = devShell;
     };
 }
