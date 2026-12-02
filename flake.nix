@@ -2,6 +2,18 @@
   description =
     "V-Sekai-fire/datasource-foundationdb — FoundationDB 8.0 fork (FlowRVStore/HidamaWt coroutine workloads + contrib/fz). Built from scratch: nixpkgs has no foundationdb_8, and 8.0 dropped the mono actor compiler (Flow actors are C++20 coroutines), so this is a plain gcc-16 derivation, not an overrideAttrs of nixpkgs' 7.3 foundationdb.";
 
+  # Shared binary cache for the from-scratch fdbserver/libfdb_c derivations. The fork recompiles all
+  # ~702 translation units (~40 min cold) on every branch or rebase; this cache lets a store path built
+  # once (in CI or on any dev box) be pulled everywhere for the same derivation hash. The cache is a
+  # plain Tigris S3 bucket that nix reads/writes natively over s3:// — no server, nothing to run or
+  # shut down. This does NOT weaken the BUGGIFY determinism gate: nix content-addressing makes a cached
+  # path byte-identical to a local build of the same derivation, and the gate re-runs the simulation on
+  # that binary regardless. Bucket + credentials + signing: see contrib/nix-cache/README.md.
+  nixConfig = {
+    extra-substituters = [ "s3://hidama-fdb?endpoint=https://fly.storage.tigris.dev&region=auto" ];
+    extra-trusted-public-keys = [ "hidama-fdb-1:lPmkB1MAG1+RejBB0EROli8vxyMd7cme4ZWP4Rtwh8o=" ];
+  };
+
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs =
