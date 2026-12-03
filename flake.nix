@@ -194,6 +194,243 @@
         # Stage 2 wires `netphys` into fdbserver_workloads' link list; the gate is then the fdbserver
         # binary that runs `-r simulation -b on` over the reworked NetphysServer workload.
       });
+      # ================================================================================================
+      # Plan C/D — Windows cross outputs (llvm-mingw). "NixOS-only, even for Windows": the Windows
+      # binaries are produced by a Linux-hosted cross build on this same from-scratch 8.0 derivation,
+      # retiring the native vcpkg/windows-2025 CI job. Runs parallel to the Linux outputs above, which
+      # are UNCHANGED. The gate on this path is a PE32+ fdb_c.dll / fdbserver.exe / netphysd.exe plus
+      # the same FlowRV/netphys TUs compiling in the cross; BUGGIFY-on-Windows is a deferred follow-up.
+      # ================================================================================================
+
+      # The real mstorsjo/llvm-mingw prebuilt toolchain (ucrt sysroot + clang/lld/libc++ + a working
+      # windres). nixpkgs' own pkgsCross.mingw-ucrt-x86_64-llvm cannot build the .rc files its dep
+      # closure needs (llvm-windres can't find winver.h; nixpkgs doesn't wrap windres) and drags a
+      # second boost into the cross closure — the 7.3 attempt died exactly there. This release ships a
+      # complete sysroot, and the from-scratch 8.0 tree has no .rc of its own, so the path is clean.
+      llvmMingw = pkgs.stdenv.mkDerivation {
+        pname = "llvm-mingw";
+        version = "20261117";
+        src = pkgs.fetchurl {
+          url = "https://github.com/mstorsjo/llvm-mingw/releases/download/20261117/llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64.tar.xz";
+          sha256 = "00dp9fv2g32svracqxs7zc84nah5wnmwzl59v3ryk5gal94mm8g7";
+        };
+        nativeBuildInputs = [ pkgs.autoPatchelfHook ];
+        # The deps clang/lld/windres actually dlopen at runtime; autoPatchelf rewrites their rpath to
+        # these so the toolchain runs inside the sandbox. Unused binaries (lldb-server, …) want old
+        # ABIs we don't provide — ignore those misses.
+        buildInputs = [
+          pkgs.stdenv.cc.cc.lib
+          pkgs.zlib
+          pkgs.zstd
+          pkgs.ncurses
+          pkgs.libxml2
+        ];
+        autoPatchelfIgnoreMissingDeps = true;
+        dontConfigure = true;
+        dontBuild = true;
+        installPhase = ''
+          mkdir -p "$out"
+          cp -a . "$out/"
+        '';
+      };
+
+      winPrefix = "${llvmMingw}/bin/x86_64-w64-mingw32";
+      winCXX = "${winPrefix}-clang++";
+      winCC = "${winPrefix}-clang";
+
+      # zlib for Windows (static), built with llvm-mingw. FDB's FDBComponents.cmake does
+      # find_package(ZLIB REQUIRED); we hand it this via -DZLIB_LIBRARY/-DZLIB_INCLUDE_DIR so no
+      # Windows zlib has to live in the sysroot.
+      zlibWin = pkgs.stdenv.mkDerivation {
+        pname = "zlib-mingw";
+        version = "1.3";
+        src = pkgs.zlib.src;
+        nativeBuildInputs = [ pkgs.cmake pkgs.ninja ];
+        dontStrip = true;
+        LLVM_MINGW = "${llvmMingw}";
+        cmakeFlags = [
+          "-DCMAKE_TOOLCHAIN_FILE=${self}/cmake/llvm-mingw.cmake"
+          "-DCMAKE_BUILD_TYPE=Release"
+        ];
+        # zlib's cmake names the static archive libzs.a (older trees: libzlibstatic.a) on mingw and the
+        # import lib libz.dll.a; FDB wants a static libz.a, so publish the real static archive as libz.a.
+        postInstall = ''
+          for n in libzs.a libzlibstatic.a; do
+            if [ -f "$out/lib/$n" ]; then cp "$out/lib/$n" "$out/lib/libz.a"; break; fi
+          done
+          test -f "$out/lib/libz.a" || { echo "zlib: no static archive found"; exit 1; }
+        '';
+      };
+
+      # lz4 for Windows (static), built with llvm-mingw via lz4's build/cmake project.
+      lz4Win = pkgs.stdenv.mkDerivation {
+        pname = "lz4-mingw";
+        version = "1.9";
+        src = pkgs.lz4.src;
+        nativeBuildInputs = [ pkgs.cmake pkgs.ninja ];
+        dontStrip = true;
+        LLVM_MINGW = "${llvmMingw}";
+        configurePhase = ''
+          runHook preConfigure
+          cmake -G Ninja -S build/cmake -B build-win \
+            -DCMAKE_TOOLCHAIN_FILE=${self}/cmake/llvm-mingw.cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON -DLZ4_BUILD_CLI=OFF \
+            -DCMAKE_INSTALL_PREFIX="$out"
+          runHook postConfigure
+        '';
+        buildPhase = ''ninja -C build-win'';
+        installPhase = ''ninja -C build-win install'';
+      };
+
+      # OpenSSL (static) for Windows, built with llvm-mingw. FDB's FDBComponents.cmake does
+      # find_package(OpenSSL REQUIRED) UNCONDITIONALLY -- WITH_TLS=OFF only drops the TLS transport
+      # plugin, not the dependency: openssl is woven into flow core (StreamCipher, flow.cpp, md5) and
+      # contrib/fz's picotls, so it cannot be gated out. Cross-build it and hand FDB the root.
+      opensslWin = pkgs.stdenv.mkDerivation {
+        pname = "openssl-mingw";
+        version = "3";
+        src = pkgs.openssl.src;
+        nativeBuildInputs = [ pkgs.perl ];
+        LLVM_MINGW = "${llvmMingw}";
+        configurePhase = ''
+          runHook preConfigure
+          patchShebangs . || true
+          # Pass the tools as full paths (no --cross-compile-prefix: it would be prepended to CC and
+          # double the path). CC alone makes openssl's mingw64 target emit Windows objects.
+          export CC=${winCC} CXX=${winCXX}
+          export AR=${llvmMingw}/bin/llvm-ar RANLIB=${llvmMingw}/bin/llvm-ranlib
+          export RC=${winPrefix}-windres
+          perl ./Configure mingw64 no-shared no-tests no-docs no-apps \
+            --prefix="$out" --openssldir="$out/etc/ssl"
+          runHook postConfigure
+        '';
+        buildPhase = ''make -j$NIX_BUILD_CORES'';
+        installPhase = ''make install_sw'';
+        dontStrip = true;
+      };
+
+      # Boost 1.89.0 for Windows. CRUX: for WIN32, FDB's CompileBoost.cmake does NOT build boost from
+      # source — it does find_package(Boost CONFIG) and expects a PREBUILT boost with BoostConfig.cmake.
+      # So we cross-build boost here with b2 (bootstrapped with the host gcc, then the clang-mingw
+      # toolset for the target) and hand FDB the result via -DBOOST_ROOT. Same six components FDB links.
+      boostWin = pkgs.stdenv.mkDerivation {
+        pname = "boost-mingw";
+        version = "1.89.0";
+        src = pkgs.boost189.src; # boost_1_89_0.tar.bz2 — mkDerivation unpacks it
+        nativeBuildInputs = [ pkgs.which ];
+        dontStrip = true;
+        # bootstrap.sh / build.sh shebang is /usr/bin/env sh; the sandbox has none.
+        postPatch = ''
+          patchShebangs . || true
+          find . -name "*.sh" -exec sed -i "1s|/usr/bin/env sh|/bin/sh|" {} + || true
+        '';
+        buildPhase = ''
+          runHook preBuild
+          # b2 itself is a host tool; bootstrap it with the sandbox gcc.
+          ./bootstrap.sh --with-toolset=gcc \
+            --with-libraries=context,filesystem,iostreams,serialization,program_options,url
+          # Declare the cross toolset: `using clang : mingw : <compiler> : <tool overrides> ;` makes a
+          # b2 toolset named clang-mingw targeting Windows via the mingw clang++ wrapper.
+          cat > user-config.jam <<EOF
+using clang : mingw : ${winCXX} :
+  <archiver>${llvmMingw}/bin/llvm-ar
+  <ranlib>${llvmMingw}/bin/llvm-ranlib
+  <rc>${winPrefix}-windres
+  <cxxflags>-ffp-contract=off <cxxflags>-fno-fast-math ;
+EOF
+          ./b2 --user-config=user-config.jam \
+            toolset=clang-mingw target-os=windows \
+            address-model=64 architecture=x86 binary-format=pe abi=ms \
+            threading=multi link=static runtime-link=shared variant=release \
+            --layout=system \
+            -s NO_BZIP2=1 -s NO_LZMA=1 -s NO_ZSTD=1 -s NO_ZLIB=1 --disable-icu \
+            --with-context --with-filesystem --with-iostreams \
+            --with-serialization --with-program_options \
+            --prefix="$out" install
+          runHook postBuild
+        '';
+        dontConfigure = true;
+        dontInstall = true; # b2 ... install runs in buildPhase
+      };
+
+      # The Windows cross of the from-scratch 8.0 derivation. overrideAttrs keeps `fdb`'s postPatch
+      # (fmt/msgpack/toml11 local-tarball rewrites + the docs gate), preConfigure and host codegen
+      # tools (dotnet/python/git); swaps the compiler (toolchain file), the deps (prebuilt boost/zlib/
+      # lz4 via -D, TLS off, jemalloc off, msgpack boostless), the ninja target and the install.
+      mkFdbWindows =
+        { pname, ninjaTarget, installCmds }:
+        fdb.overrideAttrs (old: {
+          inherit pname;
+          buildInputs = [ ]; # no Linux openssl/lz4/zlib/jemalloc; Windows deps come in via -D below
+          LLVM_MINGW = "${llvmMingw}";
+          cmakeFlags = [
+            "-DCMAKE_TOOLCHAIN_FILE=${self}/cmake/llvm-mingw.cmake"
+            "-DCMAKE_BUILD_TYPE=Release"
+            "-DUSE_JEMALLOC=OFF" # jemalloc also auto-off on Windows in ConfigureCompiler, belt+braces
+            "-DWITH_TLS=OFF" # no openssl in the cross closure
+            "-DMSGPACK_USE_BOOST=OFF" # boostless msgpack — FDB only uses packer/sbuffer/unpack
+            "-DWITH_ROCKSDB=OFF"
+            "-DBUILD_TESTING=OFF"
+            "-DWITH_SWIFT=OFF"
+            "-DWITH_PYTHON_BINDING=OFF"
+            "-DWITH_JAVA_BINDING=OFF"
+            "-DWITH_GO_BINDING=OFF"
+            "-DWITH_RUBY_BINDING=OFF"
+            "-DWITH_DOCUMENTATION=OFF"
+            "-DBOOST_ROOT=${boostWin}"
+            # OpenSSL is a hard dep of flow core + fz picotls even with TLS off (see opensslWin).
+            "-DOPENSSL_ROOT_DIR=${opensslWin}"
+            "-DOPENSSL_INCLUDE_DIR=${opensslWin}/include"
+            "-DOPENSSL_CRYPTO_LIBRARY=${opensslWin}/lib/libcrypto.a"
+            "-DOPENSSL_SSL_LIBRARY=${opensslWin}/lib/libssl.a"
+            "-DZLIB_INCLUDE_DIR=${zlibWin}/include"
+            "-DZLIB_LIBRARY=${zlibWin}/lib/libz.a"
+            "-DLZ4_ROOT=${lz4Win}"
+            "-DLZ4_INCLUDE_DIR=${lz4Win}/include"
+            "-DLZ4_LIBRARY=${lz4Win}/lib/liblz4.a"
+            "-Ddotnet_EXECUTABLE=${pkgs.dotnet-sdk_9}/bin/dotnet"
+            "-Dbenchmark_ROOT=${pkgs.gbenchmark}"
+          ];
+          ninjaFlags = [ ninjaTarget ];
+          installPhase = ''
+            runHook preInstall
+            ${installCmds}
+            runHook postInstall
+          '';
+          dontStrip = false;
+        });
+
+      libfdbcWindows = mkFdbWindows {
+        pname = "foundationdb-vsekai-libfdb_c-windows";
+        ninjaTarget = "fdb_c";
+        installCmds = ''
+          mkdir -p "$out/lib" "$out/include"
+          cp "$(find . -name 'fdb_c.dll' -type f | head -1)" "$out/lib/"
+          cp "$(find . -name 'libfdb_c.dll.a' -o -name 'fdb_c.lib' -type f 2>/dev/null | head -1)" "$out/lib/" 2>/dev/null || true
+          cp "$src/bindings/c/foundationdb/fdb_c.h" "$out/include/" 2>/dev/null || true
+          cp fdbclient/include/fdbclient/fdb_c_options.g.h "$out/include/" 2>/dev/null || true
+        '';
+      };
+
+      fdbserverWindows = mkFdbWindows {
+        pname = "foundationdb-vsekai-fdbserver-windows";
+        ninjaTarget = "fdbserver";
+        installCmds = ''
+          mkdir -p "$out/bin"
+          cp "$(find . -name 'fdbserver.exe' -type f | head -1)" "$out/bin/"
+        '';
+      };
+
+      netphysdWindows = mkFdbWindows {
+        pname = "foundationdb-vsekai-netphysd-windows";
+        ninjaTarget = "netphysd";
+        installCmds = ''
+          mkdir -p "$out/bin"
+          cp "$(find . -name 'netphysd.exe' -type f | head -1)" "$out/bin/"
+        '';
+      };
+
       # Fast incremental dev loop. Same toolchain and inputs as `fdb` (inputsFrom pulls in its
       # stdenv gcc-16, cmake/ninja/pkg-config/git/which/dotnet-sdk_9/python-with-jinja2, and
       # openssl/lz4/zlib/jemalloc with their NIX_CFLAGS_COMPILE), so a `ninja` build in the shell
@@ -266,6 +503,17 @@
         libnetphys = libnetphysDrv;
         netphysd = netphysdDrv;
         netphys-gate = netphysGateDrv;
+
+        # Plan C/D Windows cross outputs (llvm-mingw). The toolchain + its cross deps are exposed too
+        # so each can be validated on its own (the hard dep is boost-windows).
+        llvm-mingw = llvmMingw;
+        zlib-windows = zlibWin;
+        lz4-windows = lz4Win;
+        boost-windows = boostWin;
+        openssl-windows = opensslWin;
+        libfdb_c-windows = libfdbcWindows;
+        fdbserver-windows = fdbserverWindows;
+        netphysd-windows = netphysdWindows;
       };
 
       # The Nix closures ARE the layer seal (Plan I Stage 7/8, CI). These assertions are the

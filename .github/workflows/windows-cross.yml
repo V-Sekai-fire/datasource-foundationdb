@@ -1,0 +1,62 @@
+name: Windows cross (llvm-mingw)
+
+# Replaces the retired windows-boost-test.yml vcpkg job. The Windows binaries are cross-built on a
+# Linux runner from the Nix flake with the mstorsjo/llvm-mingw toolchain -- "NixOS-only, even for
+# Windows". No windows-2025 runner is needed; BUGGIFY-on-Windows is a deferred follow-up.
+
+on:
+  pull_request:
+    branches:
+      - main
+      - release-8.0
+
+permissions:
+  contents: read
+
+jobs:
+  windows-cross:
+    name: nix build the Windows cross outputs
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@526118121621777ccd86f79b04685a9319637641 # v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Build fdb_c.dll (.#libfdb_c-windows)
+        run: nix build --impure --print-build-logs '.#libfdb_c-windows'
+
+      - name: Verify fdb_c.dll is PE32+
+        run: |
+          dll="$(find ./result -name 'fdb_c.dll' | head -1)"
+          echo "dll=$dll"; file "$dll"
+          file "$dll" | grep -q 'PE32+' || { echo 'not PE32+'; exit 1; }
+
+      - name: Build fdbserver.exe (.#fdbserver-windows)
+        run: nix build --impure --print-build-logs '.#fdbserver-windows' -o result-fdbserver
+
+      - name: Verify fdbserver.exe is PE32+
+        run: |
+          exe="$(find ./result-fdbserver -name 'fdbserver.exe' | head -1)"
+          echo "exe=$exe"; file "$exe"
+          file "$exe" | grep -q 'PE32+' || { echo 'not PE32+'; exit 1; }
+
+      # netphysd's prod driver is still POSIX-only (epoll/eventfd/getrandom); it does not cross yet.
+      # Keep it in CI as a non-blocking signal so the day the seam-B Winsock/IOCP port lands, this
+      # turns green on its own. See packaging/windows/README.md.
+      - name: Build netphysd.exe (.#netphysd-windows) -- non-blocking
+        id: netphysd
+        continue-on-error: true
+        run: nix build --impure --print-build-logs '.#netphysd-windows' -o result-netphysd
+
+      - name: Verify netphysd.exe is PE32+ -- non-blocking
+        if: steps.netphysd.outcome == 'success'
+        continue-on-error: true
+        run: |
+          exe="$(find ./result-netphysd -name 'netphysd.exe' | head -1)"
+          echo "exe=$exe"; file "$exe"
+          file "$exe" | grep -q 'PE32+' || { echo 'not PE32+'; exit 1; }
