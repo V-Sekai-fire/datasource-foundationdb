@@ -26,9 +26,11 @@
 #include "fdbserver/netphys/INetphysTxn.h"
 #include "fdbserver/netphys/NetphysWire.h"
 
+#include <coroutine> // the carved core is co_await-based; libnetphys must not lean on a consumer for this
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <vector>
 
 // fz_quic is the sans-io transport core; it is linked into libnetphys (buildInputs = contrib/fz) and
@@ -41,6 +43,106 @@ namespace netphys {
 
 // The referee outcomes the guest / wire observe (HidamaWt.cpp:28, FlowRVStore.cpp doGuardedCommit).
 enum Outcome : int { OUT_COMMITTED = 0, OUT_DENIED = 1, OUT_CONFLICT = 2, OUT_ERR = 3 };
+
+// The authority action codes the wire carries (NetphysWire.h WireOp; HidamaWt.cpp:27).
+enum AuthAction : int { ACTION_GRAB = 0, ACTION_TAKE = 1, ACTION_STATE = 2, ACTION_RELEASE = 3 };
+
+namespace detail {
+
+// Authority keyspace (spec/Hidama + netphys_gen.py; HidamaWt.cpp:44-76): tag byte, big-endian zone,
+// big-endian gid. Carried verbatim out of the Flow workload; the only change is std bytes for StringRef.
+inline ByteString authKey(uint8_t p_tag, uint32_t p_zone, uint32_t p_gid) {
+	ByteString key(9, '\0');
+	key[0] = (char)p_tag;
+	for (int i = 0; i < 4; i++) {
+		key[1 + i] = (char)(p_zone >> (24 - 8 * i));
+	}
+	for (int i = 0; i < 4; i++) {
+		key[5 + i] = (char)(p_gid >> (24 - 8 * i));
+	}
+	return key;
+}
+inline ByteString valueU32(uint32_t p_value) {
+	ByteString value(4, '\0');
+	for (int i = 0; i < 4; i++) {
+		value[i] = (char)(p_value >> (24 - 8 * i));
+	}
+	return value;
+}
+inline ByteString valueU64(uint64_t p_value) {
+	ByteString value(8, '\0');
+	for (int i = 0; i < 8; i++) {
+		value[i] = (char)(p_value >> (56 - 8 * i));
+	}
+	return value;
+}
+inline uint32_t bigEndianU32(ByteView p_value) {
+	uint32_t result = 0;
+	for (int i = 0; i < 4 && i < (int)p_value.size(); i++) {
+		result = (result << 8) | (uint8_t)p_value[i];
+	}
+	return result;
+}
+inline uint64_t bigEndianU64(ByteView p_value) {
+	uint64_t result = 0;
+	for (int i = 0; i < 8 && i < (int)p_value.size(); i++) {
+		result = (result << 8) | (uint8_t)p_value[i];
+	}
+	return result;
+}
+
+} // namespace detail
+
+/*
+ * rebacApply — the REBAC authority commit, carved VERBATIM from HidamaWt.cpp:104-136 (Authority.lean:
+ * holds=9, owner/controls=4, clock=5), made `Txn`-generic. The only edits versus the Flow original are
+ * the seam swaps the carve mandates: `Transaction tr(cx)` + `tr.get/set/clear/commit` -> the `Txn&`
+ * seam-A methods, `Optional<Value>` -> `std::optional<ByteString>`, and `catch (Error&) e.code()` ->
+ * `catch (TxnError&) e.code`. The 1020 (not_committed) branch stays terminal CONFLICT -- never routed
+ * through onError -- so the conflict is observable (the zero-forks proof). Logic unchanged.
+ */
+template <class Txn>
+typename Txn::template Result<int> rebacApply(Txn& p_txn,
+                                              uint32_t p_zone,
+                                              uint32_t p_gid,
+                                              uint32_t p_player,
+                                              int p_action) {
+	try {
+		std::optional<ByteString> holds = co_await p_txn.get(detail::authKey(9, p_zone, p_gid));
+		std::optional<ByteString> owner = co_await p_txn.get(detail::authKey(4, p_zone, p_gid));
+		std::optional<ByteString> clock = co_await p_txn.get(detail::authKey(5, p_zone, p_gid));
+		uint64_t clockValue = clock.has_value() ? detail::bigEndianU64(*clock) : 0;
+		bool blocked = holds.has_value() && detail::bigEndianU32(*holds) != p_player; // held by another
+		if (p_action == ACTION_GRAB || p_action == ACTION_TAKE) {
+			if (blocked) {
+				co_return OUT_DENIED;
+			}
+			if (p_action == ACTION_GRAB) {
+				p_txn.set(detail::authKey(9, p_zone, p_gid), detail::valueU32(p_player));
+			}
+			p_txn.set(detail::authKey(4, p_zone, p_gid), detail::valueU32(p_player)); // a grab takes controls too
+		} else if (p_action == ACTION_STATE) {
+			uint32_t controller = owner.has_value() ? detail::bigEndianU32(*owner) : 0;
+			if (controller != p_player) {
+				co_return OUT_DENIED;
+			}
+			p_txn.set(detail::authKey(2, p_zone, p_gid), detail::valueU32(p_player)); // stand-in transform
+		} else { // RELEASE
+			if (!(holds.has_value() && detail::bigEndianU32(*holds) == p_player)) {
+				co_return OUT_DENIED;
+			}
+			p_txn.clear(detail::authKey(9, p_zone, p_gid));
+		}
+		p_txn.set(detail::authKey(5, p_zone, p_gid), detail::valueU64(clockValue + 1));
+		co_await p_txn.commit();
+		co_return OUT_COMMITTED;
+	} catch (TxnError& error) {
+		if (error.code == TXN_NOT_COMMITTED) {
+			co_return OUT_CONFLICT; // 1020: the observed conflict, terminal (never onError)
+		}
+		co_return OUT_ERR;
+	}
+}
 
 // One browser peer: its fz_quic engine, keyed in the demux map by (ip,port). Prod uses full
 // NetworkAddress-equivalent (ip,port); the gate uses the sim peer address.
