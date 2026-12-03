@@ -169,6 +169,19 @@ public:
 		(void)p_count;
 	}
 
+	// The entropy SOURCE for the guest's getrandom() syscall (the carved FlowRV Linux bridge). Prod draws
+	// from the kernel getrandom(2); the sim gate overrides this hook with a seeded deterministicRandom().
+	void random_fill(uint8_t* r_buf, size_t p_count) override {
+		size_t done = 0;
+		while (done < p_count) {
+			ssize_t got = getrandom(r_buf + done, p_count - done, 0);
+			if (got <= 0) {
+				break;
+			}
+			done += (size_t)got;
+		}
+	}
+
 	size_t udp_poll(uint32_t* r_from_ip, uint16_t* r_from_port, uint8_t* r_buf, size_t p_cap) override {
 		struct sockaddr_in from;
 		socklen_t fromLength = sizeof from;

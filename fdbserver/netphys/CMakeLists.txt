@@ -11,8 +11,12 @@
 # wire codecs (now) and the carved RelEngine evaluator (once FENCE lands + the box frees).
 add_library(netphys STATIC
   NetphysWire.cpp
-  # RelEngine.cpp        # TODO carve: the relational evaluator, templated over Txn (drop Transaction*)
-  # NetphysCore.cpp      # TODO fill:  non-template glue (fz demux, 64 Hz world loop, ELF asset fold)
+  # The carved COMPUTE layer is header-only, by necessity: the interpreter (FlowRV.h), the relational
+  # evaluator (RelEngine.h) and the core (NetphysCore.h: rebacApply / doGuardedCommit / query / the ELF
+  # asset fold / the 64 Hz tick / the fz edge pump) are all TEMPLATED over the NetphysTxn concept (seam
+  # A), so they are instantiated in each consumer TU -- the gate over the Flow Transaction adapter, and
+  # netphysd over the libfdb_c CTask adapter. That is exactly what keeps libnetphys.a flow-free: Flow is
+  # named only where the gate instantiates the templates, never in this archive.
 )
 target_include_directories(netphys PUBLIC
   ${CMAKE_SOURCE_DIR})                 # so #include "fdbserver/netphys/*.h" resolves
