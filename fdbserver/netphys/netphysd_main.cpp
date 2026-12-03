@@ -610,6 +610,13 @@ struct Island {
 	// is rebuilt each tick from the wire; it is a documented contract (NetphysCore.h), not a diagnostic,
 	// and drives which bodies belong to which sub-island -- the input Stage C/D lease + merge logic reads.
 	std::map<uint32_t, std::vector<uint32_t>> repMembers;
+
+	// Stage C lease state (only meaningful when lease mode is on). epoch is the fence token this node
+	// holds for the island; tick is the durable committed-tick CAS counter (persisted at
+	// authKey(LEASE_STATE_TAG, zone, 0)); it advances once per committed sim tick and is inherited on a
+	// takeover, so a survivor resumes the deterministic trajectory bit-identically.
+	uint64_t epoch = 0;
+	uint64_t tick = 0;
 };
 
 } // namespace
@@ -642,6 +649,21 @@ int main(int argc, char** argv) {
 			zones.push_back(zone);
 	}
 	const uint32_t cubeCount = (uint32_t)strtoul(envOr("NETPHYSD_CUBE_COUNT", "16").c_str(), nullptr, 10);
+	// Stage C: the island-lease. With NETPHYSD_LEASE=0 (default) the node eagerly owns every zone in the
+	// list with no lease -- byte-for-byte the Stage B behavior. With NETPHYSD_LEASE=1 the zone list is the
+	// CANDIDATE set: the node claims only idle/expired islands (fencing out dead owners by epoch), steps
+	// only those it holds, renews on NETPHYSD_LEASE_RENEW_MS (independent of the 64 Hz tick), and drops an
+	// island the moment it is fenced out. NETPHYSD_NODE_ID is this node's owner id (required, must be > 0).
+	const bool leaseMode = atoi(envOr("NETPHYSD_LEASE", "0").c_str()) != 0;
+	const uint64_t nodeId = strtoull(envOr("NETPHYSD_NODE_ID", "0").c_str(), nullptr, 10);
+	const uint64_t leaseTtlMs = strtoull(envOr("NETPHYSD_LEASE_TTL_MS", "3000").c_str(), nullptr, 10);
+	uint64_t leaseRenewMs = strtoull(envOr("NETPHYSD_LEASE_RENEW_MS", "0").c_str(), nullptr, 10);
+	if (leaseRenewMs == 0)
+		leaseRenewMs = leaseTtlMs / 3 > 0 ? leaseTtlMs / 3 : 1; // renew well before expiry
+	if (leaseMode && nodeId == 0) {
+		std::fprintf(stderr, "netphysd: NETPHYSD_LEASE=1 requires NETPHYSD_NODE_ID > 0\n");
+		return 1;
+	}
 	std::string guestSha = envOr("NETPHYSD_GUEST_SHA", "");
 	std::string certDir = envOr("NETPHYSD_CERT_DIR", "/tmp"); // mounted, hot-reloadable
 	std::string seedFile = envOr("NETPHYSD_CA_SEED_FILE", ""); // Bao-sourced CA signing seed (base64)
@@ -805,7 +827,20 @@ int main(int argc, char** argv) {
 	// other until the clients' committed authority inputs diverge them. A single-zone list builds exactly
 	// one island, reproducing the prior single-world bring-up.
 	std::map<uint32_t, Island> islands;
-	for (uint32_t z : zones) {
+
+	// Wall-clock ms for lease expiry/renew (CLOCK_REALTIME: two netphysd on one host share it; across
+	// hosts the TTL absorbs skew, and the fence is the epoch, never the clock).
+	auto nowMs = []() -> uint64_t {
+		struct timespec realtime;
+		clock_gettime(CLOCK_REALTIME, &realtime);
+		return (uint64_t)realtime.tv_sec * 1000ull + (uint64_t)realtime.tv_nsec / 1000000ull;
+	};
+
+	// Construct + start one island's resident world. Shared by the Stage B eager path and the Stage C
+	// claim path; epoch/tick are the lease state the island inherits (0/0 when lease is off). Every island
+	// loads the SAME content-addressed guest ELF from the SAME deterministic initial state, so a fresh or
+	// taken-over island reproduces the trajectory bit-identically given the same committed inputs.
+	auto bringUpIsland = [&](uint32_t z, uint64_t epoch, uint64_t tick) {
 		auto entry = islands.try_emplace(z, ioDriver, z, cubeCount);
 		Island& island = entry.first->second;
 		island.core.setWorldZone(z);
@@ -818,14 +853,90 @@ int main(int argc, char** argv) {
 		CTask<bool> begin = island.core.beginResidentWorld(txn);
 		island.worldUp = runToCompletion(loop, epollFd, begin, false);
 		fdb_transaction_destroy(t);
+		island.epoch = epoch;
+		island.tick = tick;
 		island.lastSimTickUs = ioDriver.now_us() - netphys::TICK_PERIOD_US; // fire the first sim tick promptly
 		std::fprintf(stderr,
-		             "netphysd: island zone=%u resident MuJoCo world %s (cubes=%u, guest sha prefix %.12s)\n",
+		             "netphysd: island zone=%u resident MuJoCo world %s (cubes=%u epoch=%llu tick=%llu sha %.12s)\n",
 		             z,
 		             island.worldUp ? "UP -- stepping per committed-op tick" : "FAILED to load",
 		             island.cubeCount,
+		             (unsigned long long)epoch,
+		             (unsigned long long)tick,
 		             guestSha.c_str());
+	};
+
+	// Stage C: claim every candidate zone we do not already hold. leaseClaim takes only idle/expired
+	// islands (a live owner's lease blocks us), bumping the epoch to fence the old owner and inheriting
+	// the durable tick; a claimed island is then brought up at that epoch/tick.
+	auto leaseClaimPass = [&]() {
+		for (uint32_t z : zones) {
+			if (islands.contains(z)) {
+				continue;
+			}
+			FDBTransaction* t = freshTxn();
+			FdbCTxn txn{ t };
+			CTask<netphys::ClaimResult> claim = netphys::leaseClaim(txn, z, nodeId, nowMs(), leaseTtlMs);
+			netphys::ClaimResult result = runToCompletion(loop, epollFd, claim, netphys::ClaimResult{});
+			fdb_transaction_destroy(t);
+			if (result.claimed) {
+				std::fprintf(stderr,
+				             "netphysd: node %llu CLAIMED island zone=%u (epoch=%llu, durable tick=%llu)\n",
+				             (unsigned long long)nodeId,
+				             z,
+				             (unsigned long long)result.epoch,
+				             (unsigned long long)result.tick);
+				bringUpIsland(z, result.epoch, result.tick);
+			}
+		}
+	};
+
+	// Stage C: renew every held island's lease on a cadence INDEPENDENT of the 64 Hz tick. A renew that is
+	// fenced out means another node claimed the island (bumping the epoch past ours): stop its world and
+	// drop it from the leased set.
+	auto leaseRenewPass = [&]() {
+		std::vector<uint32_t> lost;
+		for (std::pair<const uint32_t, Island>& entry : islands) {
+			FDBTransaction* t = freshTxn();
+			FdbCTxn txn{ t };
+			CTask<bool> renew =
+			    netphys::leaseRenew(txn, entry.second.zone, nodeId, entry.second.epoch, nowMs(), leaseTtlMs);
+			bool ok = runToCompletion(loop, epollFd, renew, false);
+			fdb_transaction_destroy(t);
+			if (!ok) {
+				lost.push_back(entry.second.zone);
+			}
+		}
+		for (uint32_t z : lost) {
+			auto it = islands.find(z);
+			if (it == islands.end()) {
+				continue;
+			}
+			std::fprintf(stderr,
+			             "netphysd: node %llu LOST island zone=%u (fenced out) -- dropping\n",
+			             (unsigned long long)nodeId,
+			             z);
+			if (it->second.worldUp) {
+				it->second.core.stopResidentWorld();
+			}
+			islands.erase(it);
+		}
+	};
+
+	if (leaseMode) {
+		std::fprintf(stderr,
+		             "netphysd: LEASE MODE node=%llu ttl=%llums renew=%llums candidate zones=%zu\n",
+		             (unsigned long long)nodeId,
+		             (unsigned long long)leaseTtlMs,
+		             (unsigned long long)leaseRenewMs,
+		             zones.size());
+		leaseClaimPass();
+	} else {
+		for (uint32_t z : zones) {
+			bringUpIsland(z, 0, 0);
+		}
 	}
+	uint64_t lastLeasePassMs = nowMs();
 
 	// 6. the server epoll loop: one fz_quic server engine per browser peer (demuxed by source address).
 	struct ServerPeer {
@@ -889,6 +1000,14 @@ int main(int argc, char** argv) {
 	uint64_t served = 0, broadcasts = 0;
 	while (!g_stop && (deadline == 0 || (int64_t)time(nullptr) < deadline)) {
 		struct epoll_event events[8];
+		// Stage C: renew held leases and pick up newly-idle/expired candidates on a wall-clock cadence,
+		// independent of the 64 Hz tick. renew first (drop anything we were fenced out of), then claim (a
+		// survivor takes over a dead peer's expired islands here).
+		if (leaseMode && nowMs() - lastLeasePassMs >= leaseRenewMs) {
+			leaseRenewPass();
+			leaseClaimPass();
+			lastLeasePassMs = nowMs();
+		}
 		// Event-driven sleep: block until the next real event -- the next 64 Hz sim tick, or a peer's
 		// fz_quic timer -- instead of spinning on a fixed poll. With idle sessions the loop sleeps until
 		// the next tick (~0% CPU) rather than busy-waiting. PROD ONLY: the sim gate drives its own loop off
@@ -913,6 +1032,8 @@ int main(int argc, char** argv) {
 		int timeoutMs = (int)((waitUs + 999) / 1000); // round up; 0 only when a tick is due right now
 		if (timeoutMs > 1000)
 			timeoutMs = 1000; // cap so SIGHUP / cert rotation still gets serviced when fully idle
+		if (leaseMode && timeoutMs > (int)leaseRenewMs)
+			timeoutMs = (int)leaseRenewMs; // never sleep past the next renew, or a held lease could expire
 		int ready = epoll_wait(epollFd, events, 8, timeoutMs);
 		uint64_t t = ioDriver.now_us();
 		if (ready > 0) {
@@ -1187,6 +1308,7 @@ int main(int argc, char** argv) {
 		// Each island's step is deterministic, so a double-run of the same island yields a bit-identical
 		// per-tick digest sequence (the determinism bar). The STATE feed carries every island's cubes to
 		// every peer (the consistent union), each packet stamped with its island zone in subIndex.
+		std::vector<uint32_t> fencedOut; // Stage C: zones fenced out this tick, erased after the loop
 		for (std::pair<const uint32_t, Island>& islandEntry : islands) {
 			Island& island = islandEntry.second;
 			if (!(island.worldUp && t - island.lastSimTickUs >= netphys::TICK_PERIOD_US))
@@ -1226,27 +1348,74 @@ int main(int argc, char** argv) {
 				island.repMembers.clear();
 				for (netphys::CubePose const& pose : island.poses)
 					island.repMembers[pose.flags >> 8].push_back(pose.gid);
-				FDBTransaction* t3 = freshTxn();
+				// This tick's state writes: each awake cube's transform plus the world digest. Asleep cubes
+				// keep their last transform, so they are skipped unless a late joiner forced a full snapshot.
+				std::vector<std::pair<netphys::ByteString, std::optional<netphys::ByteString>>> stateWrites;
 				for (netphys::CubePose const& pose : island.poses) {
 					if ((pose.flags & 1u) && !island.forceBroadcast)
 						continue; // asleep cube: its transform is unchanged, skip the write
 					uint8_t tf[TF_LEN];
 					encodeTransform(pose, tf);
-					fdb_transaction_set(t3,
-					                    (const uint8_t*)netphys::detail::authKey(TF_TAG, island.zone, pose.gid).data(),
-					                    9,
-					                    tf,
-					                    TF_LEN);
+					stateWrites.emplace_back(netphys::detail::authKey(TF_TAG, island.zone, pose.gid),
+					                         netphys::ByteString((const char*)tf, TF_LEN));
 				}
-				fdb_transaction_set(t3,
-				                    (const uint8_t*)netphys::detail::authKey(11, island.zone, 0).data(),
-				                    9,
-				                    (const uint8_t*)netphys::detail::valueU64(digest).data(),
-				                    8);
-				FdbCTxn tx{ t3 };
-				CTask<netphys::Unit> c = tx.commit();
-				runToCompletion(loop, epollFd, c, netphys::Unit{});
-				fdb_transaction_destroy(t3);
+				stateWrites.emplace_back(netphys::detail::authKey(11, island.zone, 0),
+				                         netphys::detail::valueU64(digest));
+
+				if (leaseMode) {
+					// Stage C: the FENCED per-tick commit. The state writes land in ONE serializable txn only
+					// if we still hold the lease at our epoch AND the durable tick == island.tick (which it then
+					// advances). A superseded owner is CAS-rejected having written NOTHING -- this IS
+					// IslandLease.lean at_most_one_writer. A fence rejection means we lost the island: drop it.
+					FDBTransaction* t3 = freshTxn();
+					FdbCTxn tx{ t3 };
+					CTask<int> commit = netphys::leaseCommitTick(
+					    tx, island.zone, nodeId, island.epoch, island.tick, nowMs(), leaseTtlMs, stateWrites);
+					// A stall (runToCompletion timeout) is NOT a fence: default to CONFLICT so the tick is
+					// retried next loop rather than wrongly dropping a still-owned island.
+					int outcome = runToCompletion(loop, epollFd, commit, (int)netphys::LEASE_CONFLICT);
+					fdb_transaction_destroy(t3);
+					if (outcome == netphys::LEASE_COMMITTED) {
+						island.tick++; // the durable tick advanced; keep our prevTick in step
+					} else if (outcome == netphys::LEASE_FENCED) {
+						FDBTransaction* tr = freshTxn();
+						FdbCTxn rtx{ tr };
+						CTask<std::optional<netphys::keys::LeaseRecord>> rd = netphys::leaseRead(rtx, island.zone);
+						std::optional<netphys::keys::LeaseRecord> lr =
+						    runToCompletion(loop, epollFd, rd, std::optional<netphys::keys::LeaseRecord>{});
+						fdb_transaction_destroy(tr);
+						std::fprintf(stderr,
+						             "netphysd: node %llu FENCED OUT of island zone=%u mid-tick -- dropping "
+						             "(mine epoch=%llu tick=%llu; lease owner=%llu epoch=%llu)\n",
+						             (unsigned long long)nodeId,
+						             island.zone,
+						             (unsigned long long)island.epoch,
+						             (unsigned long long)island.tick,
+						             (unsigned long long)(lr ? lr->owner : 0),
+						             (unsigned long long)(lr ? lr->epoch : 0));
+						island.core.stopResidentWorld();
+						island.worldUp = false;
+						fencedOut.push_back(island.zone);
+						continue; // do not broadcast a tick we did not commit; the island is being dropped
+					}
+					// LEASE_CONFLICT: a transient serializable conflict; this tick is retried next loop turn.
+				} else {
+					FDBTransaction* t3 = freshTxn();
+					for (std::pair<netphys::ByteString, std::optional<netphys::ByteString>> const& write :
+					     stateWrites) {
+						if (write.second.has_value()) {
+							fdb_transaction_set(t3,
+							                    (const uint8_t*)write.first.data(),
+							                    (int)write.first.size(),
+							                    (const uint8_t*)write.second->data(),
+							                    (int)write.second->size());
+						}
+					}
+					FdbCTxn tx{ t3 };
+					CTask<netphys::Unit> c = tx.commit();
+					runToCompletion(loop, epollFd, c, netphys::Unit{});
+					fdb_transaction_destroy(t3);
+				}
 				if (!peers.empty()) {
 					for (netphys::CubePose const& pose : island.poses) {
 						if ((pose.flags & 1u) && !island.forceBroadcast)
@@ -1286,6 +1455,10 @@ int main(int argc, char** argv) {
 				}
 			}
 		}
+		// Stage C: erase islands fenced out mid-tick (deferred: the loop above must not erase from
+		// `islands` while iterating it). Their worlds were already stopped at the fence rejection.
+		for (uint32_t fencedZone : fencedOut)
+			islands.erase(fencedZone);
 	}
 	for (std::pair<const uint32_t, Island>& islandEntry : islands)
 		if (islandEntry.second.worldUp)
