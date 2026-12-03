@@ -88,7 +88,12 @@ static i64 netphys_tick(const void* out, u64 outLen, void* in, u64 inCap) {
 #define OUT_MAGIC 0x314F504Eu // 'NPO1'
 #define IN_MAGIC 0x3149504Eu // 'NPI1'
 // Output: u32 magic, u32 tick, u32 ncube, u32 nactive, u64 digest, u64 stepCount, then ncube * CubePose.
-// CubePose: double pos[3], double quat[4], u32 gid, u32 flags(bit0=asleep). 64 bytes.
+// CubePose: double pos[3], double quat[4], u32 gid, u32 flags. 64 bytes.
+// flags is a WIRE CONTRACT the host decodes (NetphysCore.h CubePose): bit0 = asleep (frozen this tick),
+// bit1 = forced-awake this tick, bits 8+ = the deterministic union-find island representative (the min
+// body index of the cube's AABB-overlap connected component, from the islanding pass below). The host
+// reads flags >> 8 to group cubes into sub-islands; bits 1 and 8+ were formerly the g_forcedDbg/g_repDbg
+// diagnostics and are now a promise to the host, so this packing must not change without the host.
 #define OUT_HEADER 32
 #define POSE_BYTES 64
 // Input: u32 magic, u32 nops, then nops * Op. Op: u32 opcode, u32 gid, double p[7]. 64 bytes.
