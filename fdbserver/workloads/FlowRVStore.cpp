@@ -854,14 +854,15 @@ struct FlowRVStoreWorkload : TestWorkload {
 				x[rd] = (int64_t)cur;
 		} break;
 		case 0x0f: // MISC-MEM: FENCE (f3=0, incl. the PAUSE hint) / FENCE.I (f3=1, ext:zifencei). Both are
-		           // architectural no-ops HERE, and no-op is a CONFORMING implementation -- not a shortcut:
+		           // architectural no-ops for THIS interpreter, and no-op is CONFORMING here -- not a shortcut:
 		           //  - FENCE orders the issuing hart's memory accesses only as observed by OTHER harts (and I/O).
-		           //    FlowRV is one in-order hart (a single x[]/pc/fpr, one serial step() loop; no hart array,
-		           //    no mhartid, no host/guest threads, no store buffer -- memWrite commits to the arena in
-		           //    program order). With nothing to reorder and no second hart to order against, FENCE has
-		           //    no observable effect. (This single-hart property is also WHY the sim is deterministic;
-		           //    multi-hart would inject ordering non-determinism. SMP throughput is fleet-level world
-		           //    sharding -- many single-hart worlds across cores -- never multiple harts inside one world.)
+		           //    This interpreter is the N=1 case: one in-order hart (a single x[]/pc/fpr, one serial
+		           //    step() loop; no hart array, no mhartid, no host/guest threads, no store buffer -- memWrite
+		           //    commits to the arena in program order). With nothing to reorder and no second hart to
+		           //    order against, FENCE has no observable effect, and that N=1 determinism is what the
+		           //    double-run digests check. This is NOT "no SMP ever": the multi-hart FlowRV model (being
+		           //    formalized in Lean4, single-hart = its N=1 restriction) gives FENCE real cross-hart
+		           //    ordering semantics -- then this case becomes a genuine barrier and must stop being a no-op.
 		           //  - FENCE.I needs no action because there is no decoded/translated-instruction cache: step()
 		           //    re-fetches and re-decodes from the arena every instruction, so self-modifying guest code
 		           //    (glibc/newlib) is seen immediately; a JIT would have to flush here, but there is none.
