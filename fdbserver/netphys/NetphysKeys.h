@@ -30,6 +30,13 @@ inline constexpr uint8_t LEASE_STATE_TAG = 13;
 // gid) -> valueU32(code). Written in the same transaction as the positional transform, so it always
 // agrees with it (the Record-Layer secondary-index discipline). Unused when positional keys are off.
 inline constexpr uint8_t TF_PTR_TAG = 14;
+// Stage E (warm-standby hot ghost) adds the per-tick world-op log: the owner folds the exact WorldOp
+// sequence it fed the sim this tick into the SAME fenced commit, keyed by the committed tick (gid slot).
+//   GHOST_OPS_TAG   authKey(GHOST_OPS_TAG, zone, tick) -> serialized WorldOp[]       -- the lockstep feed
+// A hot ghost on a neighbour owner replays this log tick-by-tick to shadow the island bit-identically
+// without committing. It is written only when the owner opts in (the op-log is off in Stage C/D), so a
+// non-ghosted deploy keeps the Stage C keyspace byte-for-byte. Tag 14 is the positional gid index.
+inline constexpr uint8_t GHOST_OPS_TAG = 15;
 
 // Authority key (spec/Hidama + netphys_gen.py; HidamaWt.cpp:44-76): tag byte, big-endian zone, big-endian
 // gid. 9 bytes.

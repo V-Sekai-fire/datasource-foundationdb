@@ -112,6 +112,46 @@ inline double getF64(const uint8_t* p) {
 }
 } // namespace world_wire
 
+// Stage E: the per-tick WorldOp log codec, shared by the owner (which folds its committed tick-op
+// sequence into the fenced commit at authKey(GHOST_OPS_TAG, zone, tick)) and the hot ghost (which reads
+// it back and replays it in lockstep). The layout is the guest IN-buffer op record verbatim (opcode u32,
+// gid u32, p[7] f64 == 64 bytes), prefixed with a u32 count, all little-endian -- the one encoding, so
+// what the owner feeds the sim is exactly what the ghost feeds its shadow, hence bit-identical.
+inline ByteString serializeWorldOps(std::vector<WorldOp> const& p_ops) {
+	using namespace world_wire;
+	std::vector<uint8_t> bytes(4 + p_ops.size() * (size_t)OP_BYTES, 0);
+	putU32(&bytes[0], (uint32_t)p_ops.size());
+	for (size_t i = 0; i < p_ops.size(); i++) {
+		uint8_t* record = &bytes[4 + i * (size_t)OP_BYTES];
+		putU32(record, p_ops[i].opcode);
+		putU32(record + 4, p_ops[i].gid);
+		for (int c = 0; c < 7; c++) {
+			putF64(record + 8 + (size_t)c * 8, p_ops[i].p[c]);
+		}
+	}
+	return ByteString((const char*)bytes.data(), bytes.size());
+}
+inline std::vector<WorldOp> deserializeWorldOps(ByteView p_blob) {
+	using namespace world_wire;
+	std::vector<WorldOp> ops;
+	if (p_blob.size() < 4) {
+		return ops;
+	}
+	const uint8_t* bytes = (const uint8_t*)p_blob.data();
+	uint32_t count = getU32(bytes);
+	for (uint32_t i = 0; i < count && 4 + (size_t)(i + 1) * (size_t)OP_BYTES <= p_blob.size(); i++) {
+		const uint8_t* record = bytes + 4 + (size_t)i * (size_t)OP_BYTES;
+		WorldOp op;
+		op.opcode = getU32(record);
+		op.gid = getU32(record + 4);
+		for (int c = 0; c < 7; c++) {
+			op.p[c] = getF64(record + 8 + (size_t)c * 8);
+		}
+		ops.push_back(op);
+	}
+	return ops;
+}
+
 namespace detail {
 
 // Authority keyspace (spec/Hidama + netphys_gen.py; HidamaWt.cpp:44-76): tag byte, big-endian zone,
@@ -417,6 +457,22 @@ public:
 		return (int)nactive;
 	}
 	bool residentWorldReady() const { return residentReady; }
+
+	// Stage E: hand a warm resident world between cores (hot-ghost promotion). A ghost that wins a fenced
+	// claim transfers its already-stepped FlowRV VM -- holding mjData at the shadow tick -- into the new
+	// owner Island, so the taken-over island resumes from the ghost's current tick with NO genesis replay.
+	// The resident guest cannot be loaded mid-trajectory, so the warm VM itself is what carries the state.
+	std::unique_ptr<FlowRV> detachWorld() {
+		residentReady = false;
+		worldLoaded = false;
+		return std::move(world);
+	}
+	void attachWorld(std::unique_ptr<FlowRV> p_world) {
+		world = std::move(p_world);
+		worldLoaded = world != nullptr;
+		residentReady = worldLoaded;
+	}
+
 	// Stop the resident guest cleanly (resume with the negative shutdown sentinel).
 	void stopResidentWorld() {
 		if (world && residentReady) {

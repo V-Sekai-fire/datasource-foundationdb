@@ -463,6 +463,40 @@ CTask<uint64_t> readStateTick(FdbCTxn& txn, uint32_t zone) {
 	co_return raw.has_value() ? netphys::keys::parseU64(*raw) : 0;
 }
 
+// ---- Stage E: the hot ghost's read side (heartbeat + the per-tick world-op log) --------------------
+// The owner proves liveness by progress: every fenced per-tick commit advances the durable tick (the
+// seq the ghost watches) and renews the lease carrying the monotonic epoch. A ghost reads both in one
+// txn: the lease (owner + epoch -- who holds the island and at what fence) and the durable tick (the
+// heartbeat). A stalled durable tick on the ghost's OWN monotonic clock is the missed-beat death signal.
+struct Heartbeat {
+	bool present = false;
+	uint64_t owner = 0;
+	uint64_t epoch = 0;
+	uint64_t durableTick = 0;
+};
+CTask<Heartbeat> readHeartbeat(FdbCTxn& txn, uint32_t zone) {
+	Heartbeat hb;
+	std::optional<netphys::ByteString> lraw =
+	    co_await txn.get(netphys::keys::authKey(netphys::keys::LEASE_TAG, zone, 0));
+	std::optional<netphys::ByteString> sraw =
+	    co_await txn.get(netphys::keys::authKey(netphys::keys::LEASE_STATE_TAG, zone, 0));
+	if (lraw.has_value()) {
+		std::optional<netphys::keys::LeaseRecord> lr = netphys::keys::parseLease(*lraw);
+		if (lr.has_value()) {
+			hb.present = true;
+			hb.owner = lr->owner;
+			hb.epoch = lr->epoch;
+		}
+	}
+	hb.durableTick = sraw.has_value() ? netphys::keys::parseU64(*sraw) : 0;
+	co_return hb;
+}
+// Read the WorldOp log the owner folded into the commit of tick `tick` -> tick+1 (nullopt == not present,
+// so the ghost steps that tick with no ops, matching an owner that fed an empty op set).
+CTask<std::optional<netphys::ByteString>> readOpLog(FdbCTxn& txn, uint32_t zone, uint64_t tick) {
+	co_return co_await txn.get(netphys::keys::authKey(netphys::keys::GHOST_OPS_TAG, zone, (uint32_t)tick));
+}
+
 // ---- base64url for the serverCertificateHashes pin (SHA-256 is the shared netphys::Sha256) --------
 std::string base64url(const uint8_t* p, size_t n) {
 	static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -672,6 +706,39 @@ struct Island {
 	std::vector<netphys::CubePose> prevPoses;
 };
 
+// Stage E: a hot GHOST -- a warm shadow of a NEIGHBOUR island, hosted on a node that owns a different
+// island (anti-affinity: owner and ghost are distinct node ids == distinct machines). It steps the
+// island's deterministic sim in lockstep with the live owner by replaying the owner's committed WorldOp
+// log tick by tick, staying bit-identical, but COMMITS NOTHING while the owner holds the lease. It
+// watches the owner's heartbeat on its OWN monotonic clock; on a missed-beat threshold it does a fenced
+// claim (epoch bump) and adopts its own current shadow state in ONE checkpoint -- no gap-tick replay,
+// because the shadow is already at the real-time-current tick. This is the PROVEN spike/5027 ghost.py,
+// ported to the production per-tick-input sim: the one adaptation is that the shadow stays AT the
+// owner's durable tick during normal operation (it never speculates on unseen player inputs) and runs
+// ahead only AFTER detection, where the owner is by definition silent so no new input can exist -- which
+// keeps the gap-stepping bit-identical to what the owner would have produced.
+struct Ghost {
+	Ghost(netphys::IIoDriver& p_io, uint32_t p_zone, uint32_t p_cubeCount)
+	  : core(p_io), zone(p_zone), cubeCount(p_cubeCount) {}
+
+	netphys::NetphysCore<FdbCTxn> core; // the shadow world (its own guest VM)
+	uint32_t zone = 0;
+	uint32_t cubeCount = 16;
+	bool worldUp = false;
+
+	uint64_t shadowTick = 0; // the absolute tick the shadow has stepped to (so digests line up with the owner)
+	std::vector<netphys::WorldOp> standingOps; // the last tick's HOLD ops, re-applied through the detect gap
+	std::vector<netphys::CubePose> poses; // the last read-back shadow pose set
+	uint64_t lastDigest = 0; // the shadow digest at shadowTick (the gate matches this to the owner's)
+
+	// Heartbeat watch, measured on the ghost's OWN monotonic clock (so owner clock skew cannot fool it).
+	// Armed only after one live beat is seen, else it would race the owner's own startup claim.
+	bool seen = false;
+	uint64_t lastSeq = 0; // the durable tick last seen to advance (the heartbeat seq)
+	uint64_t lastEpoch = 0;
+	uint64_t tLastChangeUs = 0; // monotonic us of the last observed heartbeat advance
+};
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -711,7 +778,19 @@ int main(int argc, char** argv) {
 	// Spike 5030: gate the positional (Morton) transform/body keyspace. Off keeps the plain keyspace
 	// byte-identical; the authority decision rows are unaffected either way.
 	g_positionalKeys = atoi(envOr("NETPHYS_POSITIONAL_KEYS", "0").c_str()) != 0;
-	const uint64_t nodeId = strtoull(envOr("NETPHYSD_NODE_ID", "0").c_str(), nullptr, 10);
+	// The owner id is the island-lease owner AND the anti-affinity key: one netphysd == one machine, so a
+	// distinct node id is a distinct machine. NETPHYSD_NODE_ID is authoritative; when it is unset we hash
+	// FLY_MACHINE_ID (FNV-1a) into a stable per-machine id so the Fly deploy never needs to assign one by
+	// hand and two machines never collide -- this is the owner-and-ghost-on-different-machines guarantee.
+	std::string flyMachineId = envOr("FLY_MACHINE_ID", "");
+	uint64_t nodeId = strtoull(envOr("NETPHYSD_NODE_ID", "0").c_str(), nullptr, 10);
+	if (nodeId == 0 && !flyMachineId.empty()) {
+		uint64_t hash = 1469598103934665603ull;
+		for (char character : flyMachineId) {
+			hash = (hash ^ (uint8_t)character) * 1099511628211ull;
+		}
+		nodeId = hash == 0 ? 1 : hash;
+	}
 	const uint64_t leaseTtlMs = strtoull(envOr("NETPHYSD_LEASE_TTL_MS", "3000").c_str(), nullptr, 10);
 	uint64_t leaseRenewMs = strtoull(envOr("NETPHYSD_LEASE_RENEW_MS", "0").c_str(), nullptr, 10);
 	if (leaseRenewMs == 0)
@@ -726,6 +805,32 @@ int main(int argc, char** argv) {
 	// lease passes it is released back for its node to re-claim (split). Default off -> Stage C behavior.
 	const bool mergeMode = leaseMode && atoi(envOr("NETPHYSD_MERGE", "0").c_str()) != 0;
 	const int splitHysteresis = atoi(envOr("NETPHYSD_SPLIT_TICKS", "6").c_str()); // separation passes before release
+
+	// Stage E: the warm-standby hot ghost. NETPHYS_GHOST is the comma-separated set of NEIGHBOUR zones
+	// this node shadows (empty == no ghost, so Stage C/D behaviour is byte-for-byte unchanged). The ghost
+	// needs the owner to fold its per-tick WorldOp log into the fenced commit: NETPHYS_GHOST_OPLOG=1 turns
+	// that on for the islands THIS node owns (so a neighbour's ghost can replay them). Anti-affinity is the
+	// distinct node id (one netphysd == one machine); FLY_MACHINE_ID is logged and, when NETPHYSD_NODE_ID
+	// is unset, hashed into the node id so two machines never collide. NETPHYS_GHOST_MISS_MS is the
+	// missed-beat death threshold on the ghost's own clock; NETPHYS_GHOST_OP_WINDOW bounds the op-log.
+	std::vector<uint32_t> ghostZones;
+	{
+		std::string list = envOr("NETPHYS_GHOST", "");
+		for (size_t pos = 0; pos < list.size();) {
+			size_t comma = list.find(',', pos);
+			std::string token = list.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+			uint32_t parsed = (uint32_t)strtoul(token.c_str(), nullptr, 10);
+			bool seen = false;
+			for (uint32_t existing : ghostZones)
+				seen = seen || existing == parsed;
+			if (parsed != 0 && !seen)
+				ghostZones.push_back(parsed);
+			pos = comma == std::string::npos ? list.size() : comma + 1;
+		}
+	}
+	const bool ghostOpLog = atoi(envOr("NETPHYS_GHOST_OPLOG", "0").c_str()) != 0;
+	const uint64_t ghostMissMs = strtoull(envOr("NETPHYS_GHOST_MISS_MS", "24").c_str(), nullptr, 10);
+	const uint64_t ghostOpWindow = strtoull(envOr("NETPHYS_GHOST_OP_WINDOW", "512").c_str(), nullptr, 10);
 	std::string guestSha = envOr("NETPHYSD_GUEST_SHA", "");
 	std::string certDir = envOr("NETPHYSD_CERT_DIR", "/tmp"); // mounted, hot-reloadable
 	std::string seedFile = envOr("NETPHYSD_CA_SEED_FILE", ""); // Bao-sourced CA signing seed (base64)
@@ -889,6 +994,7 @@ int main(int argc, char** argv) {
 	// other until the clients' committed authority inputs diverge them. A single-zone list builds exactly
 	// one island, reproducing the prior single-world bring-up.
 	std::map<uint32_t, Island> islands;
+	std::map<uint32_t, Ghost> ghosts; // Stage E: the neighbour islands this node shadows (empty unless NETPHYS_GHOST)
 
 	// Wall-clock ms for lease expiry/renew (CLOCK_REALTIME: two netphysd on one host share it; across
 	// hosts the TTL absorbs skew, and the fence is the epoch, never the clock).
@@ -1177,6 +1283,226 @@ int main(int argc, char** argv) {
 		}
 	};
 
+	// Stage E: construct + start one hot ghost's shadow world at genesis (the same content-addressed guest
+	// as the owner, so a fresh shadow is bit-identical until the op-log diverges them). ghostPass then
+	// replays the owner's op-log to catch the shadow up to the owner's current durable tick and hold it.
+	auto bringUpGhost = [&](uint32_t z) {
+		std::pair<std::map<uint32_t, Ghost>::iterator, bool> entry = ghosts.try_emplace(z, ioDriver, z, cubeCount);
+		Ghost& ghost = entry.first->second;
+		ghost.core.setWorldZone(z);
+		ghost.core.setGuest(netphys::ByteView("mujoco-guest"),
+		                    netphys::ByteView(guestSha.data(), guestSha.size()),
+		                    (uint64_t)256 * 1024 * 1024,
+		                    (uint64_t)8e9);
+		FDBTransaction* t = freshTxn();
+		FdbCTxn txn{ t };
+		CTask<bool> begin = ghost.core.beginResidentWorld(txn);
+		ghost.worldUp = runToCompletion(loop, epollFd, begin, false);
+		fdb_transaction_destroy(t);
+		ghost.shadowTick = 0;
+		ghost.tLastChangeUs = ioDriver.now_us();
+		std::fprintf(stderr,
+		             "netphysd: node %llu GHOST shadowing neighbour island zone=%u %s (miss=%llums)\n",
+		             (unsigned long long)nodeId,
+		             z,
+		             ghost.worldUp ? "UP -- lockstep replay of the owner op-log" : "FAILED to load",
+		             (unsigned long long)ghostMissMs);
+	};
+
+	// Stage E: one pass over every hot ghost. Read the owner heartbeat (lease owner/epoch + durable tick),
+	// replay the op-log up to that durable tick to hold lockstep, and watch for a missed beat on our OWN
+	// monotonic clock. On a miss: a fenced claim (the epoch bump that CAS-rejects the old owner), step the
+	// shadow over the detect gap with the standing holds, then adopt the shadow state in ONE fenced
+	// checkpoint -- a sub-tick durable handoff with zero gap replay -- and promote the warm world to an
+	// owned island. A false-positive miss costs only a correct, bit-identical handoff (the fence makes it
+	// safe), so the threshold can be as tight as the infra allows.
+	auto ghostPass = [&]() {
+		std::vector<uint32_t> promoted;
+		for (std::pair<const uint32_t, Ghost>& entry : ghosts) {
+			Ghost& ghost = entry.second;
+			if (!ghost.worldUp) {
+				continue;
+			}
+			FDBTransaction* ht = freshTxn();
+			FdbCTxn htx{ ht };
+			CTask<Heartbeat> hbTask = readHeartbeat(htx, ghost.zone);
+			Heartbeat hb = runToCompletion(loop, epollFd, hbTask, Heartbeat{});
+			fdb_transaction_destroy(ht);
+			uint64_t nowUs = ioDriver.now_us();
+			// Arm / refresh the death-watch. No owner yet, or a seq (durable tick) advance, resets the timer.
+			if (!hb.present || hb.owner == 0) {
+				ghost.seen = false;
+				ghost.tLastChangeUs = nowUs;
+			} else if (!ghost.seen || hb.durableTick != ghost.lastSeq || hb.epoch != ghost.lastEpoch) {
+				ghost.seen = true;
+				ghost.lastSeq = hb.durableTick;
+				ghost.lastEpoch = hb.epoch;
+				ghost.tLastChangeUs = nowUs;
+			}
+			// Lockstep: replay the op-log up to (never past) the owner's committed durable tick. Staying AT
+			// the durable tick is the production adaptation of ghost.py's real-time stepping -- the shadow
+			// never speculates on inputs the owner has not yet committed, so it cannot diverge.
+			bool faulted = false;
+			while (ghost.shadowTick < hb.durableTick) {
+				FDBTransaction* ot = freshTxn();
+				FdbCTxn otx{ ot };
+				CTask<std::optional<netphys::ByteString>> opTask = readOpLog(otx, ghost.zone, ghost.shadowTick);
+				std::optional<netphys::ByteString> opraw =
+				    runToCompletion(loop, epollFd, opTask, std::optional<netphys::ByteString>{});
+				fdb_transaction_destroy(ot);
+				std::vector<netphys::WorldOp> ops =
+				    opraw.has_value() ? netphys::deserializeWorldOps(*opraw) : std::vector<netphys::WorldOp>{};
+				uint64_t digest = 0;
+				int awake = ghost.core.stepWorldTick(ops, ghost.poses, digest);
+				if (awake < 0) {
+					std::fprintf(
+					    stderr, "netphysd: GHOST zone=%u shadow FAULTED during replay -- dropping\n", ghost.zone);
+					ghost.worldUp = false;
+					faulted = true;
+					break;
+				}
+				ghost.shadowTick++;
+				ghost.lastDigest = digest;
+				// Retain only the HOLD ops as the standing set stepped through a future detection gap.
+				ghost.standingOps.clear();
+				for (netphys::WorldOp const& op : ops) {
+					if (op.opcode == netphys::WORLD_HOLD) {
+						ghost.standingOps.push_back(op);
+					}
+				}
+			}
+			if (faulted) {
+				continue;
+			}
+			// Detection: an established owner whose seq has not advanced past the miss threshold is declared
+			// dead. Only claim a zone a DIFFERENT node owns (the anti-affinity) and only once caught up.
+			bool missed = ghost.seen && ghost.shadowTick >= hb.durableTick &&
+			              (nowUs - ghost.tLastChangeUs) > ghostMissMs * 1000ull && hb.owner != nodeId;
+			if (!missed) {
+				continue;
+			}
+			uint64_t durableBefore = hb.durableTick;
+			uint64_t tDetectUs = nowUs;
+			FDBTransaction* ct = freshTxn();
+			FdbCTxn ctx{ ct };
+			CTask<netphys::ClaimResult> claimTask = netphys::leaseClaim(ctx, ghost.zone, nodeId, nowMs(), leaseTtlMs);
+			netphys::ClaimResult claim = runToCompletion(loop, epollFd, claimTask, netphys::ClaimResult{});
+			fdb_transaction_destroy(ct);
+			uint64_t tClaimUs = ioDriver.now_us();
+			if (!claim.claimed) {
+				// The owner is still live (expiry not passed) or another standby won the claim race: no
+				// takeover. Reset the watch and keep shadowing; the fence guarantees we never double-write.
+				ghost.tLastChangeUs = ioDriver.now_us();
+				continue;
+			}
+			// Step the shadow to the real-time-current tick over the detection gap, with the standing holds.
+			// The owner is silent, so no unseen input can exist -- this is bit-identical to the trajectory the
+			// owner would itself have produced, which is why the one-shot adopt below is sound.
+			uint64_t sinceBeatUs = tClaimUs > ghost.tLastChangeUs ? tClaimUs - ghost.tLastChangeUs : 0;
+			uint64_t wantTick = durableBefore + sinceBeatUs / netphys::TICK_PERIOD_US;
+			while (ghost.shadowTick < wantTick) {
+				uint64_t digest = 0;
+				int awake = ghost.core.stepWorldTick(ghost.standingOps, ghost.poses, digest);
+				if (awake < 0) {
+					break;
+				}
+				ghost.shadowTick++;
+				ghost.lastDigest = digest;
+			}
+			// Adopt in ONE fenced checkpoint: the shadow's cube transforms + digest, jumping the durable tick
+			// straight to the shadow tick. Sole-writer-safe (the fence) + deterministic (the sim) == the
+			// state at this tick equals the owner's per-tick commit chain would have produced.
+			std::vector<std::pair<netphys::ByteString, std::optional<netphys::ByteString>>> stateWrites;
+			for (netphys::CubePose const& pose : ghost.poses) {
+				uint8_t tf[TF_LEN];
+				encodeTransform(pose, tf);
+				stateWrites.emplace_back(netphys::detail::authKey(TF_TAG, ghost.zone, pose.gid),
+				                         netphys::ByteString((const char*)tf, TF_LEN));
+			}
+			stateWrites.emplace_back(netphys::detail::authKey(11, ghost.zone, 0),
+			                         netphys::detail::valueU64(ghost.lastDigest));
+			FDBTransaction* at = freshTxn();
+			FdbCTxn atx{ at };
+			CTask<int> adoptTask = netphys::leaseAdoptCheckpoint(
+			    atx, ghost.zone, nodeId, claim.epoch, ghost.shadowTick, nowMs(), leaseTtlMs, stateWrites);
+			int adopt = runToCompletion(loop, epollFd, adoptTask, (int)netphys::LEASE_CONFLICT);
+			fdb_transaction_destroy(at);
+			uint64_t tAdoptUs = ioDriver.now_us();
+			if (adopt != netphys::LEASE_COMMITTED) {
+				std::fprintf(stderr,
+				             "netphysd: GHOST zone=%u adopt_checkpoint %s after claim -- dropping\n",
+				             ghost.zone,
+				             adopt == netphys::LEASE_FENCED ? "FENCED" : "CONFLICT");
+				ghost.core.stopResidentWorld();
+				ghost.worldUp = false;
+				promoted.push_back(ghost.zone);
+				continue;
+			}
+			// Promote: hand the warm world to a new owned island (no genesis replay). The sim loop steps and
+			// renews it from here exactly as any claimed island; reconstruct held cubes from the standing
+			// holds so a grabbed cube stays driven after the failover.
+			std::pair<std::map<uint32_t, Island>::iterator, bool> islEntry =
+			    islands.try_emplace(ghost.zone, ioDriver, ghost.zone, ghost.cubeCount);
+			Island& island = islEntry.first->second;
+			island.core.setWorldZone(ghost.zone);
+			island.core.setGuest(netphys::ByteView("mujoco-guest"),
+			                     netphys::ByteView(guestSha.data(), guestSha.size()),
+			                     (uint64_t)256 * 1024 * 1024,
+			                     (uint64_t)8e9);
+			island.core.attachWorld(ghost.core.detachWorld());
+			island.worldUp = true;
+			island.epoch = claim.epoch;
+			island.tick = ghost.shadowTick;
+			island.poses = ghost.poses;
+			island.lastSimTickUs = ioDriver.now_us() - netphys::TICK_PERIOD_US;
+			island.forceBroadcast = true;
+			for (netphys::WorldOp const& op : ghost.standingOps) {
+				HeldHand hand;
+				for (int a = 0; a < 3; a++) {
+					hand.pos[a] = hand.prevPos[a] = op.p[a];
+				}
+				for (int a = 0; a < 4; a++) {
+					hand.quat[a] = op.p[3 + a];
+				}
+				hand.havePrev = true;
+				island.held[op.gid] = hand;
+			}
+			std::fprintf(stderr,
+			             "netphysd: node %llu FAILOVER island zone=%u: owner missed beat; claimed epoch=%llu, "
+			             "adopted shadow tick=%llu (durable was %llu, gap=%llu ticks, cold-replay avoided); "
+			             "detect=%.2fms claim+adopt(handoff)=%.2fms freeze=0 ticks digest=%016llx\n",
+			             (unsigned long long)nodeId,
+			             ghost.zone,
+			             (unsigned long long)claim.epoch,
+			             (unsigned long long)ghost.shadowTick,
+			             (unsigned long long)durableBefore,
+			             (unsigned long long)(ghost.shadowTick - durableBefore),
+			             (double)(tDetectUs - ghost.tLastChangeUs) / 1000.0,
+			             (double)(tAdoptUs - tDetectUs) / 1000.0,
+			             (unsigned long long)ghost.lastDigest);
+			promoted.push_back(ghost.zone);
+		}
+		for (uint32_t z : promoted) {
+			ghosts.erase(z);
+		}
+	};
+
+	// Stage E: bring up the configured hot ghosts (neighbour islands). The ghost needs the lease fence to
+	// claim, so it is meaningful only in lease mode; a ghost of a zone this node itself owns is skipped.
+	if (leaseMode && !ghostZones.empty()) {
+		for (uint32_t z : ghostZones) {
+			if (islands.contains(z)) {
+				std::fprintf(
+				    stderr, "netphysd: NETPHYS_GHOST zone=%u is owned locally -- not ghosting own island\n", z);
+				continue;
+			}
+			bringUpGhost(z);
+		}
+	} else if (!ghostZones.empty()) {
+		std::fprintf(stderr,
+		             "netphysd: NETPHYS_GHOST set but NETPHYSD_LEASE=0 -- ghosts need the lease fence; ignored\n");
+	}
+
 	std::fprintf(stderr,
 	             "netphysd: serving WebTransport on udp 127.0.0.1:%u  islands=%zu  (fd %d)\n",
 	             (unsigned)port,
@@ -1197,6 +1523,11 @@ int main(int argc, char** argv) {
 				mergeSplitPass(); // Stage D: absorb predicted-colliding neighbours; release separated ones
 			}
 			lastLeasePassMs = nowMs();
+		}
+		// Stage E: step every hot ghost each loop turn (not on the slower lease cadence), so the shadow holds
+		// lockstep with the owner's op-log and a missed beat is detected promptly.
+		if (!ghosts.empty()) {
+			ghostPass();
 		}
 		// Event-driven sleep: block until the next real event -- the next 64 Hz sim tick, or a peer's
 		// fz_quic timer -- instead of spinning on a fixed poll. With idle sessions the loop sleeps until
@@ -1568,6 +1899,22 @@ int main(int argc, char** argv) {
 				stateWrites.emplace_back(netphys::detail::authKey(11, island.zone, 0),
 				                         netphys::detail::valueU64(digest));
 
+				// Stage E: fold this tick's exact WorldOp sequence into the SAME fenced commit, keyed by the
+				// tick it advances FROM (island.tick -> island.tick+1). A hot ghost replays it to shadow the
+				// island bit-identically. Bounded: clear the entry one window behind, so the log never grows
+				// past the ghost's worst-case lag. Off unless NETPHYS_GHOST_OPLOG=1, so Stage C/D is unchanged.
+				if (leaseMode && ghostOpLog) {
+					stateWrites.emplace_back(
+					    netphys::detail::authKey(netphys::keys::GHOST_OPS_TAG, island.zone, (uint32_t)island.tick),
+					    netphys::serializeWorldOps(tickOps));
+					if (island.tick >= ghostOpWindow) {
+						stateWrites.emplace_back(netphys::detail::authKey(netphys::keys::GHOST_OPS_TAG,
+						                                                  island.zone,
+						                                                  (uint32_t)(island.tick - ghostOpWindow)),
+						                         std::nullopt);
+					}
+				}
+
 				if (leaseMode) {
 					// Stage C: the FENCED per-tick commit. The state writes land in ONE serializable txn only
 					// if we still hold the lease at our epoch AND the durable tick == island.tick (which it then
@@ -1669,6 +2016,9 @@ int main(int argc, char** argv) {
 	for (std::pair<const uint32_t, Island>& islandEntry : islands)
 		if (islandEntry.second.worldUp)
 			islandEntry.second.core.stopResidentWorld();
+	for (std::pair<const uint32_t, Ghost>& ghostEntry : ghosts)
+		if (ghostEntry.second.worldUp)
+			ghostEntry.second.core.stopResidentWorld();
 
 	std::fprintf(stderr,
 	             "netphysd: shutting down (served=%llu broadcasts=%llu peers=%zu)\n",
