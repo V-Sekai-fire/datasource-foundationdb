@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -116,44 +117,65 @@ int main(int argc, char** argv) {
 	}
 	printf("seeded asset: %zu chunks in %zu commits (<=64 KiB each)\n", total, commits);
 
-	// 2. the initial cube world: 16 cubes, 4x4 grid, TF transform on authority tag 10 (TF_LEN=36).
-	const uint32_t ZONE = 7777, GRID = 4, CUBES = GRID * GRID;
-	doTxn([&](FDBTransaction* tr) {
-		for (uint32_t gi = 0; gi < CUBES; gi++) {
-			uint32_t gid = gi + 1;
-			uint32_t gx = gi % GRID, gy = gi / GRID;
-			uint8_t tf[36];
-			memset(tf, 0, sizeof tf);
-			putI64LE(tf + 0, (int64_t)gx * 500000 - 750000); // x micrometres, grid spacing 0.5 m
-			putI64LE(tf + 8, (int64_t)gy * 500000 - 750000); // y
-			putI64LE(tf + 16, 1000000); // z = 1.0 m (drops under gravity)
-			putI16LE(tf + 24, 0);
-			putI16LE(tf + 26, 0);
-			putI16LE(tf + 28, 0); // vel
-			putI16LE(tf + 30, 0);
-			putI16LE(tf + 32, 0);
-			putI16LE(tf + 34, 0); // rot codes (identity)
-			setKV(tr, authKey(10, ZONE, gid), std::string((const char*)tf, sizeof tf));
-			// clock starts at 0 (absent = 0); holds/owner absent = ungrabbed.
+	// The zones (islands) to seed. SEED_ZONES is a comma-separated list (e.g. "7777,7778"); unset seeds the
+	// single zone 7777, so a one-island bring-up is unchanged. Each zone gets its own cube-world + REBAC
+	// facts (the asset relation above is content-addressed, shared across zones). Stage B: the 2-island
+	// demo seeds both zones so each island's keyspace partition exists before netphysd steps it.
+	std::vector<uint32_t> zones;
+	if (const char* z = getenv("SEED_ZONES")) {
+		std::string list(z);
+		for (size_t pos = 0; pos < list.size();) {
+			size_t comma = list.find(',', pos);
+			std::string tok = list.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+			uint32_t parsed = (uint32_t)strtoul(tok.c_str(), nullptr, 10);
+			if (parsed != 0)
+				zones.push_back(parsed);
+			pos = comma == std::string::npos ? list.size() : comma + 1;
 		}
-	});
-	printf("seeded cube world: %u cubes (4x4 grid, z=1.0m) on zone %u\n", CUBES, ZONE);
+	}
+	if (zones.empty())
+		zones.push_back(7777);
 
-	// 3. REBAC relations for grab/throw/reset authority, as EDB facts (rules/facts as data). Two players
-	//    (101, 202) are members of the zone and may grab; stored as the binary EDB relation "member"
-	//    plus its reverse index "edbr", exactly the keyspace RelEngine resolves.
-	doTxn([&](FDBTransaction* tr) {
-		auto zoneStr = std::to_string(ZONE);
-		for (uint32_t player : { 101u, 202u }) {
-			auto ps = std::to_string(player);
-			setKV(tr, encodeTuple({ "edb", "member", ps, zoneStr }), "");
-			setKV(tr, encodeTuple({ "edbr", "member", zoneStr, ps }), "");
-			// may_grab(player, "cube") capability fact
-			setKV(tr, encodeTuple({ "edb", "may_grab", ps, "cube" }), "");
-			setKV(tr, encodeTuple({ "edbr", "may_grab", "cube", ps }), "");
-		}
-	});
-	printf("seeded REBAC: members {101,202} of zone %u, may_grab cube (EDB + reverse index)\n", ZONE);
+	const uint32_t GRID = 4, CUBES = GRID * GRID;
+	for (uint32_t ZONE : zones) {
+		// 2. the initial cube world: 16 cubes, 4x4 grid, TF transform on authority tag 10 (TF_LEN=36).
+		doTxn([&](FDBTransaction* tr) {
+			for (uint32_t gi = 0; gi < CUBES; gi++) {
+				uint32_t gid = gi + 1;
+				uint32_t gx = gi % GRID, gy = gi / GRID;
+				uint8_t tf[36];
+				memset(tf, 0, sizeof tf);
+				putI64LE(tf + 0, (int64_t)gx * 500000 - 750000); // x micrometres, grid spacing 0.5 m
+				putI64LE(tf + 8, (int64_t)gy * 500000 - 750000); // y
+				putI64LE(tf + 16, 1000000); // z = 1.0 m (drops under gravity)
+				putI16LE(tf + 24, 0);
+				putI16LE(tf + 26, 0);
+				putI16LE(tf + 28, 0); // vel
+				putI16LE(tf + 30, 0);
+				putI16LE(tf + 32, 0);
+				putI16LE(tf + 34, 0); // rot codes (identity)
+				setKV(tr, authKey(10, ZONE, gid), std::string((const char*)tf, sizeof tf));
+				// clock starts at 0 (absent = 0); holds/owner absent = ungrabbed.
+			}
+		});
+		printf("seeded cube world: %u cubes (4x4 grid, z=1.0m) on zone %u\n", CUBES, ZONE);
+
+		// 3. REBAC relations for grab/throw/reset authority, as EDB facts (rules/facts as data). Two players
+		//    (101, 202) are members of the zone and may grab; stored as the binary EDB relation "member"
+		//    plus its reverse index "edbr", exactly the keyspace RelEngine resolves.
+		doTxn([&](FDBTransaction* tr) {
+			auto zoneStr = std::to_string(ZONE);
+			for (uint32_t player : { 101u, 202u }) {
+				auto ps = std::to_string(player);
+				setKV(tr, encodeTuple({ "edb", "member", ps, zoneStr }), "");
+				setKV(tr, encodeTuple({ "edbr", "member", zoneStr, ps }), "");
+				// may_grab(player, "cube") capability fact
+				setKV(tr, encodeTuple({ "edb", "may_grab", ps, "cube" }), "");
+				setKV(tr, encodeTuple({ "edbr", "may_grab", "cube", ps }), "");
+			}
+		});
+		printf("seeded REBAC: members {101,202} of zone %u, may_grab cube (EDB + reverse index)\n", ZONE);
+	}
 
 	fdb_stop_network();
 	net.join();
