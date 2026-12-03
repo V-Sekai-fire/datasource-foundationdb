@@ -7,8 +7,14 @@
 #include "foundationdb/fdb_c.h"
 
 #include "fdbserver/netphys/NetphysKeys.h" // the shared authority-key codecs
+#include "fdbserver/netphys/NetphysMorton.h" // Stage F: the Z-order island placement code
 #include "fdbserver/netphys/RelEngine.h" // the shared FDB string-tuple codec (encodeTuple)
 #include "fdbserver/netphys/Sha256.h" // the shared SHA-256
+
+#include <array>
+#include <map>
+#include <optional>
+#include <utility>
 
 #include <cstdint>
 #include <cstdio>
@@ -136,18 +142,50 @@ int main(int argc, char** argv) {
 	if (zones.empty())
 		zones.push_back(7777);
 
+	// Stage F: each island's world CENTROID, in metres, as "zone:x,y,z;zone:x,y,z" (SEED_ORIGINS). The
+	// seeder offsets the island's cubes to that centroid AND writes the Z-order placement code
+	// (NetphysMorton.h) so netphysd can place the island on the node its code maps to. An island with no
+	// listed origin stays at the world origin (0,0,0), its prior single-world position.
+	std::map<uint32_t, std::array<int64_t, 3>> origins;
+	if (const char* o = getenv("SEED_ORIGINS")) {
+		std::string list(o);
+		for (size_t pos = 0; pos < list.size();) {
+			size_t semi = list.find(';', pos);
+			std::string entry = list.substr(pos, semi == std::string::npos ? std::string::npos : semi - pos);
+			size_t colon = entry.find(':');
+			if (colon != std::string::npos) {
+				uint32_t z = (uint32_t)strtoul(entry.substr(0, colon).c_str(), nullptr, 10);
+				std::array<int64_t, 3> c = { 0, 0, 0 };
+				std::string xyz = entry.substr(colon + 1);
+				int axis = 0;
+				for (size_t cp = 0; cp < xyz.size() && axis < 3;) {
+					size_t comma = xyz.find(',', cp);
+					c[axis++] = (int64_t)strtoll(xyz.c_str() + cp, nullptr, 10) * 1000000; // metres -> micrometres
+					cp = comma == std::string::npos ? xyz.size() : comma + 1;
+				}
+				origins[z] = c;
+			}
+			pos = semi == std::string::npos ? list.size() : semi + 1;
+		}
+	}
+
 	const uint32_t GRID = 4, CUBES = GRID * GRID;
 	for (uint32_t ZONE : zones) {
-		// 2. the initial cube world: 16 cubes, 4x4 grid, TF transform on authority tag 10 (TF_LEN=36).
+		std::array<int64_t, 3> origin = { 0, 0, 0 };
+		auto oit = origins.find(ZONE);
+		if (oit != origins.end())
+			origin = oit->second;
+		// 2. the initial cube world: 16 cubes, 4x4 grid, TF transform on authority tag 10 (TF_LEN=36). Stage
+		//    F offsets the grid to the island's world centroid so islands occupy distinct regions.
 		doTxn([&](FDBTransaction* tr) {
 			for (uint32_t gi = 0; gi < CUBES; gi++) {
 				uint32_t gid = gi + 1;
 				uint32_t gx = gi % GRID, gy = gi / GRID;
 				uint8_t tf[36];
 				memset(tf, 0, sizeof tf);
-				putI64LE(tf + 0, (int64_t)gx * 500000 - 750000); // x micrometres, grid spacing 0.5 m
-				putI64LE(tf + 8, (int64_t)gy * 500000 - 750000); // y
-				putI64LE(tf + 16, 1000000); // z = 1.0 m (drops under gravity)
+				putI64LE(tf + 0, origin[0] + (int64_t)gx * 500000 - 750000); // x micrometres, grid spacing 0.5 m
+				putI64LE(tf + 8, origin[1] + (int64_t)gy * 500000 - 750000); // y
+				putI64LE(tf + 16, origin[2] + 1000000); // z = origin + 1.0 m (drops under gravity)
 				putI16LE(tf + 24, 0);
 				putI16LE(tf + 26, 0);
 				putI16LE(tf + 28, 0); // vel
@@ -159,6 +197,19 @@ int main(int argc, char** argv) {
 			}
 		});
 		printf("seeded cube world: %u cubes (4x4 grid, z=1.0m) on zone %u\n", CUBES, ZONE);
+
+		// Stage F: the island's Z-order placement code, from its centroid, under CENTROID_TAG. netphysd
+		// reads this to place the island on the node its code maps to (NetphysMorton placementNodeIndex).
+		uint32_t code = netphys::morton::centroidCode(origin[0], origin[1], origin[2]);
+		doTxn([&](FDBTransaction* tr) {
+			setKV(tr, authKey(netphys::keys::CENTROID_TAG, ZONE, 0), netphys::keys::valueU64(code));
+		});
+		printf("seeded placement: zone %u centroid (%lld,%lld,%lld)um -> Morton code %u\n",
+		       ZONE,
+		       (long long)origin[0],
+		       (long long)origin[1],
+		       (long long)origin[2],
+		       code);
 
 		// 3. REBAC relations for grab/throw/reset authority, as EDB facts (rules/facts as data). Two players
 		//    (101, 202) are members of the zone and may grab; stored as the binary EDB relation "member"

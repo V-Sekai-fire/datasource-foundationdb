@@ -25,6 +25,8 @@
 #include "fdbserver/netphys/INetphysTxn.h"
 #include "fdbserver/netphys/NetphysCore.h"
 #include "fdbserver/netphys/NetphysMerge.h" // Stage D: the predictive merge/split broad-phase (pure)
+#include "fdbserver/netphys/NetphysMorton.h" // Stage F: the Z-order island placement key
+#include "fdbserver/netphys/NetphysRoute.h" // Stage F: node-endpoint + placement directory reads
 #include "fdbserver/netphys/NetphysWire.h"
 #include "fdbserver/netphys/Sha256.h"
 extern "C" {
@@ -379,6 +381,10 @@ T runToCompletion(LoopState& loop, int epollFd, CTask<T>& task, T onTimeout) {
 constexpr uint8_t TF_TAG = 10;
 constexpr int TF_LEN = 36;
 constexpr uint8_t CLASS_PROP = 4;
+// Stage F: a netphysd-level reply outcome ABOVE the carved OUT_ space (OUT_COMMITTED..OUT_ERR = 0..3).
+// A node that is not the island's owner answers a request with this so the client re-resolves the
+// owner endpoint from discovery and reconnects there -- the forward half of direct-or-forward.
+constexpr uint8_t OUT_REDIRECT = 5;
 
 // Spike 5030 wire-up: with NETPHYS_POSITIONAL_KEYS=1, transform/body rows are keyed positionally
 // (tag + zone + Morton code + gid, netphys::keys::posAuthKey) so single-row commits spread across FDB
@@ -398,6 +404,21 @@ int16_t getI16LE(const uint8_t* p) {
 	return (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
+CTask<std::optional<netphys::ByteString>> readTransform(FdbCTxn& txn, uint32_t zone, uint32_t gid) {
+	if (!g_positionalKeys) {
+		std::optional<netphys::ByteString> transform = co_await txn.get(netphys::detail::authKey(TF_TAG, zone, gid));
+		co_return transform;
+	}
+	std::optional<netphys::ByteString> codePtr =
+	    co_await txn.get(netphys::detail::authKey(netphys::keys::TF_PTR_TAG, zone, gid));
+	if (!codePtr.has_value()) {
+		co_return std::nullopt;
+	}
+	uint32_t code = netphys::detail::bigEndianU32(*codePtr);
+	std::optional<netphys::ByteString> transform = co_await txn.get(netphys::keys::posAuthKey(TF_TAG, zone, code, gid));
+	co_return transform;
+}
+
 CTask<netphys::EntityPacket> snapshotCube(FdbCTxn& txn, uint32_t zone, uint32_t gid) {
 	netphys::EntityPacket packet;
 	packet.gid = gid;
@@ -408,19 +429,7 @@ CTask<netphys::EntityPacket> snapshotCube(FdbCTxn& txn, uint32_t zone, uint32_t 
 	packet.subIndex = zone;
 	std::optional<netphys::ByteString> owner = co_await txn.get(netphys::detail::authKey(4, zone, gid));
 	std::optional<netphys::ByteString> clock = co_await txn.get(netphys::detail::authKey(5, zone, gid));
-	// The transform row: the plain gid key when positional keys are off, else resolved through the
-	// gid->code index (TF_PTR_TAG) to its positional key. owner/clock stay on the plain decision keys.
-	std::optional<netphys::ByteString> transform;
-	if (g_positionalKeys) {
-		std::optional<netphys::ByteString> codePtr =
-		    co_await txn.get(netphys::detail::authKey(netphys::keys::TF_PTR_TAG, zone, gid));
-		if (codePtr.has_value()) {
-			uint32_t code = netphys::detail::bigEndianU32(*codePtr);
-			transform = co_await txn.get(netphys::keys::posAuthKey(TF_TAG, zone, code, gid));
-		}
-	} else {
-		transform = co_await txn.get(netphys::detail::authKey(TF_TAG, zone, gid));
-	}
+	std::optional<netphys::ByteString> transform = co_await readTransform(txn, zone, gid);
 	uint32_t own = owner.has_value() ? netphys::detail::bigEndianU32(*owner) : 0;
 	packet.classOwner = ((uint32_t)CLASS_PROP << 24) | (own & 0xffffff);
 	packet.hlc = clock.has_value() ? netphys::detail::bigEndianU64(*clock) : 0;
@@ -441,7 +450,7 @@ CTask<netphys::EntityPacket> snapshotCube(FdbCTxn& txn, uint32_t zone, uint32_t 
 CTask<std::vector<netphys::merge::Body>> readIslandBodies(FdbCTxn& txn, uint32_t zone, uint32_t cubeCount) {
 	std::vector<netphys::merge::Body> bodies;
 	for (uint32_t gid = 1; gid <= cubeCount; gid++) {
-		std::optional<netphys::ByteString> transform = co_await txn.get(netphys::detail::authKey(TF_TAG, zone, gid));
+		std::optional<netphys::ByteString> transform = co_await readTransform(txn, zone, gid);
 		if (transform.has_value() && transform->size() >= TF_LEN) {
 			const uint8_t* b = (const uint8_t*)transform->data();
 			netphys::merge::Body body;
@@ -831,6 +840,16 @@ int main(int argc, char** argv) {
 	const bool ghostOpLog = atoi(envOr("NETPHYS_GHOST_OPLOG", "0").c_str()) != 0;
 	const uint64_t ghostMissMs = strtoull(envOr("NETPHYS_GHOST_MISS_MS", "24").c_str(), nullptr, 10);
 	const uint64_t ghostOpWindow = strtoull(envOr("NETPHYS_GHOST_OP_WINDOW", "512").c_str(), nullptr, 10);
+
+	// Stage F: Morton (Z-order) placement. NODE_INDEX of NODE_COUNT cuts the 30-bit placement-code space
+	// into contiguous ranges (NetphysMorton.h); a candidate zone is claimed only when its seeded centroid
+	// code lands in THIS node's range, so spatially-adjacent islands co-locate on one node. With
+	// NODE_COUNT <= 1 every candidate passes the filter, so a single-node deploy is unchanged.
+	const uint32_t nodeIndex = (uint32_t)strtoul(envOr("NETPHYSD_NODE_INDEX", "0").c_str(), nullptr, 10);
+	const uint32_t nodeCount = (uint32_t)strtoul(envOr("NETPHYSD_NODE_COUNT", "1").c_str(), nullptr, 10);
+	// The reachable host a redirected client dials this node at (Fly: the public app host). The endpoint
+	// published to the routing directory is "host:port:hashPort"; locally the default loopback is right.
+	const std::string advertiseHost = envOr("NETPHYSD_ADVERTISE_HOST", "127.0.0.1");
 	std::string guestSha = envOr("NETPHYSD_GUEST_SHA", "");
 	std::string certDir = envOr("NETPHYSD_CERT_DIR", "/tmp"); // mounted, hot-reloadable
 	std::string seedFile = envOr("NETPHYSD_CA_SEED_FILE", ""); // Bao-sourced CA signing seed (base64)
@@ -984,6 +1003,17 @@ int main(int argc, char** argv) {
 		return t;
 	};
 
+	// Stage F nearest-FDB locality: this node commits through the cluster its NETPHYSD_CLUSTER_FILE names,
+	// which the deploy points at the node's CO-LOCATED coordinator (same host/region). A read or write for
+	// an island this node owns therefore takes the nearest GRV/commit-proxy path, never a remote replica;
+	// in the local gate both nodes name the one loopback cluster, so locality holds trivially.
+	std::fprintf(stderr,
+	             "netphysd: node %llu (index %u of %u) commits through nearest FDB via cluster file %s\n",
+	             (unsigned long long)nodeId,
+	             nodeIndex,
+	             nodeCount,
+	             clusterFile.empty() ? "(default)" : clusterFile.c_str());
+
 	// 5. load the content-addressed MuJoCo guest ELF out of FDB and START the RESIDENT world on the carved
 	//    FlowRV interpreter: the guest holds mjModel+mjData across ticks and is driven per tick by the
 	//    committed authority inputs (step 6). This REPLACES the old one-shot batch step -- the world is now
@@ -1037,10 +1067,30 @@ int main(int argc, char** argv) {
 	// Stage C: claim every candidate zone we do not already hold. leaseClaim takes only idle/expired
 	// islands (a live owner's lease blocks us), bumping the epoch to fence the old owner and inheriting
 	// the durable tick; a claimed island is then brought up at that epoch/tick.
+	// Stage F: is candidate zone `z` placed on THIS node? Read its Z-order centroid code from the
+	// placement directory and compare the contiguous-range owner to our index. With one node every zone
+	// is ours; a zone with no seeded centroid defaults to code 0 (placed on node 0), so it is never
+	// silently dropped by all nodes.
+	auto placedHere = [&](uint32_t z) -> bool {
+		if (nodeCount <= 1) {
+			return true;
+		}
+		FDBTransaction* t = freshTxn();
+		FdbCTxn txn{ t };
+		CTask<std::optional<uint64_t>> read = netphys::centroidCodeRead(txn, z);
+		std::optional<uint64_t> code = runToCompletion(loop, epollFd, read, std::optional<uint64_t>{});
+		fdb_transaction_destroy(t);
+		uint32_t placed = netphys::morton::placementNodeIndex((uint32_t)code.value_or(0), nodeCount);
+		return placed == nodeIndex;
+	};
+
 	auto leaseClaimPass = [&]() {
 		for (uint32_t z : zones) {
 			if (islands.contains(z)) {
 				continue;
+			}
+			if (!placedHere(z)) {
+				continue; // Morton places this island on another node; it is not ours to claim
 			}
 			FDBTransaction* t = freshTxn();
 			FdbCTxn txn{ t };
@@ -1223,6 +1273,20 @@ int main(int argc, char** argv) {
 		             (unsigned long long)leaseRenewMs,
 		             zones.size(),
 		             mergeMode ? " MERGE=on" : "");
+		// Stage F: advertise this node's reachable endpoint so discovery can redirect a client to it. The
+		// entry is "host:port:hashPort" (the WebTransport UDP port and the discovery TCP port a redirected
+		// client re-resolves against). Self-owned, so it is a plain commit, not a fenced write.
+		std::string endpoint =
+		    advertiseHost + ":" + std::to_string((unsigned)port) + ":" + std::to_string((unsigned)hashPort);
+		FDBTransaction* pub = freshTxn();
+		FdbCTxn pubTxn{ pub };
+		CTask<bool> publish = netphys::nodeEndpointPublish(pubTxn, nodeId, netphys::ByteView(endpoint));
+		runToCompletion(loop, epollFd, publish, false);
+		fdb_transaction_destroy(pub);
+		std::fprintf(stderr,
+		             "netphysd: published routing endpoint node %llu -> %s\n",
+		             (unsigned long long)nodeId,
+		             endpoint.c_str());
 		leaseClaimPass();
 	} else {
 		for (uint32_t z : zones) {
@@ -1258,6 +1322,35 @@ int main(int argc, char** argv) {
 				fz_quic_send_datagram(kv.second.quic, bytes, netphys::ENTITY_PACKET_BYTES);
 		for (auto& kv : peers)
 			pumpPeer(kv.second, t);
+	};
+
+	// Stage F direct-or-forward: a request reached this node for an island it does NOT host. If the lease
+	// names another owner, answer with an OUT_REDIRECT reply so the client re-resolves that owner's
+	// endpoint from discovery and reconnects there -- this node never serves an island it lacks the lease
+	// for. Returns true when a redirect was sent (an unleased zone is dropped silently, as before).
+	auto sendRedirect = [&](ServerPeer& p, uint32_t zone, uint32_t gid, uint64_t t) -> bool {
+		if (!leaseMode) {
+			return false;
+		}
+		FDBTransaction* lt = freshTxn();
+		FdbCTxn ltx{ lt };
+		CTask<std::optional<netphys::keys::LeaseRecord>> lr = netphys::leaseRead(ltx, zone);
+		std::optional<netphys::keys::LeaseRecord> lease =
+		    runToCompletion(loop, epollFd, lr, std::optional<netphys::keys::LeaseRecord>{});
+		fdb_transaction_destroy(lt);
+		if (!lease.has_value() || lease->owner == 0 || lease->owner == nodeId) {
+			return false;
+		}
+		uint8_t reply[netphys::WIRE_REPLY_BYTES];
+		netphys::encodeReply(OUT_REDIRECT, gid, reply);
+		fz_quic_send_datagram(p.quic, reply, sizeof reply);
+		pumpPeer(p, t);
+		std::fprintf(stderr,
+		             "netphysd: node %llu REDIRECT zone=%u -> owner node %llu (not hosted here)\n",
+		             (unsigned long long)nodeId,
+		             zone,
+		             (unsigned long long)lease->owner);
+		return true;
 	};
 
 	// ---- resident-world per-tick state -------------------------------------------------------------
@@ -1593,13 +1686,55 @@ int main(int argc, char** argv) {
 				struct timeval rcvTimeout = { 0, 100000 }; // 100 ms: wait for the request, never hang the loop
 				setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &rcvTimeout, sizeof rcvTimeout);
 				setsockopt(conn, SOL_SOCKET, SO_SNDTIMEO, &rcvTimeout, sizeof rcvTimeout);
-				// read the request headers (blocking up to the timeout) so the peer's write completes; we
-				// only need to consume it, not parse it, since there is a single route.
+				// read the request headers (blocking up to the timeout) so the peer's write completes. Stage F
+				// gives the responder two routes: the default /cert-hash pin, and /owner?zone=N, which reads
+				// the lease (the routing directory) and returns the OWNER node's endpoint so a client's first
+				// connect -- or a reconnect after a redirect -- goes straight to the island's owner.
 				char req[2048];
 				ssize_t rd = recv(conn, req, sizeof req - 1, 0);
-				(void)rd;
-				std::string body = "{\"serverCertificateHashes\":[{\"algorithm\":\"sha-256\",\"value\":\"" + cert.hash +
-				                   "\"}],\"hash\":\"" + cert.hash + "\"}";
+				std::string request(req, rd > 0 ? (size_t)rd : 0);
+				std::string body;
+				size_t ownerAt = request.find("/owner");
+				size_t zoneAt = request.find("zone=");
+				if (ownerAt != std::string::npos && zoneAt != std::string::npos) {
+					uint32_t qzone = (uint32_t)strtoul(request.c_str() + zoneAt + 5, nullptr, 10);
+					uint64_t owner = 0;
+					uint64_t ownerEpoch = 0;
+					std::string endpoint;
+					if (leaseMode) {
+						FDBTransaction* lt = freshTxn();
+						FdbCTxn ltx{ lt };
+						CTask<std::optional<netphys::keys::LeaseRecord>> lr = netphys::leaseRead(ltx, qzone);
+						std::optional<netphys::keys::LeaseRecord> lease =
+						    runToCompletion(loop, epollFd, lr, std::optional<netphys::keys::LeaseRecord>{});
+						fdb_transaction_destroy(lt);
+						if (lease.has_value() && lease->owner != 0) {
+							owner = lease->owner;
+							ownerEpoch = lease->epoch;
+							FDBTransaction* et = freshTxn();
+							FdbCTxn etx{ et };
+							CTask<std::optional<netphys::ByteString>> er = netphys::nodeEndpointRead(etx, owner);
+							std::optional<netphys::ByteString> ep =
+							    runToCompletion(loop, epollFd, er, std::optional<netphys::ByteString>{});
+							fdb_transaction_destroy(et);
+							if (ep.has_value()) {
+								endpoint = *ep;
+							}
+						}
+					}
+					char ob[256];
+					int ol = snprintf(ob,
+					                  sizeof ob,
+					                  "{\"zone\":%u,\"owner\":%llu,\"epoch\":%llu,\"endpoint\":\"%s\"}",
+					                  qzone,
+					                  (unsigned long long)owner,
+					                  (unsigned long long)ownerEpoch,
+					                  endpoint.c_str());
+					body = std::string(ob, (size_t)ol);
+				} else {
+					body = "{\"serverCertificateHashes\":[{\"algorithm\":\"sha-256\",\"value\":\"" + cert.hash +
+					       "\"}],\"hash\":\"" + cert.hash + "\"}";
+				}
 				char hdr[256];
 				int hl = snprintf(hdr,
 				                  sizeof hdr,
@@ -1672,13 +1807,16 @@ int main(int argc, char** argv) {
 				uint32_t rgid = ((uint32_t)got[5] << 24) | ((uint32_t)got[6] << 16) | ((uint32_t)got[7] << 8) | got[8];
 				uint32_t rplayer =
 				    ((uint32_t)got[9] << 24) | ((uint32_t)got[10] << 16) | ((uint32_t)got[11] << 8) | got[12];
-				// The datagram's zone selects the island (routing is Stage F; here we simply ignore a request
-				// for a zone this node does not host). rebacApply is already zone-parameterized, so it writes
-				// the right keyspace partition; the sim-side bookkeeping (held/poses/pendingOps) lives on the
-				// island and is routed by this lookup.
+				// The datagram's zone selects the island. Stage F: a request for a zone this node does not
+				// host is FORWARDED -- sendRedirect reads the lease and, if another node owns it, replies
+				// OUT_REDIRECT so the client reconnects to that owner. rebacApply is zone-parameterized, so
+				// an accepted request writes the right keyspace partition; the sim-side bookkeeping lives on
+				// the island and is routed by this lookup.
 				auto islandIt = islands.find(rzone);
-				if (islandIt == islands.end())
+				if (islandIt == islands.end()) {
+					sendRedirect(p, rzone, rgid, t);
 					continue;
+				}
 				Island& island = islandIt->second;
 				int outcome;
 				if (rawAction == 4) {
@@ -1776,8 +1914,10 @@ int main(int argc, char** argv) {
 				if (islandIt == islands.end()) {
 					if (islands.size() == 1)
 						islandIt = islands.begin();
-					else
+					else {
+						sendRedirect(p, push.subIndex, push.gid, t); // Stage F: forward a push for an island we lack
 						continue;
+					}
 				}
 				Island& island = islandIt->second;
 				uint32_t gid = push.gid;
