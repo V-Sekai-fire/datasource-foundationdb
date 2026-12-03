@@ -51,15 +51,27 @@ struct WireRequest {
 	uint32_t player = 0;
 };
 
-// void encodeEntityPacket(EntityPacket const& p, uint8_t out[ENTITY_PACKET_BYTES]);   // TODO port
-// bool decodeEntityPacket(const uint8_t in[ENTITY_PACKET_BYTES], EntityPacket& out);   // TODO port
-// bool decodeRequest(const uint8_t in[WIRE_REQUEST_BYTES], WireRequest& out);          // TODO port
-// void encodeReply(uint8_t outcome, uint32_t gid, uint8_t out[WIRE_REPLY_BYTES]);      // TODO port
+// EntityPacket wire codec (spec/Hidama/EntityPacket.lean encode/decode). Pure little-endian byte
+// moves; `rot` is carried verbatim as three Int16 wire codes (the Lean spec stores it verbatim and
+// omits the rendering math). decodeEntityPacket returns false when the class byte is not a listed
+// class (Lean splitClassOwner -> none, "drop the packet").
+void encodeEntityPacket(EntityPacket const& packet, uint8_t out[ENTITY_PACKET_BYTES]);
+bool decodeEntityPacket(const uint8_t in[ENTITY_PACKET_BYTES], EntityPacket& out);
 
-// Rot swing-twist codec (net/rot.mjs predictRotCodes): a unit quaternion <-> three i16 codes. Pure
-// integer/fixed-point so the server (deterministic f64 guest) and the client agree bit-for-bit.
-// void encodeRotSwingTwist(const int32_t quatFixed[4], int16_t outCodes[3]);           // TODO port
-// void decodeRotSwingTwist(const int16_t codes[3], int32_t outQuatFixed[4]);           // TODO port
+// Authority request (13 bytes, big-endian: action u8 | zone be32 | gid be32 | player be32) and reply
+// (5 bytes: outcome u8 | gid be32). decodeRequest returns false for an action above OP_RELEASE.
+bool decodeRequest(const uint8_t in[WIRE_REQUEST_BYTES], WireRequest& out);
+void encodeReply(uint8_t outcome, uint32_t gid, uint8_t out[WIRE_REPLY_BYTES]);
+
+// Rot swing-twist codec (domain/rot/HidamaRot.lean codesToBasis / basisToCodes): three Int16 wire
+// codes <-> a unit quaternion {w, x, y, z}. The codes are swing rotation-vector X, swing
+// rotation-vector Z and twist about +Y, dequantized with the Lean constants SWING_LSB_PER_RAD =
+// 32767/pi and TWIST_LSB_PER_RAD = 65536/(2*pi). The math is double-precision (the Lean spec is
+// Float, not fixed-point): the server's deterministic f64 guest and the f64 client agree because both
+// evaluate the same IEEE-754 sequence. Not on the authority data path (the store keeps rot verbatim);
+// provided for the client/guest rendering bridge.
+void decodeRotSwingTwist(const int16_t codes[3], double outQuat[4]);
+void encodeRotSwingTwist(const double quat[4], int16_t outCodes[3]);
 
 } // namespace netphys
 

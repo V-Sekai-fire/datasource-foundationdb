@@ -124,7 +124,27 @@ struct TxnError {
  * `onError()` that swallowed every failure and auto-retried (the naive libfdb_c "retry loop" shape),
  * the guest could never observe the conflict (the fork-count==0 proof would be unobservable) and the
  * referee would need a redesign. Surfacing `TxnError{code}` is what keeps it mechanical.
+ *
+ * -------------------------------------------------------------------------------------------------
+ * ASSOCIATED AWAITABLE TYPE (the resolution of the two-driver seam)
+ * -------------------------------------------------------------------------------------------------
+ * A `Txn` adapter also supplies `template <class T> using Result = <its awaitable of T>`. The carved
+ * core functions RETURN that associated type (e.g. `typename Txn::template Result<int>`), so each
+ * core coroutine's promise is the one that matches the awaitables it co_awaits:
+ *   - gate:  Result<T> = Flow `Future<T>`. The core coroutine's promise is Flow's CoroPromise, whose
+ *            `await_transform` accepts the Flow `Future`s the adapter methods return. (A NEUTRAL task
+ *            type could NOT work here: Flow's `Future` has no stand-alone `operator co_await`, and
+ *            Flow's promise rejects a foreign awaitable -- so the core must BE a Flow coroutine in
+ *            this instantiation, which the associated-type return makes it, without libnetphys.a
+ *            itself ever naming Flow: the template is compiled into the gate TU, not the archive.)
+ *   - prod:  Result<T> = `netphys::CTask<T>`, a coroutine over `FDBFuture*` (netphysd_main.cpp).
+ * `Result<void>` is spelled `Result<Unit>` (Flow has no `Future<void>`); methods with no value yield
+ * `Unit`.
  */
+
+// The unit value for an awaitable that carries no result (commit / onError). Flow has no
+// `Future<void>`, so the seam uses `Result<Unit>` uniformly across both drivers.
+struct Unit {};
 
 } // namespace netphys
 
