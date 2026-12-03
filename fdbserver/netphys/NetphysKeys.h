@@ -24,6 +24,12 @@ namespace keys {
 //   LEASE_STATE_TAG authKey(LEASE_STATE_TAG, zone, 0) -> u64 committed tick          -- the no-double-apply CAS
 inline constexpr uint8_t LEASE_TAG = 12;
 inline constexpr uint8_t LEASE_STATE_TAG = 13;
+// The gid -> Morton-code index for the positional keyspace (spike 5030): when positional keys are on,
+// a positional row's gid alone does not give its key (the key carries the body's Morton code), so a
+// point read by gid resolves the code through this small index row first. authKey(TF_PTR_TAG, zone,
+// gid) -> valueU32(code). Written in the same transaction as the positional transform, so it always
+// agrees with it (the Record-Layer secondary-index discipline). Unused when positional keys are off.
+inline constexpr uint8_t TF_PTR_TAG = 14;
 
 // Authority key (spec/Hidama + netphys_gen.py; HidamaWt.cpp:44-76): tag byte, big-endian zone, big-endian
 // gid. 9 bytes.
@@ -60,6 +66,80 @@ inline uint64_t parseU64(std::string_view p_value) {
 		result = (result << 8) | (uint8_t)p_value[i];
 	}
 	return result;
+}
+
+// ── the positional (Morton / Z-order) keyspace (spike 5030) ──────────────────────────────────────
+// Byte-exact with domain/spec/Hidama/PositionalKey.lean (hidama-fdb), itself ported from
+// V-Sekai-fire/contract-spatial-oracle (MIT, (c) K. S. Ernest (iFire) Lee). This is the ONE encode of
+// position -> Morton code; the hidama-fdb spike-5030 positional_key.h and the Stage-F island->node
+// placement router carry the identical arithmetic. It is pure integer (no float), so the quantization
+// is bit-identical across runs, optimization levels and nodes -- the determinism the distributed sim
+// needs. The input is the SAME int64 micrometre value encodeTransform stores, so code and stored pose
+// never disagree.
+namespace positional {
+
+// Spread the low 10 bits of n so bit i lands at position 3i.
+inline uint32_t part1by2(uint32_t p_n) {
+	uint32_t n = p_n & 0x3ffu;
+	n = (n | (n << 16)) & 0x030000FFu;
+	n = (n | (n << 8)) & 0x0300F00Fu;
+	n = (n | (n << 4)) & 0x030C30C3u;
+	n = (n | (n << 2)) & 0x09249249u;
+	return n;
+}
+
+// 30-bit 3D Morton code from three 10-bit coordinates (x leads each triple).
+inline uint32_t morton3D(uint32_t p_x, uint32_t p_y, uint32_t p_z) {
+	return (part1by2(p_x) << 2) | (part1by2(p_y) << 1) | part1by2(p_z);
+}
+
+// Normalize a scene-space micrometre coordinate to [0, 1023] (10 bits/axis): raw = (c - cMin) * 1024
+// / max(extent, 1), then clamp. Lean Int division and C integer division both truncate toward zero.
+inline uint32_t normalizeCoord(int64_t p_c, int64_t p_c_min, int64_t p_extent) {
+	int64_t denom = p_extent > 1 ? p_extent : 1;
+	int64_t raw = (p_c - p_c_min) * 1024 / denom;
+	if (raw < 0) {
+		return 0;
+	}
+	if (raw > 1023) {
+		return 1023;
+	}
+	return (uint32_t)raw;
+}
+
+// The fixed world cube every node agrees on, in micrometres: a 2 km cube centred on the origin. A
+// body outside it clamps to an edge cell (normalizeCoord). Fixed == deterministic across nodes; it is
+// deliberately generous so real cube-sandbox positions map into the interior.
+inline constexpr int64_t WORLD_MIN_UM = -1000000000; // -1000 m
+inline constexpr int64_t WORLD_EXTENT_UM = 2000000000; // 2000 m
+
+// The Morton code of a body at integer micrometre position (the values encodeTransform stores).
+inline uint32_t codeOfPosUm(int64_t p_x, int64_t p_y, int64_t p_z) {
+	return morton3D(normalizeCoord(p_x, WORLD_MIN_UM, WORLD_EXTENT_UM),
+	                normalizeCoord(p_y, WORLD_MIN_UM, WORLD_EXTENT_UM),
+	                normalizeCoord(p_z, WORLD_MIN_UM, WORLD_EXTENT_UM));
+}
+
+} // namespace positional
+
+// The positional authority-row key: tag + be32(zone) + be32(code) + be32(gid) == 13 bytes. Ordered by
+// (zone, code, gid), so within a zone the rows are physically Morton-sorted (shard-spread + AOI range
+// reads). The gid tail keeps the row unique and point-addressable once its code is known. This is used
+// for the transform/body rows ONLY; the authority DECISION rows (holds/owner/clock) keep the 9-byte
+// authKey so two writers still contend on one key and serialize (spike 5014's zero-forks invariant).
+inline std::string posAuthKey(uint8_t p_tag, uint32_t p_zone, uint32_t p_code, uint32_t p_gid) {
+	std::string key(13, '\0');
+	key[0] = (char)p_tag;
+	for (int i = 0; i < 4; i++) {
+		key[1 + i] = (char)(p_zone >> (24 - 8 * i));
+	}
+	for (int i = 0; i < 4; i++) {
+		key[5 + i] = (char)(p_code >> (24 - 8 * i));
+	}
+	for (int i = 0; i < 4; i++) {
+		key[9 + i] = (char)(p_gid >> (24 - 8 * i));
+	}
+	return key;
 }
 
 // The island lease: (owner_node, epoch, expiry_hlc), three big-endian u64 == 24 bytes (IslandLease.lean
