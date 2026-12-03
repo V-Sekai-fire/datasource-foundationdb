@@ -43,3 +43,38 @@ target_link_libraries(netphysd PRIVATE
 # netphysd is excluded from the default `all`: it is built explicitly (ninja netphysd) / via its Nix
 # output, so it never perturbs the fdbserver gate build.
 set_target_properties(netphysd PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+# ---- netphys_wtclient: the headless two-session WebTransport client (a test driver, NOT deployed) ----
+# Links libnetphys (== fz_quic + fz_ca + the wire codecs) only -- NO fdb_c. It opens two real UDP
+# sockets and drives the grab/throw/release/reset scenario against a running netphysd, standing in for
+# two browser tabs (it presents the mTLS client leaf a browser cannot).
+add_executable(netphys_wtclient netphys_wtclient.cpp)
+target_include_directories(netphys_wtclient PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(netphys_wtclient PRIVATE netphys)
+set_target_properties(netphys_wtclient PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+# ---- resident_proof: the standalone determinism/physics proof harness (a test driver, NOT deployed) ----
+# It drives the real content-addressed guest ELF through the real carved FlowRV interpreter over the per-
+# tick NETPHYS_TICK protocol -- no FDB, no network -- so a double-run with a different entropy/clock seed
+# must produce a bit-identical per-tick digest sequence (the BUGGIFY determinism bar, isolated to the
+# compute path). Header-only deps (FlowRV.h + IIoDriver.h); links nothing. Built explicitly, never in all.
+add_executable(resident_proof tools/resident_proof.cpp)
+target_include_directories(resident_proof PRIVATE ${CMAKE_SOURCE_DIR})
+set_target_properties(resident_proof PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+# ---- seed: the local-cluster seeder (a bring-up helper, NOT deployed) ---------------------------
+# Writes the content-addressed guest ELF asset relation + the initial cube world + the REBAC facts into
+# a fresh local cluster over libfdb_c (the sealed seam), so run_local.sh can bring the world up without
+# a hand-built binary. Links ONLY fdb_c (the same seal as netphysd). Built explicitly, never in `all`.
+add_executable(seed tools/seed.cpp)
+target_include_directories(seed PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/bindings/c)
+target_link_libraries(seed PRIVATE fdb_c)
+set_target_properties(seed PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+# ---- conflict_probe: the zero-forks authority proof at the serializable-transaction level (NOT deployed)
+# Two concurrent GRAB transactions on the same cube; exactly one commits, the other gets 1020 -> CONFLICT.
+# libfdb_c only. A target so it builds on demand AND lands in the compile DB for clang-tidy.
+add_executable(conflict_probe tools/conflict_probe.cpp)
+target_include_directories(conflict_probe PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/bindings/c)
+target_link_libraries(conflict_probe PRIVATE fdb_c)
+set_target_properties(conflict_probe PROPERTIES EXCLUDE_FROM_ALL TRUE)
