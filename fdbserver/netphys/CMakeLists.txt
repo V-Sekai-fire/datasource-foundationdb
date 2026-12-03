@@ -1,0 +1,45 @@
+# fdbserver/netphys/CMakeLists.txt — Plan I Stage 1: the libnetphys layer + the netphysd sidecar.
+#
+# ADDITIVE ONLY. Added to the build via a single `add_subdirectory(fdbserver/netphys)` line in the
+# root CMakeLists.txt. fdbserver.cpp is NEVER edited; neither is any existing target's link list here.
+# The gate (Stage 2) adds `netphys` to fdbserver_workloads' link list in workloads/CMakeLists.txt --
+# the ONE sanctioned place libnetphys and fdbserver internals meet.
+
+# ---- libnetphys: the runtime-neutral layer ------------------------------------------------------
+# The core (NetphysCore.h) is templated over the NetphysTxn concept (seam A) + IIoDriver (seam B), so
+# most of it is header-only and instantiated by whoever links it. The concrete, flow-free TUs are the
+# wire codecs (now) and the carved RelEngine evaluator (once FENCE lands + the box frees).
+add_library(netphys STATIC
+  NetphysWire.cpp
+  # The carved COMPUTE layer is header-only, by necessity: the interpreter (FlowRV.h), the relational
+  # evaluator (RelEngine.h) and the core (NetphysCore.h: rebacApply / doGuardedCommit / query / the ELF
+  # asset fold / the 64 Hz tick / the fz edge pump) are all TEMPLATED over the NetphysTxn concept (seam
+  # A), so they are instantiated in each consumer TU -- the gate over the Flow Transaction adapter, and
+  # netphysd over the libfdb_c CTask adapter. That is exactly what keeps libnetphys.a flow-free: Flow is
+  # named only where the gate instantiates the templates, never in this archive.
+)
+target_include_directories(netphys PUBLIC
+  ${CMAKE_SOURCE_DIR})                 # so #include "fdbserver/netphys/*.h" resolves
+
+# The CRUX of the seal: libnetphys links fz (the sans-io transport) and, later, the MuJoCo guest ELF
+# data output -- but NOTHING from flow / fdbclient / fdbserver internals. Do not add fdbserver_* or
+# flow targets here; the Nix why-depends check (Stage 7) asserts this closure is flow-free.
+target_link_libraries(netphys PUBLIC
+  fz_ca
+  fz_quic)
+# target_link_libraries(netphys PUBLIC mujoco_guest_elf)   # TODO Stage 3/7: the rv64gc ELF data dep
+
+# ---- netphysd: the sealed sidecar binary (its OWN main; NOT add_flow_target) --------------------
+# Plain add_executable so no flow/Net2 is dragged in -- the binary links ONLY libnetphys + libfdb_c +
+# fz. This is the deploy artifact; under Nix it becomes the .#netphysd output whose closure excludes
+# fdbserver internals.
+add_executable(netphysd netphysd_main.cpp)
+target_include_directories(netphysd PRIVATE
+  ${CMAKE_SOURCE_DIR}
+  ${CMAKE_SOURCE_DIR}/bindings/c)      # foundationdb/fdb_c.h -- the ONLY FDB surface
+target_link_libraries(netphysd PRIVATE
+  netphys
+  fdb_c)                               # the official client lib == the sealed seam to FDB
+# netphysd is excluded from the default `all`: it is built explicitly (ninja netphysd) / via its Nix
+# output, so it never perturbs the fdbserver gate build.
+set_target_properties(netphysd PROPERTIES EXCLUDE_FROM_ALL TRUE)
