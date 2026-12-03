@@ -27,8 +27,12 @@ set(CMAKE_RANLIB       "${LLVM_MINGW}/bin/llvm-ranlib")
 
 set(CMAKE_FIND_ROOT_PATH "${LLVM_MINGW}/x86_64-w64-mingw32")
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
-set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
-set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+# BOTH, not ONLY: the cross deps (boost/zlib/lz4/openssl) live in their own nix store paths outside
+# the mingw sysroot, and the flake hands their roots in via -D*_ROOT. ONLY would confine find_library
+# to the sysroot and miss them (e.g. FindOpenSSL's WIN32 branch re-searches for libcrypto and ignores
+# a preset OPENSSL_CRYPTO_LIBRARY).
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY BOTH)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE BOTH)
 set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE BOTH)
 
 # Determinism (Plan C bar): never let the Windows binary contract or reorder floats differently

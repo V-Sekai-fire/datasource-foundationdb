@@ -200,6 +200,18 @@
       # retiring the native vcpkg/windows-2025 CI job. Runs parallel to the Linux outputs above, which
       # are UNCHANGED. The gate on this path is a PE32+ fdb_c.dll / fdbserver.exe / netphysd.exe plus
       # the same FlowRV/netphys TUs compiling in the cross; BUGGIFY-on-Windows is a deferred follow-up.
+      #
+      # STATUS (2026-12-03): the toolchain and ALL C/C++ deps (llvm-mingw, zlib, lz4, boost 1.89 with
+      # target-os=windows, openssl static) cross-build to verified Windows COFF, and FDB's cmake
+      # configure+generate fully PASS (after the OpenSSL find-root, Boost::url, C#-tools-via-host-dotnet
+      # and MSVC->clang flag fixes below). The FDB compile then reaches flow's own headers and hits a
+      # HARD blocker: flow only supports Windows via MSVC. flow/include/flow/Platform.h:74 does
+      # `#error "Visual Studio 2010 required on this platform"` for _WIN32 without _MSC_VER, and
+      # FastAlloc.h/swift.h/Traceable.h assume _aligned_malloc / pthread / MSVC transitive includes.
+      # There is no clang-targeting-Windows (mingw) path in flow. Producing the PE32+ binaries needs an
+      # invasive port of flow's platform layer to llvm-mingw (a separate, upstream-flavored effort); it
+      # is NOT a flake/packaging gap. The three FDB outputs below are therefore wired and correct but
+      # do not yet yield binaries; the dep outputs (.#{llvm-mingw,zlib,lz4,boost,openssl}-windows) do.
       # ================================================================================================
 
       # The real mstorsjo/llvm-mingw prebuilt toolchain (ucrt sysroot + clang/lld/libc++ + a working
@@ -234,6 +246,10 @@
         '';
       };
 
+      # A content-addressed copy of the cross toolchain file, so editing unrelated tracked files does
+      # not change its store path and force the cross deps (boost/openssl/…) to rebuild.
+      winToolchainFile = ./cmake/llvm-mingw.cmake;
+
       winPrefix = "${llvmMingw}/bin/x86_64-w64-mingw32";
       winCXX = "${winPrefix}-clang++";
       winCC = "${winPrefix}-clang";
@@ -249,7 +265,7 @@
         dontStrip = true;
         LLVM_MINGW = "${llvmMingw}";
         cmakeFlags = [
-          "-DCMAKE_TOOLCHAIN_FILE=${self}/cmake/llvm-mingw.cmake"
+          "-DCMAKE_TOOLCHAIN_FILE=${winToolchainFile}"
           "-DCMAKE_BUILD_TYPE=Release"
         ];
         # zlib's cmake names the static archive libzs.a (older trees: libzlibstatic.a) on mingw and the
@@ -273,7 +289,7 @@
         configurePhase = ''
           runHook preConfigure
           cmake -G Ninja -S build/cmake -B build-win \
-            -DCMAKE_TOOLCHAIN_FILE=${self}/cmake/llvm-mingw.cmake \
+            -DCMAKE_TOOLCHAIN_FILE=${winToolchainFile} \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON -DLZ4_BUILD_CLI=OFF \
             -DCMAKE_INSTALL_PREFIX="$out"
@@ -346,7 +362,7 @@ EOF
             --layout=system \
             -s NO_BZIP2=1 -s NO_LZMA=1 -s NO_ZSTD=1 -s NO_ZLIB=1 --disable-icu \
             --with-context --with-filesystem --with-iostreams \
-            --with-serialization --with-program_options \
+            --with-serialization --with-program_options --with-url \
             --prefix="$out" install
           runHook postBuild
         '';
@@ -364,12 +380,40 @@ EOF
           inherit pname;
           buildInputs = [ ]; # no Linux openssl/lz4/zlib/jemalloc; Windows deps come in via -D below
           LLVM_MINGW = "${llvmMingw}";
+          # Cross-only cmake patches (on top of fdb's postPatch). FDB's C# code-gen tools take a
+          # native-C#/Visual-Studio path under WIN32 (enable_language(CSharp) + add_executable), which
+          # the Ninja + llvm-mingw cross cannot drive ("can not determine linker language"). Force the
+          # host dotnet path instead: dotnet runs on the Linux build host and emits the generated
+          # headers regardless of the target. Touches only the Windows build.
+          postPatch = old.postPatch + ''
+            substituteInPlace cmake/EnableCsharp.cmake \
+              --replace-fail 'if(WIN32)' 'if(FALSE)'
+            substituteInPlace cmake/CompileVexillographer.cmake \
+              --replace-fail 'if(WIN32 AND FDB_USE_CSHARP_TOOLS)' 'if(FALSE)'
+            substituteInPlace cmake/CompileCoverageTool.cmake \
+              --replace-fail 'if(WIN32)' 'if(FALSE)'
+            # CMakeLists' own WIN32 branch locates dotnet with find_program and so never includes
+            # Finddotnet.cmake -- which is what DEFINES the dotnet_build() the (now un-WIN32'd) tool
+            # modules call. Use find_package(dotnet) like the non-Windows path so dotnet_build exists.
+            substituteInPlace CMakeLists.txt \
+              --replace-fail 'find_program(dotnet_EXECUTABLE NAMES dotnet dotnet.exe)' 'find_package(dotnet)'
+            # generate_coverage_xml's WIN32 branch runs $<TARGET_FILE:coveragetool>, but coveragetool
+            # is now a dotnet custom target (not an .exe target), so use its run command like elsewhere.
+            substituteInPlace cmake/FlowCommands.cmake \
+              --replace-fail 'COMMAND $<TARGET_FILE:coveragetool> ''${target_file} ''${in_files}' 'COMMAND ''${coveragetool_command} ''${target_file} ''${in_files}'
+            # FDB assumes WIN32 == MSVC: ConfigureCompiler's WIN32 branch emits MSVC "/" flags (/Zi /MP
+            # /FC /Gm-) and hides the entire clang/gcc flag setup in its else(). We cross with clang
+            # (llvm-mingw, GCC-style flags), so force the else() path. NOMINMAX is re-added via -D below.
+            sed -i '148s/if(WIN32)/if(FALSE)/' cmake/ConfigureCompiler.cmake
+          '';
           cmakeFlags = [
-            "-DCMAKE_TOOLCHAIN_FILE=${self}/cmake/llvm-mingw.cmake"
+            "-DCMAKE_TOOLCHAIN_FILE=${winToolchainFile}"
             "-DCMAKE_BUILD_TYPE=Release"
             "-DUSE_JEMALLOC=OFF" # jemalloc also auto-off on Windows in ConfigureCompiler, belt+braces
             "-DWITH_TLS=OFF" # no openssl in the cross closure
             "-DMSGPACK_USE_BOOST=OFF" # boostless msgpack — FDB only uses packer/sbuffer/unpack
+            # CMAKE_C/CXX_FLAGS (multi-token values: NOMINMAX, _WIN32_WINNT, -include cstdlib) go via
+            # cmakeFlagsArray in preConfigure below -- a nix cmakeFlags list element is word-split.
             "-DWITH_ROCKSDB=OFF"
             "-DBUILD_TESTING=OFF"
             "-DWITH_SWIFT=OFF"
@@ -392,6 +436,15 @@ EOF
             "-Ddotnet_EXECUTABLE=${pkgs.dotnet-sdk_9}/bin/dotnet"
             "-Dbenchmark_ROOT=${pkgs.gbenchmark}"
           ];
+          # Multi-token compile flags, kept intact (not word-split). NOMINMAX + _WIN32_WINNT replace
+          # what ConfigureCompiler's disabled MSVC branch set; -include cstdlib works around fmt 11.1.4
+          # calling bare malloc/free (libc++ does not pull <cstdlib> in transitively like MSVC does).
+          preConfigure = old.preConfigure + ''
+            cmakeFlagsArray+=(
+              "-DCMAKE_CXX_FLAGS=-DNOMINMAX -D_WIN32_WINNT=0x0601 -include cstdlib"
+              "-DCMAKE_C_FLAGS=-DNOMINMAX -D_WIN32_WINNT=0x0601"
+            )
+          '';
           ninjaFlags = [ ninjaTarget ];
           installPhase = ''
             runHook preInstall

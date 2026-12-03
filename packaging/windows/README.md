@@ -16,6 +16,16 @@ nix build .#netphysd-windows    # -> result/bin/netphysd.exe   (see "netphysd st
 Each `result` is a PE32+ artifact. Copy `fdbserver.exe`, `fdb_c.dll` (and `netphysd.exe` when
 available) into one folder on the Windows desk, e.g. `C:\fdb`.
 
+### Build status (2026-12-03)
+
+The llvm-mingw toolchain and every C/C++ dependency cross-build cleanly to Windows COFF
+(`.#{llvm-mingw,zlib-windows,lz4-windows,boost-windows,openssl-windows}`), and FDB's cmake configure
+fully passes. The three FDB outputs above do **not yet produce binaries**: FDB's `flow` layer requires
+MSVC on Windows (`flow/include/flow/Platform.h:74` does `#error "Visual Studio 2010 required on this
+platform"`, and `FastAlloc.h`/`swift.h` assume `_aligned_malloc` / POSIX pthreads). Producing the
+PE32+ binaries needs an llvm-mingw path added to flow's platform layer. This packaging and the flake
+outputs are ready for that; the install script below works as soon as the binaries exist.
+
 ## 2. Get nssm (a Windows .exe, not built by Nix)
 
 Download `nssm-2.24.zip` from <https://nssm.cc/release/nssm-2.24.zip> (or build from
