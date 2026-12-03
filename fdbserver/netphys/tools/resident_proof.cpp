@@ -89,7 +89,7 @@ static void addOp(std::vector<uint8_t>& in, uint32_t code, uint32_t gid, const d
 	wrU32(&in[off], code);
 	wrU32(&in[off + 4], gid);
 	for (int i = 0; i < 7; i++)
-		wrF64(&in[off + 8 + i * 8], p[i]);
+		wrF64(&in[off + 8 + (size_t)i * 8], p[i]);
 	wrU32(&in[4], rdU32(&in[4]) + 1); // bump nops
 }
 static std::vector<uint8_t> newIn() {
@@ -257,9 +257,9 @@ static bool runScenario(const std::vector<uint8_t>& elf,
 			const uint8_t* p = &ob[OUT_HEADER + (size_t)i * POSE_BYTES];
 			Pose cp;
 			for (int c = 0; c < 3; c++)
-				cp.pos[c] = rdF64(p + c * 8);
+				cp.pos[c] = rdF64(p + (size_t)c * 8);
 			for (int c = 0; c < 4; c++)
-				cp.quat[c] = rdF64(p + 24 + c * 8);
+				cp.quat[c] = rdF64(p + 24 + (size_t)c * 8);
 			cp.gid = rdU32(p + 56);
 			cp.flags = rdU32(p + 60);
 			rec.cubes.push_back(cp);
@@ -346,16 +346,19 @@ int main(int argc, char** argv) {
 		bool okA = runScenario(elf, "grabstress", 0x33, 0, a);
 		bool okB = runScenario(elf, "grabstress", 0xCC, 0, b);
 		size_t mism = 0;
-		if (okA && okB && a.size() == b.size())
+		if (okA && okB && a.size() == b.size()) {
 			for (size_t i = 0; i < a.size(); i++)
 				if (a[i].digest != b[i].digest)
 					mism++;
+		}
 		bool finite = true;
-		for (const TickRec& r : a)
-			for (const Pose& c : r.cubes)
+		for (const TickRec& r : a) {
+			for (const Pose& c : r.cubes) {
 				for (int k = 0; k < 3; k++)
 					if (!std::isfinite(c.pos[k]))
 						finite = false;
+			}
+		}
 		printf("GRABSTRESS (adversarial grab/drag/release: zero-quat + extreme targets, repeated)\n");
 		printf("  run completed without guest fault: %s (ticks A=%zu B=%zu)\n",
 		       (okA && okB) ? "yes" : "NO",
@@ -373,10 +376,11 @@ int main(int argc, char** argv) {
 		bool okA = runScenario(elf, "holdwhere", 0x41, 0, a);
 		bool okB = runScenario(elf, "holdwhere", 0x42, 0, b);
 		size_t mism = 0;
-		if (okA && okB && a.size() == b.size())
+		if (okA && okB && a.size() == b.size()) {
 			for (size_t i = 0; i < a.size(); i++)
 				if (a[i].digest != b[i].digest)
 					mism++;
+		}
 		const double target[3] = { 0.8, 0.6, 0.3 }; // the streamed Godot hand target
 		const Pose& seed = a[2].cubes[0]; // the cube's pose right after reset (its origin)
 		const Pose& held215 = a[215].cubes[0]; // deep into the hold
@@ -426,7 +430,7 @@ int main(int argc, char** argv) {
 		double minSep = 1e9;
 		double dt = 0.015625;
 		int throwTick = 10;
-		if (getenv("DUMP"))
+		if (getenv("DUMP")) {
 			for (size_t i = 9; i < rec.size() && i < 40; i++) {
 				const Pose& A = rec[i].cubes[0];
 				const Pose& B = rec[i].cubes[1];
@@ -445,6 +449,7 @@ int main(int argc, char** argv) {
 				       B.flags >> 8,
 				       rec[i].nactive);
 			}
+		}
 		printf("COLLISION (cube A=gid1 thrown +x into stationary B=gid2)\n");
 		printf("  tick    Ax     Bx    Avx    Bvx   sep   note\n");
 		for (size_t i = 1; i < rec.size(); i++) {
@@ -519,10 +524,11 @@ int main(int argc, char** argv) {
 		        ? "FACE"
 		        : (std::fabs(mx - 0.7071) < 0.03 ? "EDGE" : (std::fabs(mx - 0.5774) < 0.03 ? "CORNER" : "TILTED"));
 		bool fin = true;
-		for (auto& r : rec)
+		for (auto& r : rec) {
 			for (int c = 0; c < 3; c++)
 				if (!std::isfinite(r.cubes[0].pos[c]))
 					fin = false;
+		}
 		printf("TOSS/TUMBLE (cube lobbed with spin; GODOT frame, up = +Y)\n");
 		printf("  settle: y=%.3f  faceAlign=%.3f -> %s  finite=%s\n", last.pos[1], mx, cls, fin ? "yes" : "NO");
 		printf("  RESULT: %s\n", (fin && mx > 0.985) ? "settled FACE-down (no corner-freeze)" : "check");
@@ -569,14 +575,16 @@ int main(int argc, char** argv) {
 				actAct += rec[i].nactive;
 			}
 		}
-		if (restN)
+		if (restN) {
 			printf("  mostly-asleep ticks: avg nactive=%.1f avg instrs/tick=%llu\n",
 			       (double)restAct / restN,
 			       (unsigned long long)(restInstr / restN));
-		if (actN)
+		}
+		if (actN) {
 			printf("  active ticks:        avg nactive=%.1f avg instrs/tick=%llu\n",
 			       (double)actAct / actN,
 			       (unsigned long long)(actInstr / actN));
+		}
 		printf("  (instrs/tick is the interpreter's deterministic step-cost meter; it tracks nactive, not ncube)\n");
 		if (scn == "wake") {
 			// did the thrown launcher (gid60) wake the pile? count awake before/after impact.

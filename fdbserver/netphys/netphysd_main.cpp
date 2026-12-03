@@ -618,11 +618,12 @@ int main(int argc, char** argv) {
 	// the browser trusts it with no pin. That path is left as a seam this pass; the zero-dependency
 	// DEFAULT below (self-signed fz_ca leaf + serverCertificateHashes discovery) is what runs now.
 	std::string tlsDomain = envOr("NETPHYSD_TLS_DOMAIN", "");
-	if (!tlsDomain.empty())
+	if (!tlsDomain.empty()) {
 		std::fprintf(stderr,
 		             "netphysd: NETPHYSD_TLS_DOMAIN=%s set -> OPT-IN public-CA/ACME path is a seam, not built "
 		             "this pass; falling back to the self-signed + discovery default\n",
 		             tlsDomain.c_str());
+	}
 
 	unsigned char seed[32];
 	size_t seedLen = seedFile.empty() ? 0 : readSeedB64(seedFile, seed);
@@ -853,14 +854,15 @@ int main(int argc, char** argv) {
 		if (g_reload || (reloadEvery > 0 && wall - cert.mintedAt >= reloadEvery)) {
 			g_reload = 0;
 			std::string oldHash = cert.hash;
-			if (mintLeaves(ca, wall, CERT_SECONDS, certDir, cert))
+			if (mintLeaves(ca, wall, CERT_SECONDS, certDir, cert)) {
 				std::fprintf(stderr,
 				             "netphysd: ROTATED leaf  %s -> %s  (live sessions=%zu kept, new peers use new leaf)\n",
 				             oldHash.c_str(),
 				             cert.hash.c_str(),
 				             peers.size());
-			else
+			} else {
 				std::fprintf(stderr, "netphysd: leaf rotation failed (keeping current)\n");
+			}
 		}
 		// discovery endpoint: answer any pending GET with the CURRENT server-leaf hash. Behind Fly's HTTPS
 		// edge (an HTTP/2 -> HTTP/1 bridge) the responder must be well-behaved: the connection is accepted
@@ -1008,12 +1010,13 @@ int main(int argc, char** argv) {
 						break;
 					}
 					case 3: { // RELEASE: impart the throw velocity from the holder's recent hand motion
-						std::map<uint32_t, HeldHand>::iterator it = held.find(rgid);
+						auto it = held.find(rgid);
 						worldOp.opcode = netphys::WORLD_THROW;
-						if (it != held.end() && it->second.havePrev)
+						if (it != held.end() && it->second.havePrev) {
 							for (int a = 0; a < 3; a++)
 								worldOp.p[a] =
 								    (it->second.pos[a] - it->second.prevPos[a]) / (netphys::TICK_PERIOD_US / 1e6);
+						}
 						pendingOps.push_back(worldOp);
 						held.erase(rgid);
 						break;
@@ -1061,7 +1064,7 @@ int main(int argc, char** argv) {
 						targetPos[a] = (double)push.posUm[a] / 1e6;
 					double quat[4];
 					netphys::decodeRotSwingTwist(push.rot, quat);
-					std::map<uint32_t, HeldHand>::iterator it = held.find(gid);
+					auto it = held.find(gid);
 					if (it == held.end())
 						it = held.emplace(gid, HeldHand{ player, {}, {}, {}, false }).first;
 					for (int a = 0; a < 3; a++) {
@@ -1131,7 +1134,7 @@ int main(int argc, char** argv) {
 				CTask<netphys::Unit> c = tx.commit();
 				runToCompletion(loop, epollFd, c, netphys::Unit{});
 				fdb_transaction_destroy(t3);
-				if (!peers.empty())
+				if (!peers.empty()) {
 					for (netphys::CubePose const& pose : poses) {
 						if ((pose.flags & 1u) && !forceBroadcast)
 							continue; // asleep cube: nothing new to push this tick
@@ -1143,16 +1146,18 @@ int main(int argc, char** argv) {
 						broadcast(pkt, t);
 						broadcasts++;
 					}
+				}
 				forceBroadcast = false; // a late joiner's full snapshot has now gone out
 				// Prod log hygiene: near-silent when idle. Verbose per-tick only under NETPHYSD_DEBUG;
 				// otherwise log a single line only when the awake-cube count CHANGES (world woke / settled).
 				if (debugLog) {
-					if ((simTicks % 64) == 0)
+					if ((simTicks % 64) == 0) {
 						std::fprintf(stderr,
 						             "netphysd: sim tick %llu  awake=%d  digest=%016llx\n",
 						             (unsigned long long)simTicks,
 						             awake,
 						             (unsigned long long)digest);
+					}
 				} else if (awake != loggedAwake) {
 					loggedAwake = awake;
 					std::fprintf(stderr,
