@@ -1,0 +1,18 @@
+# Plan I - the physics determinism gate for the carved libnetphys COMPUTE layer. Stores the rv64gc guest
+# ELF as a content-addressed asset RELATION, loads it back with a RelEngine ordered-fold query, runs it on
+# the carved FENCE'd FlowRV interpreter inside Sim2 over the gate seam adapters, and asserts the guest
+# digest is (a) the cross-host golden N-body value (seed-independent: the carve preserved the exact f64
+# semantics) and (b) double-run bit-identical (the IIoDriver clock/entropy seam is deterministic). The
+# guest speaks the real MuJoCo glibc syscall ABI, so the carved Linux-syscall bridge is exercised end to
+# end; the real mjb guest swaps in at the identical seam. BUGGIFY-gated: fork-free + double-run identical.
+#
+# Run (from the worktree root, so the guestElf path resolves):
+#   build/bin/fdbserver -r simulation -f fdbserver/workloads/NetphysCompute.toml -b on -s <seed>
+[[test]]
+testTitle = 'NetphysCompute'
+
+    [[test.workload]]
+    testName = 'NetphysCompute'
+    guestElf = 'fdbserver/workloads/guests/mjc_canary_guest.elf'
+    zone = 7777
+    arenaMiB = 16
