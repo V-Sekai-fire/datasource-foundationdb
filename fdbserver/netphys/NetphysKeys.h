@@ -38,6 +38,16 @@ inline constexpr uint8_t TF_PTR_TAG = 14;
 // non-ghosted deploy keeps the Stage C keyspace byte-for-byte. Tag 14 is the positional gid index.
 inline constexpr uint8_t GHOST_OPS_TAG = 15;
 
+// Stage F folds routing into this same authority keyspace -- there is NO separate router service. The
+// lease above already names the island's OWNER node; these two directories resolve the rest of a route:
+//   NODE_TAG     nodeKey(nodeId)            -> "host:port:hashPort"  -- owner node id -> reachable endpoint
+//   CENTROID_TAG authKey(CENTROID_TAG,z,0)  -> u64 Morton code       -- island centroid -> placement code
+// NODE_TAG lets discovery turn the lease's owner id into an endpoint; CENTROID_TAG is the Z-order
+// placement key (NetphysMorton.h) a node reads to decide which islands belong to it.
+// Tag 14 is the positional gid index; tag 15 is reserved for the Stage E ghost op-log.
+inline constexpr uint8_t NODE_TAG = 16;
+inline constexpr uint8_t CENTROID_TAG = 17;
+
 // Authority key (spec/Hidama + netphys_gen.py; HidamaWt.cpp:44-76): tag byte, big-endian zone, big-endian
 // gid. 9 bytes.
 inline std::string authKey(uint8_t p_tag, uint32_t p_zone, uint32_t p_gid) {
@@ -167,6 +177,13 @@ inline std::optional<LeaseRecord> parseLease(std::string_view p_value) {
 	return LeaseRecord{ parseU64(p_value.substr(0, 8)),
 		                parseU64(p_value.substr(8, 8)),
 		                parseU64(p_value.substr(16, 8)) };
+}
+
+// The node-endpoint registry key. A node id is a u64, so its high and low halves fill the zone and gid
+// slots of the 9-byte authority key -- the full id round-trips with no new layout. Each node publishes
+// its own endpoint here on startup; discovery reads it to redirect a client to the island's owner.
+inline std::string nodeKey(uint64_t p_nodeId) {
+	return authKey(NODE_TAG, (uint32_t)(p_nodeId >> 32), (uint32_t)(p_nodeId & 0xffffffffu));
 }
 
 } // namespace keys
