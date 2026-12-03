@@ -29,7 +29,8 @@
 
 struct FlowRVStoreWorkload : TestWorkload {
 	static constexpr auto NAME = "FlowRVStore";
-	static constexpr uint64_t STACK_BYTES = 256 * 1024; // arena headroom above the loaded image: stack + scratch
+	static constexpr uint64_t STACK_BYTES =
+	    uint64_t(256) * 1024; // arena headroom above the loaded image: stack + scratch
 
 	std::vector<uint8_t> mem; // flat guest arena indexed from memBase: PT_LOAD image, then stack/scratch
 	uint64_t memBase = 0, entry = 0;
@@ -425,12 +426,13 @@ struct FlowRVStoreWorkload : TestWorkload {
 			}
 			break;
 		case 0x05: // FMIN (f3=0) / FMAX (f3=1)
-			if (isDouble)
+			if (isDouble) {
 				writeDouble(rd, minMaxDouble(readDouble(rs1), readDouble(rs2), f3 == 1));
-			else
+			} else {
 				writeSingle(
 				    rd,
 				    minMaxSingle(readSingle(rs1), readSingle(rs2), f3 == 1, readSingleBits(rs1), readSingleBits(rs2)));
+			}
 			break;
 		case 0x08: // FCVT.S.D (fmt=0, narrows, rounds) / FCVT.D.S (fmt=1, widens, exact)
 			beginRounded(f3);
@@ -476,24 +478,26 @@ struct FlowRVStoreWorkload : TestWorkload {
 		case 0x1a: { // FCVT.S/D from an integer rs1 (rs2: bit0 unsigned, bit1 64-bit)
 			bool isUnsigned = (rs2 & 1) != 0, is64Bit = (rs2 & 2) != 0;
 			beginRounded(f3);
-			if (isDouble)
+			if (isDouble) {
 				writeDouble(rd,
 				            is64Bit ? (isUnsigned ? (double)(uint64_t)x[rs1] : (double)(int64_t)x[rs1])
 				                    : (isUnsigned ? (double)(uint32_t)x[rs1] : (double)(int32_t)x[rs1]));
-			else
+			} else {
 				writeSingle(rd,
 				            is64Bit ? (isUnsigned ? (float)(uint64_t)x[rs1] : (float)(int64_t)x[rs1])
 				                    : (isUnsigned ? (float)(uint32_t)x[rs1] : (float)(int32_t)x[rs1]));
+			}
 			endRounded();
 		} break;
 		case 0x1c: // FMV.X.W / FMV.X.D (f3=0) or FCLASS (f3=1) -> integer rd
-			if (f3 == 1)
+			if (f3 == 1) {
 				x[rd] =
 				    isDouble ? (int64_t)classifyDouble(readDouble(rs1)) : (int64_t)classifySingle(readSingleBits(rs1));
-			else if (isDouble)
+			} else if (isDouble) {
 				x[rd] = (int64_t)fpr[rs1]; // FMV.X.D: raw 64 bits
-			else
+			} else {
 				x[rd] = (int64_t)(int32_t)(uint32_t)fpr[rs1]; // FMV.X.W: low 32 bits, sign-extended
+			}
 			break;
 		case 0x1e: // FMV.W.X / FMV.D.X: raw move from integer rs1, preserving non-canonical NaN payloads
 			if (isDouble)
@@ -575,8 +579,9 @@ struct FlowRVStoreWorkload : TestWorkload {
 			if (f3 < 4) {
 				uint64_t s = 1ULL << (w * 8 - 1);
 				x[rd] = (int64_t)((v ^ s) - s);
-			} else
+			} else {
 				x[rd] = v;
+			}
 		} break; // f3>=4 = unsigned
 		case 0x23: {
 			uint64_t ad = a + immS;
@@ -853,6 +858,23 @@ struct FlowRVStoreWorkload : TestWorkload {
 			if (rd != 0)
 				x[rd] = (int64_t)cur;
 		} break;
+		case 0x0f: // MISC-MEM: FENCE (f3=0, incl. the PAUSE hint) / FENCE.I (f3=1, ext:zifencei). Both are
+		           // architectural no-ops for THIS interpreter, and no-op is CONFORMING here -- not a shortcut:
+		           //  - FENCE orders the issuing hart's memory accesses only as observed by OTHER harts (and I/O).
+		           //    This interpreter is the N=1 case: one in-order hart (a single x[]/pc/fpr, one serial
+		           //    step() loop; no hart array, no mhartid, no host/guest threads, no store buffer -- memWrite
+		           //    commits to the arena in program order). With nothing to reorder and no second hart to
+		           //    order against, FENCE has no observable effect, and that N=1 determinism is what the
+		           //    double-run digests check. This is NOT "no SMP ever": the multi-hart FlowRV model (being
+		           //    formalized in Lean4, single-hart = its N=1 restriction) gives FENCE real cross-hart
+		           //    ordering semantics -- then this case becomes a genuine barrier and must stop being a no-op.
+		           //  - FENCE.I needs no action because there is no decoded/translated-instruction cache: step()
+		           //    re-fetches and re-decodes from the arena every instruction, so self-modifying guest code
+		           //    (glibc/newlib) is seen immediately; a JIT would have to flush here, but there is none.
+		           // Per the ratified unprivileged ISA (ch. "Memory Ordering" / Zifencei). Other f3: reserved.
+			if (f3 != 0 && f3 != 1)
+				return HALT;
+			break;
 		default:
 			return HALT;
 		}
@@ -1131,12 +1153,13 @@ struct FlowRVStoreWorkload : TestWorkload {
 		Optional<Value> v;
 		bool haveLocal = false;
 		// read-your-writes over the pending non-authority buffer (latest stage wins)
-		for (int i = (int)self->pending.size() - 1; i >= 0; --i)
+		for (int i = (int)self->pending.size() - 1; i >= 0; --i) {
 			if (self->pending[i].first == k) {
 				v = self->pending[i].second;
 				haveLocal = true;
 				break;
 			}
+		}
 		if (!haveLocal) {
 			while (
 			    true) { // a read can hit a transient (future_version 1009 / too_old 1007); onError backs off + retries
