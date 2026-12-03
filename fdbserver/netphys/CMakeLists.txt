@@ -43,3 +43,12 @@ target_link_libraries(netphysd PRIVATE
 # netphysd is excluded from the default `all`: it is built explicitly (ninja netphysd) / via its Nix
 # output, so it never perturbs the fdbserver gate build.
 set_target_properties(netphysd PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+# ---- netphys_wtclient: the headless two-session WebTransport client (a test driver, NOT deployed) ----
+# Links libnetphys (== fz_quic + fz_ca + the wire codecs) only -- NO fdb_c. It opens two real UDP
+# sockets and drives the grab/throw/release/reset scenario against a running netphysd, standing in for
+# two browser tabs (it presents the mTLS client leaf a browser cannot).
+add_executable(netphys_wtclient netphys_wtclient.cpp)
+target_include_directories(netphys_wtclient PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(netphys_wtclient PRIVATE netphys)
+set_target_properties(netphys_wtclient PROPERTIES EXCLUDE_FROM_ALL TRUE)
