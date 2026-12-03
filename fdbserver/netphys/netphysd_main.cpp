@@ -160,7 +160,10 @@ void throwIfError(fdb_error_t p_error) {
 // and getrandom; a seeded/injected driver (the gate) overrides the same two hooks.
 class PosixUdpDriver final : public netphys::IIoDriver {
 public:
-	explicit PosixUdpDriver(uint16_t p_port) { open(p_port); }
+	// p_bindIp is the host-order IPv4 to bind (0 == INADDR_ANY). On Fly, netphysd must bind the
+	// fly-global-services address so inbound UDP is received there AND replies egress with that source --
+	// Fly's UDP proxy drops replies from any other source. Default 0 keeps run_local.sh unchanged.
+	explicit PosixUdpDriver(uint16_t p_port, uint32_t p_bindIp = 0) { open(p_port, p_bindIp); }
 	~PosixUdpDriver() override {
 		if (socketFd >= 0) {
 			close(socketFd);
@@ -236,7 +239,7 @@ public:
 
 private:
 	int socketFd = -1;
-	void open(uint16_t p_port) {
+	void open(uint16_t p_port, uint32_t p_bindIp) {
 		socketFd = socket(AF_INET, SOCK_DGRAM, 0);
 		if (socketFd < 0) {
 			return;
@@ -246,7 +249,7 @@ private:
 		struct sockaddr_in address;
 		std::memset(&address, 0, sizeof address);
 		address.sin_family = AF_INET;
-		address.sin_addr.s_addr = htonl(INADDR_ANY);
+		address.sin_addr.s_addr = htonl(p_bindIp); // 0 == INADDR_ANY; a specific IP for Fly's UDP proxy
 		address.sin_port = htons(p_port);
 		if (bind(socketFd, (struct sockaddr*)&address, sizeof address) < 0) {
 			close(socketFd);
@@ -445,16 +448,33 @@ struct Sha256 {
 			uint32_t t1 = hh + S1 + ch + k[i] + w[i];
 			uint32_t S0 = ror(a, 2) ^ ror(a, 13) ^ ror(a, 22), maj = (a & b) ^ (a & c) ^ (b & c);
 			uint32_t t2 = S0 + maj;
-			hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+			hh = g;
+			g = f;
+			f = e;
+			e = d + t1;
+			d = c;
+			c = b;
+			b = a;
+			a = t1 + t2;
 		}
-		h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+		h[0] += a;
+		h[1] += b;
+		h[2] += c;
+		h[3] += d;
+		h[4] += e;
+		h[5] += f;
+		h[6] += g;
+		h[7] += hh;
 	}
 	void update(const uint8_t* p, size_t c) {
 		len += c;
 		while (c) {
 			buf[n++] = *p++;
 			c--;
-			if (n == 64) { block(buf); n = 0; }
+			if (n == 64) {
+				block(buf);
+				n = 0;
+			}
 		}
 	}
 	void finish(uint8_t out[32]) {
@@ -482,12 +502,16 @@ std::string base64url(const uint8_t* p, size_t n) {
 	std::string o;
 	for (size_t i = 0; i < n; i += 3) {
 		uint32_t v = (uint32_t)p[i] << 16;
-		if (i + 1 < n) v |= (uint32_t)p[i + 1] << 8;
-		if (i + 2 < n) v |= p[i + 2];
+		if (i + 1 < n)
+			v |= (uint32_t)p[i + 1] << 8;
+		if (i + 2 < n)
+			v |= p[i + 2];
 		o += t[(v >> 18) & 63];
 		o += t[(v >> 12) & 63];
-		if (i + 1 < n) o += t[(v >> 6) & 63];
-		if (i + 2 < n) o += t[v & 63];
+		if (i + 1 < n)
+			o += t[(v >> 6) & 63];
+		if (i + 2 < n)
+			o += t[v & 63];
 	}
 	return o;
 }
@@ -557,7 +581,7 @@ std::string envOr(const char* name, const char* fallback) {
 // the SAME seeded CA (stable root, new serial) so rotation needs no restart and drops no live session.
 struct CertState {
 	char root[8192] = {}, sCert[8192] = {}, sKey[8192] = {}, cCert[8192] = {}, cKey[8192] = {};
-	std::string hash;   // current server-leaf SHA-256 (base64url), served at the discovery endpoint
+	std::string hash; // current server-leaf SHA-256 (base64url), served at the discovery endpoint
 	int64_t mintedAt = 0;
 };
 void writeFile(const std::string& path, const char* pem) {
@@ -637,12 +661,13 @@ int main(int argc, char** argv) {
 	uint16_t port = (uint16_t)atoi(envOr("NETPHYSD_PORT", "7443").c_str());
 	uint32_t zone = (uint32_t)strtoul(envOr("NETPHYSD_ZONE", "7777").c_str(), nullptr, 10);
 	std::string guestSha = envOr("NETPHYSD_GUEST_SHA", "");
-	std::string certDir = envOr("NETPHYSD_CERT_DIR", "/tmp");             // mounted, hot-reloadable
-	std::string seedFile = envOr("NETPHYSD_CA_SEED_FILE", "");            // Bao-sourced CA signing seed (base64)
+	std::string certDir = envOr("NETPHYSD_CERT_DIR", "/tmp"); // mounted, hot-reloadable
+	std::string seedFile = envOr("NETPHYSD_CA_SEED_FILE", ""); // Bao-sourced CA signing seed (base64)
 	uint16_t hashPort = (uint16_t)atoi(envOr("NETPHYSD_HASH_PORT", "0").c_str()); // 0 == port+1
 	int reloadEvery = atoi(envOr("NETPHYSD_RELOAD_SECONDS", "0").c_str()); // 0 == only on SIGHUP
-	int requireClientCert = atoi(envOr("NETPHYSD_MTLS", "1").c_str()); // 1 == mutual TLS; 0 == browser-facing (pin-only)
-	int runSeconds = atoi(envOr("NETPHYSD_RUN_SECONDS", "0").c_str());    // 0 == until SIGINT/SIGTERM
+	int requireClientCert =
+	    atoi(envOr("NETPHYSD_MTLS", "1").c_str()); // 1 == mutual TLS; 0 == browser-facing (pin-only)
+	int runSeconds = atoi(envOr("NETPHYSD_RUN_SECONDS", "0").c_str()); // 0 == until SIGINT/SIGTERM
 	if (hashPort == 0)
 		hashPort = (uint16_t)(port + 1);
 	signal(SIGINT, onSignal);
@@ -687,14 +712,15 @@ int main(int argc, char** argv) {
 
 	unsigned char seed[32];
 	size_t seedLen = seedFile.empty() ? 0 : readSeedB64(seedFile, seed);
-	fz_ca* ca = seedLen == 32 ? fz_ca_new_seeded(seed, seedLen, now - 60, CERT_SECONDS)
-	                          : fz_ca_new(now - 60, CERT_SECONDS);
+	fz_ca* ca =
+	    seedLen == 32 ? fz_ca_new_seeded(seed, seedLen, now - 60, CERT_SECONDS) : fz_ca_new(now - 60, CERT_SECONDS);
 	memset(seed, 0, sizeof seed);
 	if (!ca) {
 		std::fprintf(stderr, "netphysd: CA init failed\n");
 		return 1;
 	}
-	std::fprintf(stderr, "netphysd: CA source = %s (root stable across rotations)\n",
+	std::fprintf(stderr,
+	             "netphysd: CA source = %s (root stable across rotations)\n",
 	             seedLen == 32 ? "Bao-sourced seed (mounted secret, DeriveKeyPair)" : "EPHEMERAL (no seed; dev only)");
 	CertState cert;
 	if (!mintLeaves(ca, now, CERT_SECONDS, certDir, cert)) {
@@ -702,12 +728,32 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 	std::fprintf(stderr, "netphysd: cert sha-256 (serverCertificateHashes, base64url) = %s\n", cert.hash.c_str());
-	std::fprintf(stderr, "netphysd: leaf validity %lld .. %lld (%lld days); cert dir %s; discovery :%u/cert-hash\n",
-	             (long long)(now - 60), (long long)(now - 60 + CERT_SECONDS),
-	             (long long)(CERT_SECONDS / 86400), certDir.c_str(), (unsigned)hashPort);
+	std::fprintf(stderr,
+	             "netphysd: leaf validity %lld .. %lld (%lld days); cert dir %s; discovery :%u/cert-hash\n",
+	             (long long)(now - 60),
+	             (long long)(now - 60 + CERT_SECONDS),
+	             (long long)(CERT_SECONDS / 86400),
+	             certDir.c_str(),
+	             (unsigned)hashPort);
 
-	// 3. the prod seam-B driver: a bound UDP socket + the monotonic clock + getrandom entropy.
-	PosixUdpDriver ioDriver(port);
+	// 3. the prod seam-B driver: a bound UDP socket + the monotonic clock + getrandom entropy. NETPHYSD_BIND
+	//    (dotted IPv4) binds a specific local address -- on Fly the entrypoint sets it to the
+	//    fly-global-services IP so inbound UDP arrives there and replies egress with that source (Fly's UDP
+	//    proxy drops replies from any other source). Empty / unset == INADDR_ANY, so run_local.sh is
+	//    unchanged.
+	std::string bindAddr = envOr("NETPHYSD_BIND", "");
+	uint32_t bindIp = 0;
+	if (!bindAddr.empty()) {
+		struct in_addr parsed;
+		if (inet_aton(bindAddr.c_str(), &parsed) != 0) {
+			bindIp = ntohl(parsed.s_addr);
+			std::fprintf(stderr, "netphysd: binding UDP to %s (Fly fly-global-services path)\n", bindAddr.c_str());
+		} else {
+			std::fprintf(
+			    stderr, "netphysd: NETPHYSD_BIND=%s is not a valid IPv4; using INADDR_ANY\n", bindAddr.c_str());
+		}
+	}
+	PosixUdpDriver ioDriver(port, bindIp);
 	if (ioDriver.fd() < 0) {
 		std::fprintf(stderr, "netphysd: UDP bind :%u failed\n", (unsigned)port);
 		return 1;
@@ -765,53 +811,28 @@ int main(int argc, char** argv) {
 		return t;
 	};
 
-	// 5. load the content-addressed MuJoCo guest ELF out of FDB and step the REAL world on the carved
-	//    FlowRV interpreter. The settled cube heights (z_after) are written back into the cube-world
-	//    transforms, so the STATE feed carries real MuJoCo poses.
+	// 5. load the content-addressed MuJoCo guest ELF out of FDB and START the RESIDENT world on the carved
+	//    FlowRV interpreter: the guest holds mjModel+mjData across ticks and is driven per tick by the
+	//    committed authority inputs (step 6). This REPLACES the old one-shot batch step -- the world is now
+	//    real interactive physics (thrown cubes COLLIDE), not an authority-transform overwrite.
 	netphys::NetphysCore<FdbCTxn> core(ioDriver);
 	core.setWorldZone(zone);
-	core.setGuest(netphys::ByteView("mujoco-guest"), netphys::ByteView(guestSha.data(), guestSha.size()),
-	              (uint64_t)256 * 1024 * 1024, 200000000ull);
+	core.setGuest(netphys::ByteView("mujoco-guest"),
+	              netphys::ByteView(guestSha.data(), guestSha.size()),
+	              (uint64_t)256 * 1024 * 1024,
+	              (uint64_t)8e9);
+	bool worldUp = false;
 	{
 		FDBTransaction* t = freshTxn();
 		FdbCTxn txn{ t };
-		CTask<netphys::Unit> load = core.loadAndStepWorld(txn);
-		runToCompletion(loop, epollFd, load, netphys::Unit{});
+		CTask<bool> begin = core.beginResidentWorld(txn);
+		worldUp = runToCompletion(loop, epollFd, begin, false);
 		fdb_transaction_destroy(t);
 	}
-	std::string worldOut = core.lastWorldStdout();
-	std::optional<uint64_t> mjc = netphys::NetphysCore<FdbCTxn>::digestFromStdout(worldOut, "MJC");
-	double zBefore[3], zAfter[3];
-	parseThreeDoubles(worldOut, "z_before ", zBefore);
-	parseThreeDoubles(worldOut, "z_after ", zAfter);
-	std::fprintf(stderr, "netphysd: world stepped  faulted=%d exited=%d  MJC=%016llx\n",
-	             (int)core.worldFaulted(), (int)core.worldExited(),
-	             (unsigned long long)(mjc.has_value() ? *mjc : 0));
-	std::fprintf(stderr, "netphysd: real MuJoCo cubes z_before=[%.4f %.4f %.4f] -> z_after=[%.4f %.4f %.4f] (fall+rest)\n",
-	             zBefore[0], zBefore[1], zBefore[2], zAfter[0], zAfter[1], zAfter[2]);
-	// Persist the settled z of the first three cubes (micrometres) into their transforms.
-	if (core.worldExited() && zAfter[2] != 0.0) {
-		FDBTransaction* t = freshTxn();
-		for (int i = 0; i < 3; i++) {
-			std::optional<netphys::ByteString> cur;
-			{
-				FdbCTxn tx{ t };
-				CTask<std::optional<netphys::ByteString>> g = tx.get(netphys::detail::authKey(TF_TAG, zone, (uint32_t)i + 1));
-				cur = runToCompletion(loop, epollFd, g, std::optional<netphys::ByteString>());
-			}
-			netphys::ByteString tf = cur.has_value() && cur->size() >= TF_LEN ? *cur : netphys::ByteString(TF_LEN, '\0');
-			int64_t zUm = (int64_t)(zAfter[i] * 1e6);
-			for (int b = 0; b < 8; b++)
-				tf[16 + b] = (char)((uint64_t)zUm >> (8 * b));
-			fdb_transaction_set(t, (const uint8_t*)netphys::detail::authKey(TF_TAG, zone, (uint32_t)i + 1).data(), 9,
-			                    (const uint8_t*)tf.data(), (int)tf.size());
-		}
-		FdbCTxn tx{ t };
-		CTask<netphys::Unit> c = tx.commit();
-		runToCompletion(loop, epollFd, c, netphys::Unit{});
-		fdb_transaction_destroy(t);
-		std::fprintf(stderr, "netphysd: wrote settled MuJoCo z into cubes 1..3 transforms\n");
-	}
+	std::fprintf(stderr,
+	             "netphysd: resident MuJoCo world %s (guest sha prefix %.12s)\n",
+	             worldUp ? "UP -- stepping per committed-op tick" : "FAILED to load",
+	             guestSha.c_str());
 
 	// 6. the server epoll loop: one fz_quic server engine per browser peer (demuxed by source address).
 	struct ServerPeer {
@@ -842,16 +863,68 @@ int main(int argc, char** argv) {
 			pumpPeer(kv.second, t);
 	};
 
-	std::fprintf(stderr, "netphysd: serving WebTransport on udp 127.0.0.1:%u  zone=%u  (fd %d)\n",
-	             (unsigned)port, zone, ioDriver.fd());
+	// ---- resident-world per-tick state -------------------------------------------------------------
+	// Committed authority inputs accumulate here between sim ticks (in the order they commit); each 64 Hz
+	// tick they are handed to the guest IN FDB COMMIT ORDER, the guest steps the whole world once with
+	// contacts, and the resulting 16 poses are written back to the transforms + broadcast on the STATE
+	// feed. The authority (rebacApply, below) is UNCHANGED -- a grab/throw/release only turns into a world
+	// op AFTER it commits, so the single-writer authority still gates every input.
+	std::vector<netphys::WorldOp> pendingOps;
+	struct HeldHand {
+		uint32_t player = 0;
+		double pos[3] = { 0, 0, 0 };
+		double quat[4] = { 1, 0, 0, 0 };
+		double prevPos[3] = { 0, 0, 0 };
+		bool havePrev = false;
+	};
+	std::map<uint32_t, HeldHand> held; // gid -> the holder's latest hand pose (for throw-velocity estim.)
+	std::vector<netphys::CubePose> poses;
+	uint64_t lastSimTickUs = 0;
+	uint64_t simTicks = 0;
+	bool forceBroadcast = false; // a late joiner needs one FULL STATE snapshot (all cubes, asleep included)
+	auto encodeTransform = [](const netphys::CubePose& pose, uint8_t tf[TF_LEN]) {
+		std::memset(tf, 0, TF_LEN);
+		for (int a = 0; a < 3; a++) {
+			int64_t um = (int64_t)(pose.pos[a] * 1e6);
+			for (int b = 0; b < 8; b++)
+				tf[a * 8 + b] = (uint8_t)((uint64_t)um >> (8 * b));
+		}
+		int16_t rot[3];
+		netphys::encodeRotSwingTwist(pose.quat, rot);
+		for (int a = 0; a < 3; a++) {
+			tf[30 + a * 2] = (uint8_t)(rot[a] & 0xff);
+			tf[30 + a * 2 + 1] = (uint8_t)((rot[a] >> 8) & 0xff);
+		}
+	};
+
+	std::fprintf(stderr,
+	             "netphysd: serving WebTransport on udp 127.0.0.1:%u  zone=%u  (fd %d)\n",
+	             (unsigned)port,
+	             zone,
+	             ioDriver.fd());
 	int64_t deadline = runSeconds > 0 ? now + runSeconds : 0;
 	uint8_t packet[2048];
 	uint64_t served = 0, broadcasts = 0;
-	uint32_t snapshotCursor = 0;
 	const uint32_t CUBE_COUNT = 16;
+	lastSimTickUs = ioDriver.now_us() - netphys::TICK_PERIOD_US; // fire the first sim tick promptly
 	while (!g_stop && (deadline == 0 || (int64_t)time(nullptr) < deadline)) {
 		struct epoll_event events[8];
-		int ready = epoll_wait(epollFd, events, 8, 15); // ~64 Hz cadence
+		// Event-driven sleep: block until the next real event -- the next 64 Hz sim tick, or a peer's
+		// fz_quic timer -- instead of spinning on a fixed poll. With idle sessions the loop sleeps until
+		// the next tick (~0% CPU) rather than busy-waiting. PROD ONLY: the sim gate drives its own loop off
+		// the injected clock, so determinism is untouched.
+		uint64_t nowUs = ioDriver.now_us();
+		uint64_t nextTickUs = lastSimTickUs + netphys::TICK_PERIOD_US;
+		uint64_t waitUs = nextTickUs > nowUs ? nextTickUs - nowUs : 0;
+		for (auto& kv : peers) {
+			uint64_t wake = fz_quic_next_wake(kv.second.quic, nowUs);
+			if (wake > nowUs && wake - nowUs < waitUs)
+				waitUs = wake - nowUs;
+		}
+		int timeoutMs = (int)((waitUs + 999) / 1000); // round up; 0 only when a tick is due right now
+		if (timeoutMs > 1000)
+			timeoutMs = 1000; // cap so SIGHUP / cert rotation still gets serviced when fully idle
+		int ready = epoll_wait(epollFd, events, 8, timeoutMs);
 		uint64_t t = ioDriver.now_us();
 		if (ready > 0) {
 			uint64_t drained = 0;
@@ -866,8 +939,11 @@ int main(int argc, char** argv) {
 			g_reload = 0;
 			std::string oldHash = cert.hash;
 			if (mintLeaves(ca, wall, CERT_SECONDS, certDir, cert))
-				std::fprintf(stderr, "netphysd: ROTATED leaf  %s -> %s  (live sessions=%zu kept, new peers use new leaf)\n",
-				             oldHash.c_str(), cert.hash.c_str(), peers.size());
+				std::fprintf(stderr,
+				             "netphysd: ROTATED leaf  %s -> %s  (live sessions=%zu kept, new peers use new leaf)\n",
+				             oldHash.c_str(),
+				             cert.hash.c_str(),
+				             peers.size());
 			else
 				std::fprintf(stderr, "netphysd: leaf rotation failed (keeping current)\n");
 		}
@@ -880,10 +956,11 @@ int main(int argc, char** argv) {
 				char req[1024];
 				ssize_t rd = recv(conn, req, sizeof req - 1, MSG_DONTWAIT);
 				(void)rd;
-				std::string body = "{\"serverCertificateHashes\":[{\"algorithm\":\"sha-256\",\"value\":\"" +
-				                   cert.hash + "\"}],\"hash\":\"" + cert.hash + "\"}";
+				std::string body = "{\"serverCertificateHashes\":[{\"algorithm\":\"sha-256\",\"value\":\"" + cert.hash +
+				                   "\"}],\"hash\":\"" + cert.hash + "\"}";
 				char hdr[256];
-				int hl = snprintf(hdr, sizeof hdr,
+				int hl = snprintf(hdr,
+				                  sizeof hdr,
 				                  "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
 				                  "Access-Control-Allow-Origin: *\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
 				                  body.size());
@@ -912,8 +989,14 @@ int main(int argc, char** argv) {
 					continue;
 				fz_quic_set_require_client_cert(sp.quic, requireClientCert); // 0 => browsers (no client cert) OK
 				it = peers.emplace(key, sp).first;
-				std::fprintf(stderr, "netphysd: new peer %u.%u.%u.%u:%u\n",
-				             (fromIp >> 24) & 255, (fromIp >> 16) & 255, (fromIp >> 8) & 255, fromIp & 255, fromPort);
+				forceBroadcast = true; // send this late joiner the current world even if it is quiescent
+				std::fprintf(stderr,
+				             "netphysd: new peer %u.%u.%u.%u:%u\n",
+				             (fromIp >> 24) & 255,
+				             (fromIp >> 16) & 255,
+				             (fromIp >> 8) & 255,
+				             fromIp & 255,
+				             fromPort);
 			}
 			fz_quic_incoming(it->second.quic, packet, n, fromIp, fromPort, SERVER_IP, port, t);
 		}
@@ -932,7 +1015,8 @@ int main(int argc, char** argv) {
 				uint8_t rawAction = got[0];
 				uint32_t rzone = ((uint32_t)got[1] << 24) | ((uint32_t)got[2] << 16) | ((uint32_t)got[3] << 8) | got[4];
 				uint32_t rgid = ((uint32_t)got[5] << 24) | ((uint32_t)got[6] << 16) | ((uint32_t)got[7] << 8) | got[8];
-				uint32_t rplayer = ((uint32_t)got[9] << 24) | ((uint32_t)got[10] << 16) | ((uint32_t)got[11] << 8) | got[12];
+				uint32_t rplayer =
+				    ((uint32_t)got[9] << 24) | ((uint32_t)got[10] << 16) | ((uint32_t)got[11] << 8) | got[12];
 				int outcome;
 				if (rawAction == 4) {
 					// RESET (a netphysd-level opcode above the carved wire): clear holds/owner/clock + the
@@ -958,8 +1042,49 @@ int main(int argc, char** argv) {
 				}
 				served++;
 				static const char* ON[] = { "COMMITTED", "DENIED", "CONFLICT", "ERR" };
-				std::fprintf(stderr, "netphysd: op=%u gid=%u player=%u -> %s\n",
-				             rawAction, rgid, rplayer, ON[outcome & 3]);
+				std::fprintf(
+				    stderr, "netphysd: op=%u gid=%u player=%u -> %s\n", rawAction, rgid, rplayer, ON[outcome & 3]);
+				// Translate the COMMITTED authority op into a world input for the next sim tick. The
+				// authority commit above is the ONLY gate; a DENIED/CONFLICT op never reaches the sim.
+				if (outcome == netphys::OUT_COMMITTED) {
+					netphys::WorldOp worldOp;
+					worldOp.gid = rgid;
+					switch (rawAction) {
+					case 4: // RESET
+						worldOp.opcode = netphys::WORLD_RESET;
+						worldOp.p[0] = CUBE_COUNT;
+						worldOp.p[1] = 0;
+						held.clear();
+						pendingOps.push_back(worldOp);
+						break;
+					case 0: // GRAB
+					case 1: { // TAKE: begin velocity-limited hand tracking from the cube's current pose
+						HeldHand hand;
+						hand.player = rplayer;
+						if (rgid >= 1 && rgid <= poses.size()) {
+							for (int a = 0; a < 3; a++)
+								hand.pos[a] = hand.prevPos[a] = poses[rgid - 1].pos[a];
+							for (int a = 0; a < 4; a++)
+								hand.quat[a] = poses[rgid - 1].quat[a];
+						}
+						held[rgid] = hand;
+						break;
+					}
+					case 3: { // RELEASE: impart the throw velocity from the holder's recent hand motion
+						std::map<uint32_t, HeldHand>::iterator it = held.find(rgid);
+						worldOp.opcode = netphys::WORLD_THROW;
+						if (it != held.end() && it->second.havePrev)
+							for (int a = 0; a < 3; a++)
+								worldOp.p[a] =
+								    (it->second.pos[a] - it->second.prevPos[a]) / (netphys::TICK_PERIOD_US / 1e6);
+						pendingOps.push_back(worldOp);
+						held.erase(rgid);
+						break;
+					}
+					default:
+						break;
+					}
+				}
 				uint8_t reply[netphys::WIRE_REPLY_BYTES];
 				netphys::encodeReply((uint8_t)outcome, rgid, reply);
 				fz_quic_send_datagram(p.quic, reply, sizeof reply);
@@ -974,7 +1099,9 @@ int main(int argc, char** argv) {
 					broadcasts++;
 				}
 			} else if (n >= (size_t)netphys::ENTITY_PACKET_BYTES) {
-				// a held-transform push upstream (GRAB holder moves the cube): STATE-check, store, rebroadcast.
+				// A hand-pose push upstream from the holder: STATE-authority-check it, then (if committed)
+				// feed it to the resident sim as a velocity-limited HOLD op -- the sim, not the client,
+				// produces the authoritative cube transform, so a held cube can still COLLIDE with others.
 				netphys::EntityPacket push;
 				if (!netphys::decodeEntityPacket(got, push))
 					continue;
@@ -986,43 +1113,98 @@ int main(int argc, char** argv) {
 				int outcome = runToCompletion(loop, epollFd, op, (int)netphys::OUT_ERR);
 				fdb_transaction_destroy(t2);
 				if (outcome == netphys::OUT_COMMITTED) {
-					uint8_t tf[TF_LEN];
-					memcpy(tf, got + 4, 24);  // posUm
-					memcpy(tf + 24, got + 28, 6); // vel
-					memcpy(tf + 30, got + 56, 6); // rot
-					FDBTransaction* t3 = freshTxn();
-					fdb_transaction_set(t3, (const uint8_t*)netphys::detail::authKey(TF_TAG, zone, gid).data(), 9, tf, TF_LEN);
-					FdbCTxn tx3{ t3 };
-					CTask<netphys::Unit> c = tx3.commit();
-					runToCompletion(loop, epollFd, c, netphys::Unit{});
-					fdb_transaction_destroy(t3);
-					FDBTransaction* t4 = freshTxn();
-					FdbCTxn tx4{ t4 };
-					CTask<netphys::EntityPacket> snap = snapshotCube(tx4, zone, gid);
-					netphys::EntityPacket pkt = runToCompletion(loop, epollFd, snap, netphys::EntityPacket{});
-					fdb_transaction_destroy(t4);
-					broadcast(pkt, t);
-					broadcasts++;
-					std::fprintf(stderr, "netphysd: transform push gid=%u player=%u stored + rebroadcast\n", gid, player);
+					netphys::WorldOp worldOp;
+					worldOp.opcode = netphys::WORLD_HOLD;
+					worldOp.gid = gid;
+					for (int a = 0; a < 3; a++)
+						worldOp.p[a] = (double)push.posUm[a] / 1e6;
+					double quat[4];
+					netphys::decodeRotSwingTwist(push.rot, quat);
+					for (int a = 0; a < 4; a++)
+						worldOp.p[3 + a] = quat[a];
+					std::map<uint32_t, HeldHand>::iterator it = held.find(gid);
+					if (it == held.end())
+						it = held.emplace(gid, HeldHand{ player, {}, {}, {}, false }).first;
+					for (int a = 0; a < 3; a++) {
+						it->second.prevPos[a] = it->second.pos[a];
+						it->second.pos[a] = worldOp.p[a];
+					}
+					for (int a = 0; a < 4; a++)
+						it->second.quat[a] = quat[a];
+					it->second.havePrev = true;
+					pendingOps.push_back(worldOp);
 				}
 			}
 		}
-		// periodic STATE snapshot of one cube per turn, round-robin (a late session catches up on all).
-		if (!peers.empty()) {
-			uint32_t g = (snapshotCursor % CUBE_COUNT) + 1;
-			snapshotCursor++;
-			FDBTransaction* t3 = freshTxn();
-			FdbCTxn tx{ t3 };
-			CTask<netphys::EntityPacket> snap = snapshotCube(tx, zone, g);
-			netphys::EntityPacket pkt = runToCompletion(loop, epollFd, snap, netphys::EntityPacket{});
-			fdb_transaction_destroy(t3);
-			broadcast(pkt, t);
-			broadcasts++;
+		// THE RESIDENT SIM TICK (64 Hz): hand the guest this tick's committed ops IN COMMIT ORDER, step the
+		// whole world ONCE with contacts, then persist all cube poses to their transforms and push them on
+		// the STATE feed. This is the authoritative shared sim -- both sessions see the same collision +
+		// scatter. Authority (above) stays the sole gate on what becomes an input.
+		//
+		// PER-ISLAND cost scaling is the GUEST's job: asleep islands have their contacts disabled and are
+		// pinned, so mj_step cost tracks the awake islands. netphysd just drives one step per tick and lets
+		// that per-island mechanism bound the cost -- it deliberately does NOT add a world-level
+		// all-islands-asleep shortcut. Only cubes AWAKE this tick had their pose change, so only their
+		// transforms are written + broadcast (asleep cubes keep the transform written when they last moved);
+		// that write/broadcast pruning is per-cube, the same island granularity.
+		if (worldUp && t - lastSimTickUs >= netphys::TICK_PERIOD_US) {
+			lastSimTickUs = t;
+			uint64_t digest = 0;
+			int awake = core.stepWorldTick(pendingOps, poses, digest);
+			pendingOps.clear();
+			if (awake < 0) {
+				std::fprintf(stderr, "netphysd: resident world FAULTED/exited -- stopping sim\n");
+				worldUp = false;
+			} else {
+				simTicks++;
+				FDBTransaction* t3 = freshTxn();
+				for (netphys::CubePose const& pose : poses) {
+					if ((pose.flags & 1u) && !forceBroadcast)
+						continue; // asleep cube: its transform is unchanged, skip the write
+					uint8_t tf[TF_LEN];
+					encodeTransform(pose, tf);
+					fdb_transaction_set(
+					    t3, (const uint8_t*)netphys::detail::authKey(TF_TAG, zone, pose.gid).data(), 9, tf, TF_LEN);
+				}
+				fdb_transaction_set(t3,
+				                    (const uint8_t*)netphys::detail::authKey(11, zone, 0).data(),
+				                    9,
+				                    (const uint8_t*)netphys::detail::valueU64(digest).data(),
+				                    8);
+				FdbCTxn tx{ t3 };
+				CTask<netphys::Unit> c = tx.commit();
+				runToCompletion(loop, epollFd, c, netphys::Unit{});
+				fdb_transaction_destroy(t3);
+				if (!peers.empty())
+					for (netphys::CubePose const& pose : poses) {
+						if ((pose.flags & 1u) && !forceBroadcast)
+							continue; // asleep cube: nothing new to push this tick
+						FDBTransaction* ts = freshTxn();
+						FdbCTxn tx2{ ts };
+						CTask<netphys::EntityPacket> snap = snapshotCube(tx2, zone, pose.gid);
+						netphys::EntityPacket pkt = runToCompletion(loop, epollFd, snap, netphys::EntityPacket{});
+						fdb_transaction_destroy(ts);
+						broadcast(pkt, t);
+						broadcasts++;
+					}
+				forceBroadcast = false; // a late joiner's full snapshot has now gone out
+				if ((simTicks % 64) == 0)
+					std::fprintf(stderr,
+					             "netphysd: sim tick %llu  awake=%d  digest=%016llx\n",
+					             (unsigned long long)simTicks,
+					             awake,
+					             (unsigned long long)digest);
+			}
 		}
 	}
+	if (worldUp)
+		core.stopResidentWorld();
 
-	std::fprintf(stderr, "netphysd: shutting down (served=%llu broadcasts=%llu peers=%zu)\n",
-	             (unsigned long long)served, (unsigned long long)broadcasts, peers.size());
+	std::fprintf(stderr,
+	             "netphysd: shutting down (served=%llu broadcasts=%llu peers=%zu)\n",
+	             (unsigned long long)served,
+	             (unsigned long long)broadcasts,
+	             peers.size());
 	for (auto& kv : peers)
 		fz_quic_free(kv.second.quic);
 	fz_ca_free(ca);
