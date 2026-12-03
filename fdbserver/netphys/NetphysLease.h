@@ -181,6 +181,38 @@ typename Txn::template Result<bool> leaseTransfer(Txn& p_txn,
 	}
 }
 
+// release — the owner relinquishes an island it holds (the Stage D split hands a separated island back
+// so another node can claim it). FENCED: clears the lease only if we still hold it at our epoch, so a
+// superseded owner's release is a no-op. false == we were already fenced out (nothing to release).
+template <class Txn>
+typename Txn::template Result<bool> leaseRelease(Txn& p_txn, uint32_t p_zone, uint64_t p_me, uint64_t p_epoch) {
+	for (;;) {
+		int transient = 0;
+		try {
+			std::optional<ByteString> raw = co_await p_txn.get(keys::authKey(keys::LEASE_TAG, p_zone, 0));
+			std::optional<keys::LeaseRecord> cur = raw.has_value() ? keys::parseLease(*raw) : std::nullopt;
+			if (!cur.has_value() || cur->owner != p_me || cur->epoch != p_epoch) {
+				p_txn.reset();
+				co_return false; // already fenced out: not ours to release
+			}
+			p_txn.clear(keys::authKey(keys::LEASE_TAG, p_zone, 0));
+			co_await p_txn.commit();
+			p_txn.reset();
+			co_return true;
+		} catch (TxnError& error) {
+			if (error.code == TXN_OPERATION_CANCELLED) {
+				throw;
+			}
+			if (error.code == TXN_NOT_COMMITTED) {
+				p_txn.reset();
+				co_return false;
+			}
+			transient = error.code;
+		}
+		co_await p_txn.onError(transient);
+	}
+}
+
 /*
  * commit — the gated per-tick write. In ONE serializable txn: verify we still hold the lease (owner ==
  * me AND epoch == my_epoch), CAS the durable tick (== prevTick -> prevTick+1), apply the caller's staged

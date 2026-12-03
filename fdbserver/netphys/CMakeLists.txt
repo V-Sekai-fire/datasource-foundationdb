@@ -71,6 +71,19 @@ add_executable(lease_differential tools/lease_differential.cpp)
 target_include_directories(lease_differential PRIVATE ${CMAKE_SOURCE_DIR})
 set_target_properties(lease_differential PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
+# ---- merge_differential / throw_across_proof: the Stage D merge/split checks (test drivers) ----------
+# merge_differential checks the C++ merge determinism against IslandLease.lean's merge_bit_identical
+# (#74). throw_across_proof drives NetphysMerge.h's 12-tick swept-AABB and shows a thrown body triggers
+# the merge with lead time before interpenetration, the merged set is order-independent, and separation
+# splits components. Header-only (NetphysMerge.h), link nothing; explicit targets, never in `all`.
+add_executable(merge_differential tools/merge_differential.cpp)
+target_include_directories(merge_differential PRIVATE ${CMAKE_SOURCE_DIR})
+set_target_properties(merge_differential PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+add_executable(throw_across_proof tools/throw_across_proof.cpp)
+target_include_directories(throw_across_proof PRIVATE ${CMAKE_SOURCE_DIR})
+set_target_properties(throw_across_proof PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
 # ---- seed: the local-cluster seeder (a bring-up helper, NOT deployed) ---------------------------
 # Writes the content-addressed guest ELF asset relation + the initial cube world + the REBAC facts into
 # a fresh local cluster over libfdb_c (the sealed seam), so run_local.sh can bring the world up without
