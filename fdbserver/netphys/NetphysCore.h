@@ -28,6 +28,7 @@
 #include "fdbserver/netphys/IIoDriver.h"
 #include "fdbserver/netphys/INetphysTxn.h"
 #include "fdbserver/netphys/NetphysKeys.h"
+#include "fdbserver/netphys/NetphysLease.h" // Stage C: the island-lease + epoch fence (free fns over Txn)
 #include "fdbserver/netphys/NetphysWire.h"
 #include "fdbserver/netphys/RelEngine.h"
 
