@@ -668,6 +668,7 @@ int main(int argc, char** argv) {
 	int requireClientCert =
 	    atoi(envOr("NETPHYSD_MTLS", "1").c_str()); // 1 == mutual TLS; 0 == browser-facing (pin-only)
 	int runSeconds = atoi(envOr("NETPHYSD_RUN_SECONDS", "0").c_str()); // 0 == until SIGINT/SIGTERM
+	int debugLog = atoi(envOr("NETPHYSD_DEBUG", "0").c_str()); // 1 == verbose per-tick sim log; off in prod
 	if (hashPort == 0)
 		hashPort = (uint16_t)(port + 1);
 	signal(SIGINT, onSignal);
@@ -882,6 +883,7 @@ int main(int argc, char** argv) {
 	uint64_t lastSimTickUs = 0;
 	uint64_t simTicks = 0;
 	bool forceBroadcast = false; // a late joiner needs one FULL STATE snapshot (all cubes, asleep included)
+	int loggedAwake = -1; // last awake count we logged (prod logs only on CHANGE, never per tick)
 	auto encodeTransform = [](const netphys::CubePose& pose, uint8_t tf[TF_LEN]) {
 		std::memset(tf, 0, TF_LEN);
 		for (int a = 0; a < 3; a++) {
@@ -947,14 +949,24 @@ int main(int argc, char** argv) {
 			else
 				std::fprintf(stderr, "netphysd: leaf rotation failed (keeping current)\n");
 		}
-		// discovery endpoint: answer any pending GET with the CURRENT server-leaf hash.
+		// discovery endpoint: answer any pending GET with the CURRENT server-leaf hash. Behind Fly's HTTPS
+		// edge (an HTTP/2 -> HTTP/1 bridge) the responder must be well-behaved: the connection is accepted
+		// on the SYN, often BEFORE the GET bytes land, so we wait briefly for the request, write the WHOLE
+		// response, then shutdown(WR) + drain the peer's close before close() -- otherwise close() on a
+		// socket with an unread request RESETs the connection and the bridge reports "unexpected internal
+		// error". A short per-connection timeout keeps the 64 Hz loop responsive.
 		if (hashFd >= 0) {
-			for (int a = 0; a < 16; a++) {
+			for (int a = 0; a < 8; a++) {
 				int conn = accept(hashFd, nullptr, nullptr);
 				if (conn < 0)
 					break;
-				char req[1024];
-				ssize_t rd = recv(conn, req, sizeof req - 1, MSG_DONTWAIT);
+				struct timeval rcvTimeout = { 0, 100000 }; // 100 ms: wait for the request, never hang the loop
+				setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &rcvTimeout, sizeof rcvTimeout);
+				setsockopt(conn, SOL_SOCKET, SO_SNDTIMEO, &rcvTimeout, sizeof rcvTimeout);
+				// read the request headers (blocking up to the timeout) so the peer's write completes; we
+				// only need to consume it, not parse it, since there is a single route.
+				char req[2048];
+				ssize_t rd = recv(conn, req, sizeof req - 1, 0);
 				(void)rd;
 				std::string body = "{\"serverCertificateHashes\":[{\"algorithm\":\"sha-256\",\"value\":\"" + cert.hash +
 				                   "\"}],\"hash\":\"" + cert.hash + "\"}";
@@ -964,10 +976,22 @@ int main(int argc, char** argv) {
 				                  "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
 				                  "Access-Control-Allow-Origin: *\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
 				                  body.size());
-				ssize_t w1 = send(conn, hdr, (size_t)hl, MSG_NOSIGNAL);
-				ssize_t w2 = send(conn, body.data(), body.size(), MSG_NOSIGNAL);
-				(void)w1;
-				(void)w2;
+				std::string response(hdr, (size_t)hl);
+				response += body;
+				// write the whole response (send can short-write).
+				size_t sent = 0;
+				while (sent < response.size()) {
+					ssize_t w = send(conn, response.data() + sent, response.size() - sent, MSG_NOSIGNAL);
+					if (w <= 0)
+						break;
+					sent += (size_t)w;
+				}
+				// graceful close: FIN our side, drain whatever the peer still sends, THEN close -- so the
+				// kernel never RSTs a connection that still has unread bytes.
+				shutdown(conn, SHUT_WR);
+				char drain[512];
+				for (int d = 0; d < 8 && recv(conn, drain, sizeof drain, 0) > 0; d++) {
+				}
 				close(conn);
 			}
 		}
@@ -1188,12 +1212,24 @@ int main(int argc, char** argv) {
 						broadcasts++;
 					}
 				forceBroadcast = false; // a late joiner's full snapshot has now gone out
-				if ((simTicks % 64) == 0)
+				// Prod log hygiene: near-silent when idle. Verbose per-tick only under NETPHYSD_DEBUG;
+				// otherwise log a single line only when the awake-cube count CHANGES (world woke / settled).
+				if (debugLog) {
+					if ((simTicks % 64) == 0)
+						std::fprintf(stderr,
+						             "netphysd: sim tick %llu  awake=%d  digest=%016llx\n",
+						             (unsigned long long)simTicks,
+						             awake,
+						             (unsigned long long)digest);
+				} else if (awake != loggedAwake) {
+					loggedAwake = awake;
 					std::fprintf(stderr,
-					             "netphysd: sim tick %llu  awake=%d  digest=%016llx\n",
-					             (unsigned long long)simTicks,
+					             "netphysd: world %s  awake=%d  (tick %llu, digest %016llx)\n",
+					             awake > 0 ? "active" : "settled",
 					             awake,
+					             (unsigned long long)simTicks,
 					             (unsigned long long)digest);
+				}
 			}
 		}
 	}
