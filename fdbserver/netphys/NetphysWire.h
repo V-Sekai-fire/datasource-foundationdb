@@ -59,9 +59,14 @@ void encodeEntityPacket(EntityPacket const& packet, uint8_t out[ENTITY_PACKET_BY
 bool decodeEntityPacket(const uint8_t in[ENTITY_PACKET_BYTES], EntityPacket& out);
 
 // Authority request (13 bytes, big-endian: action u8 | zone be32 | gid be32 | player be32) and reply
-// (5 bytes: outcome u8 | gid be32). decodeRequest returns false for an action above OP_RELEASE.
+// (5 bytes: outcome u8 | gid be32). The server decodes the request + encodes the reply; a client (the
+// browser, the WT test client) encodes the request + decodes the reply -- both directions live here so
+// the request/reply codec is one source of truth. decodeRequest/decodeReply return false on a malformed
+// action / short buffer.
 bool decodeRequest(const uint8_t in[WIRE_REQUEST_BYTES], WireRequest& out);
+void encodeRequest(WireRequest const& request, uint8_t out[WIRE_REQUEST_BYTES]);
 void encodeReply(uint8_t outcome, uint32_t gid, uint8_t out[WIRE_REPLY_BYTES]);
+bool decodeReply(const uint8_t in[WIRE_REPLY_BYTES], uint8_t& outOutcome, uint32_t& outGid);
 
 // Rot swing-twist codec (domain/rot/HidamaRot.lean codesToBasis / basisToCodes): three Int16 wire
 // codes <-> a unit quaternion {w, x, y, z}. The codes are swing rotation-vector X, swing

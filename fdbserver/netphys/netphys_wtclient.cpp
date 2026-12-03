@@ -14,6 +14,8 @@ extern "C" {
 }
 extern "C" void fz_set_fixed_time(int64_t when);
 
+#include "fdbserver/netphys/NetphysWire.h" // the one EntityPacket + request/reply wire codec
+
 #include <arpa/inet.h>
 #include <cstdint>
 #include <cstdio>
@@ -85,27 +87,8 @@ void pump(Session& s, uint16_t serverPort, uint64_t t) {
 	}
 }
 
-void putBe32(uint8_t* p, uint32_t v) {
-	p[0] = (uint8_t)(v >> 24);
-	p[1] = (uint8_t)(v >> 16);
-	p[2] = (uint8_t)(v >> 8);
-	p[3] = (uint8_t)v;
-}
-uint32_t getBe32(const uint8_t* p) {
-	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-}
-int64_t getI64LE(const uint8_t* p) {
-	uint64_t u = 0;
-	for (int i = 0; i < 8; i++)
-		u |= ((uint64_t)p[i]) << (8 * i);
-	return (int64_t)u;
-}
-
 void buildRequest(uint8_t req[13], uint8_t action, uint32_t zone, uint32_t gid, uint32_t player) {
-	req[0] = action;
-	putBe32(req + 1, zone);
-	putBe32(req + 5, gid);
-	putBe32(req + 9, player);
+	netphys::encodeRequest(netphys::WireRequest{ action, zone, gid, player }, req);
 }
 
 // Wait until both sessions' WT sessions are UP (or a deadline), pumping each.
@@ -136,8 +119,10 @@ int sendAndAwaitReply(Session& s,
 		pump(other, serverPort, t);
 		uint8_t dg[2048];
 		size_t n = fz_quic_take_datagram(s.quic, dg, sizeof dg);
-		if (n == 5 && getBe32(dg + 1) == expectGid)
-			return dg[0];
+		uint8_t outcome = 0;
+		uint32_t gid = 0;
+		if (n == (size_t)netphys::WIRE_REPLY_BYTES && netphys::decodeReply(dg, outcome, gid) && gid == expectGid)
+			return outcome;
 		struct timespec ns = { 0, 300000 };
 		nanosleep(&ns, nullptr);
 	}
@@ -153,10 +138,11 @@ int collectState(Session& s, Session& other, uint16_t serverPort, int rounds, in
 		pump(other, serverPort, t);
 		uint8_t dg[2048];
 		size_t n = fz_quic_take_datagram(s.quic, dg, sizeof dg);
-		if (n >= 100) {
+		netphys::EntityPacket pkt;
+		if (n >= (size_t)netphys::ENTITY_PACKET_BYTES && netphys::decodeEntityPacket(dg, pkt)) {
 			count++;
 			for (int i = 0; i < 3; i++)
-				lastPosUm[i] = getI64LE(dg + 4 + (size_t)i * 8);
+				lastPosUm[i] = pkt.posUm[i];
 		}
 		struct timespec ns = { 0, 300000 };
 		nanosleep(&ns, nullptr);
@@ -238,25 +224,14 @@ int main(int argc, char** argv) {
 
 	// 3. A pushes cube 1's transform (a throw: move it), server STATE-checks + stores + broadcasts.
 	{
-		uint8_t pk[100];
-		memset(pk, 0, sizeof pk);
-		putBe32(pk + 0, 0); // gid (LE actually; encodeEntityPacket uses LE) -- set below
-		pk[0] = 1;
-		pk[1] = 0;
-		pk[2] = 0;
-		pk[3] = 0; // gid=1 little-endian
-		int64_t x = 420000, y = 420000, z = 250000; // thrown to (0.42,0.42,0.25) m, micrometres LE
-		for (int i = 0; i < 8; i++) {
-			pk[4 + i] = (uint8_t)((uint64_t)x >> (8 * i));
-			pk[12 + i] = (uint8_t)((uint64_t)y >> (8 * i));
-			pk[20 + i] = (uint8_t)((uint64_t)z >> (8 * i));
-		}
-		// classOwner u32 LE @48 = (CLASS_PROP<<24)|player
-		uint32_t co = ((uint32_t)4 << 24) | 101;
-		pk[48] = (uint8_t)co;
-		pk[49] = (uint8_t)(co >> 8);
-		pk[50] = (uint8_t)(co >> 16);
-		pk[51] = (uint8_t)(co >> 24);
+		netphys::EntityPacket push;
+		push.gid = 1;
+		push.posUm[0] = 420000; // thrown to (0.42,0.42,0.25) m, micrometres
+		push.posUm[1] = 420000;
+		push.posUm[2] = 250000;
+		push.classOwner = ((uint32_t)4 << 24) | 101; // (CLASS_PROP<<24)|player
+		uint8_t pk[netphys::ENTITY_PACKET_BYTES];
+		netphys::encodeEntityPacket(push, pk);
 		fz_quic_send_datagram(A.quic, pk, sizeof pk);
 		std::printf("[A THROW cube 1 -> (0.42,0.42,0.25) m] pushed transform\n");
 	}

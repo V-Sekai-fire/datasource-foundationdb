@@ -153,12 +153,34 @@ bool decodeRequest(const uint8_t p_in[WIRE_REQUEST_BYTES], WireRequest& r_out) {
 	return r_out.action <= OP_RELEASE;
 }
 
+void encodeRequest(WireRequest const& p_request, uint8_t p_out[WIRE_REQUEST_BYTES]) {
+	p_out[0] = p_request.action;
+	p_out[1] = (uint8_t)(p_request.zone >> 24);
+	p_out[2] = (uint8_t)(p_request.zone >> 16);
+	p_out[3] = (uint8_t)(p_request.zone >> 8);
+	p_out[4] = (uint8_t)p_request.zone;
+	p_out[5] = (uint8_t)(p_request.gid >> 24);
+	p_out[6] = (uint8_t)(p_request.gid >> 16);
+	p_out[7] = (uint8_t)(p_request.gid >> 8);
+	p_out[8] = (uint8_t)p_request.gid;
+	p_out[9] = (uint8_t)(p_request.player >> 24);
+	p_out[10] = (uint8_t)(p_request.player >> 16);
+	p_out[11] = (uint8_t)(p_request.player >> 8);
+	p_out[12] = (uint8_t)p_request.player;
+}
+
 void encodeReply(uint8_t p_outcome, uint32_t p_gid, uint8_t p_out[WIRE_REPLY_BYTES]) {
 	p_out[0] = p_outcome;
 	p_out[1] = (uint8_t)(p_gid >> 24);
 	p_out[2] = (uint8_t)(p_gid >> 16);
 	p_out[3] = (uint8_t)(p_gid >> 8);
 	p_out[4] = (uint8_t)p_gid;
+}
+
+bool decodeReply(const uint8_t p_in[WIRE_REPLY_BYTES], uint8_t& r_outcome, uint32_t& r_gid) {
+	r_outcome = p_in[0];
+	r_gid = ((uint32_t)p_in[1] << 24) | ((uint32_t)p_in[2] << 16) | ((uint32_t)p_in[3] << 8) | p_in[4];
+	return r_outcome <= 3; // COMMITTED/DENIED/CONFLICT/ERR
 }
 
 // ---- rot swing-twist (HidamaRot.lean codesToBasis / basisToCodes), on a unit quaternion ---------
