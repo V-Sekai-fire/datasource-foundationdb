@@ -4,28 +4,19 @@
 // other gets not_committed (1020) -> CONFLICT. Never both -> the authority never forks.
 #define FDB_API_VERSION 800
 #include "foundationdb/fdb_c.h"
+
+#include "fdbserver/netphys/NetphysKeys.h" // the shared authority-key codecs
+
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <cstdint>
 #include <string>
 #include <thread>
 
+using netphys::keys::authKey;
+using netphys::keys::valueU32;
+
 static FDBDatabase* g_db = nullptr;
-static std::string authKey(uint8_t tag, uint32_t zone, uint32_t gid) {
-	std::string k(9, '\0');
-	k[0] = (char)tag;
-	for (int i = 0; i < 4; i++)
-		k[1 + i] = (char)(zone >> (24 - 8 * i));
-	for (int i = 0; i < 4; i++)
-		k[5 + i] = (char)(gid >> (24 - 8 * i));
-	return k;
-}
-static std::string valU32(uint32_t v) {
-	std::string s(4, '\0');
-	for (int i = 0; i < 4; i++)
-		s[i] = (char)(v >> (24 - 8 * i));
-	return s;
-}
 
 // one GRAB attempt that mirrors rebacApply's read-check-write-commit, NO retry (so a 1020 is observed).
 static int grabOnce(uint32_t zone, uint32_t gid, uint32_t player, int readBarrier, int* readyCount) {
@@ -48,7 +39,7 @@ static int grabOnce(uint32_t zone, uint32_t gid, uint32_t player, int readBarrie
 		fdb_transaction_destroy(tr);
 		return 1; /*DENIED: already held*/
 	}
-	std::string pv = valU32(player);
+	std::string pv = valueU32(player);
 	fdb_transaction_set(tr, (const uint8_t*)hk.data(), (int)hk.size(), (const uint8_t*)pv.data(), (int)pv.size());
 	fdb_transaction_set(tr, (const uint8_t*)ok.data(), (int)ok.size(), (const uint8_t*)pv.data(), (int)pv.size());
 	FDBFuture* cf = fdb_transaction_commit(tr);

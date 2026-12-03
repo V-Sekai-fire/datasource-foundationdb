@@ -27,6 +27,7 @@
 #include "fdbserver/netphys/FlowRV.h"
 #include "fdbserver/netphys/IIoDriver.h"
 #include "fdbserver/netphys/INetphysTxn.h"
+#include "fdbserver/netphys/NetphysKeys.h"
 #include "fdbserver/netphys/NetphysWire.h"
 #include "fdbserver/netphys/RelEngine.h"
 
@@ -104,31 +105,16 @@ inline double getF64(const uint8_t* p) {
 namespace detail {
 
 // Authority keyspace (spec/Hidama + netphys_gen.py; HidamaWt.cpp:44-76): tag byte, big-endian zone,
-// big-endian gid. Carried verbatim out of the Flow workload; the only change is std bytes for StringRef.
+// big-endian gid. The ENCODE codecs live once in NetphysKeys.h (shared with the bring-up tools); these
+// are the detail:: names the rest of the core uses, delegating there so there is a single definition.
 inline ByteString authKey(uint8_t p_tag, uint32_t p_zone, uint32_t p_gid) {
-	ByteString key(9, '\0');
-	key[0] = (char)p_tag;
-	for (int i = 0; i < 4; i++) {
-		key[1 + i] = (char)(p_zone >> (24 - 8 * i));
-	}
-	for (int i = 0; i < 4; i++) {
-		key[5 + i] = (char)(p_gid >> (24 - 8 * i));
-	}
-	return key;
+	return keys::authKey(p_tag, p_zone, p_gid);
 }
 inline ByteString valueU32(uint32_t p_value) {
-	ByteString value(4, '\0');
-	for (int i = 0; i < 4; i++) {
-		value[i] = (char)(p_value >> (24 - 8 * i));
-	}
-	return value;
+	return keys::valueU32(p_value);
 }
 inline ByteString valueU64(uint64_t p_value) {
-	ByteString value(8, '\0');
-	for (int i = 0; i < 8; i++) {
-		value[i] = (char)(p_value >> (56 - 8 * i));
-	}
-	return value;
+	return keys::valueU64(p_value);
 }
 inline uint32_t bigEndianU32(ByteView p_value) {
 	uint32_t result = 0;

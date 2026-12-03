@@ -70,3 +70,11 @@ add_executable(seed tools/seed.cpp)
 target_include_directories(seed PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/bindings/c)
 target_link_libraries(seed PRIVATE fdb_c)
 set_target_properties(seed PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+# ---- conflict_probe: the zero-forks authority proof at the serializable-transaction level (NOT deployed)
+# Two concurrent GRAB transactions on the same cube; exactly one commits, the other gets 1020 -> CONFLICT.
+# libfdb_c only. A target so it builds on demand AND lands in the compile DB for clang-tidy.
+add_executable(conflict_probe tools/conflict_probe.cpp)
+target_include_directories(conflict_probe PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/bindings/c)
+target_link_libraries(conflict_probe PRIVATE fdb_c)
+set_target_properties(conflict_probe PROPERTIES EXCLUDE_FROM_ALL TRUE)
