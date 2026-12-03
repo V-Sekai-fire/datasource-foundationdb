@@ -101,6 +101,16 @@ add_executable(ghost_replay_proof tools/ghost_replay_proof.cpp)
 target_include_directories(ghost_replay_proof PRIVATE ${CMAKE_SOURCE_DIR})
 set_target_properties(ghost_replay_proof PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
+# ---- route_differential: the Stage F Morton-placement + lease-routing gate (a test driver) -----------
+# Runs the REAL Morton encoder (NetphysMorton.h) and the routing reads (NetphysRoute.h) over the same
+# in-memory Txn as lease_differential: it asserts the encoder matches PositionalKey.lean on fixed
+# vectors, that spatially-adjacent islands co-locate on one node while a far island is placed on
+# another, and that a non-owner resolves the owner + endpoint and so redirects. Header-only; links
+# nothing. Built explicitly, never in `all`.
+add_executable(route_differential tools/route_differential.cpp)
+target_include_directories(route_differential PRIVATE ${CMAKE_SOURCE_DIR})
+set_target_properties(route_differential PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
 # ---- seed: the local-cluster seeder (a bring-up helper, NOT deployed) ---------------------------
 # Writes the content-addressed guest ELF asset relation + the initial cube world + the REBAC facts into
 # a fresh local cluster over libfdb_c (the sealed seam), so run_local.sh can bring the world up without
