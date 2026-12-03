@@ -186,6 +186,18 @@ static bool scriptOps(const std::string& scn,
 				addOp(in, OP_HOLD, 1, p);
 			}
 		}
+	} else if (scn == "holdwhere") {
+		// The behavioural snap-back gate: stream a FIXED hand target to a grabbed cube and prove its
+		// authoritative pose converges to that target and HOLDS there, then release and prove it settles
+		// from the drag spot -- not back at its seed origin.
+		maxTicks = 340;
+		if (tick == 0) {
+			reset(2, 2);
+		} else if (tick >= 10 && tick < 230) {
+			double p[7] = { 0.8, 0.6, 0.3, 1, 0, 0, 0 }; // FIXED Godot target: +X, up (+Y), +Z, identity rot
+			addOp(in, OP_HOLD, 1, p);
+		}
+		// tick >= 230: no HOLD ops -> released; the cube settles from where it was held.
 	} else if (scn == "settle16") {
 		maxTicks = 240; // the DEFAULT interactive world (no reset): 16 cubes settle into a clean grid
 	} else if (scn == "wake") {
@@ -354,6 +366,47 @@ int main(int argc, char** argv) {
 		bool pass = okA && okB && finite && mism == 0 && a.size() > 300;
 		printf("  RESULT: %s\n", pass ? "ZERO crashes, held + settled, deterministic" : "FAIL");
 		return pass ? 0 : 1;
+	}
+
+	if (scn == "holdwhere") {
+		std::vector<TickRec> a, b;
+		bool okA = runScenario(elf, "holdwhere", 0x41, 0, a);
+		bool okB = runScenario(elf, "holdwhere", 0x42, 0, b);
+		size_t mism = 0;
+		if (okA && okB && a.size() == b.size())
+			for (size_t i = 0; i < a.size(); i++)
+				if (a[i].digest != b[i].digest)
+					mism++;
+		const double target[3] = { 0.8, 0.6, 0.3 }; // the streamed Godot hand target
+		const Pose& seed = a[2].cubes[0]; // the cube's pose right after reset (its origin)
+		const Pose& held215 = a[215].cubes[0]; // deep into the hold
+		const Pose& held200 = a[200].cubes[0];
+		const Pose& settled = a.back().cubes[0]; // after release
+		double convErr = dist3(held215.pos, target);
+		double drift = dist3(held215.pos, held200.pos);
+		double distFromTarget = std::fabs(settled.pos[0] - target[0]);
+		double distFromSeed = std::fabs(settled.pos[0] - seed.pos[0]);
+		printf("HOLD-WHERE-DRAGGED (stream a fixed target to a grabbed cube, then release)\n");
+		printf(
+		    "  seed origin x=%.3f ; streamed target=(%.2f %.2f %.2f)\n", seed.pos[0], target[0], target[1], target[2]);
+		printf("  during hold: pose=(%.3f %.3f %.3f)  converge err=%.3f m  drift(15 ticks)=%.3f m\n",
+		       held215.pos[0],
+		       held215.pos[1],
+		       held215.pos[2],
+		       convErr,
+		       drift);
+		printf("  after release: x=%.3f  (|x-target|=%.3f, |x-seed|=%.3f)\n",
+		       settled.pos[0],
+		       distFromTarget,
+		       distFromSeed);
+		printf("  double-run digest mismatches: %zu\n", mism);
+		bool converged = convErr < 0.12 && drift < 0.03;
+		bool settledAtDrag = distFromTarget < 0.4 && distFromSeed > 0.6; // near the drag spot, NOT the origin
+		printf("  RESULT: %s\n",
+		       (okA && okB && mism == 0 && converged && settledAtDrag)
+		           ? "cube FOLLOWS the drag, HOLDS, and settles from there (no snap-back), deterministic"
+		           : "FAIL");
+		return (okA && okB && mism == 0 && converged && settledAtDrag) ? 0 : 1;
 	}
 
 	int sceneN = 0;

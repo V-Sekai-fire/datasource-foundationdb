@@ -1139,26 +1139,25 @@ int main(int argc, char** argv) {
 				int outcome = runToCompletion(loop, epollFd, op, (int)netphys::OUT_ERR);
 				fdb_transaction_destroy(t2);
 				if (outcome == netphys::OUT_COMMITTED) {
-					netphys::WorldOp worldOp;
-					worldOp.opcode = netphys::WORLD_HOLD;
-					worldOp.gid = gid;
+					// Update this cube's STORED hand target (Godot-frame metres + quat). The sim tick re-emits
+					// a HOLD op for every held cube EACH tick from this stored target, so the cube is held
+					// authoritatively even when the client streams poses slower than 64 Hz -- and the guest's
+					// velocity-limited tracker drives qpos to the drag position (no more snap-back on release).
+					double targetPos[3];
 					for (int a = 0; a < 3; a++)
-						worldOp.p[a] = (double)push.posUm[a] / 1e6;
+						targetPos[a] = (double)push.posUm[a] / 1e6;
 					double quat[4];
 					netphys::decodeRotSwingTwist(push.rot, quat);
-					for (int a = 0; a < 4; a++)
-						worldOp.p[3 + a] = quat[a];
 					std::map<uint32_t, HeldHand>::iterator it = held.find(gid);
 					if (it == held.end())
 						it = held.emplace(gid, HeldHand{ player, {}, {}, {}, false }).first;
 					for (int a = 0; a < 3; a++) {
 						it->second.prevPos[a] = it->second.pos[a];
-						it->second.pos[a] = worldOp.p[a];
+						it->second.pos[a] = targetPos[a];
 					}
 					for (int a = 0; a < 4; a++)
 						it->second.quat[a] = quat[a];
 					it->second.havePrev = true;
-					pendingOps.push_back(worldOp);
 				}
 			}
 		}
@@ -1175,8 +1174,26 @@ int main(int argc, char** argv) {
 		// that write/broadcast pruning is per-cube, the same island granularity.
 		if (worldUp && t - lastSimTickUs >= netphys::TICK_PERIOD_US) {
 			lastSimTickUs = t;
+			// Re-emit a HOLD op for every currently-held cube from its stored target, so a grabbed cube is
+			// driven to the drag position EVERY tick (not only on push ticks). These go FIRST; the committed
+			// grab/throw/release/reset ops follow in commit order (a RELEASE already erased its cube from
+			// `held`, so a throw is never overwritten by a stale hold).
+			std::vector<netphys::WorldOp> tickOps;
+			tickOps.reserve(held.size() + pendingOps.size());
+			for (std::pair<const uint32_t, HeldHand>& entry : held) {
+				netphys::WorldOp holdOp;
+				holdOp.opcode = netphys::WORLD_HOLD;
+				holdOp.gid = entry.first;
+				for (int a = 0; a < 3; a++)
+					holdOp.p[a] = entry.second.pos[a];
+				for (int a = 0; a < 4; a++)
+					holdOp.p[3 + a] = entry.second.quat[a];
+				tickOps.push_back(holdOp);
+			}
+			for (netphys::WorldOp const& committed : pendingOps)
+				tickOps.push_back(committed);
 			uint64_t digest = 0;
-			int awake = core.stepWorldTick(pendingOps, poses, digest);
+			int awake = core.stepWorldTick(tickOps, poses, digest);
 			pendingOps.clear();
 			if (awake < 0) {
 				std::fprintf(stderr, "netphysd: resident world FAULTED/exited -- stopping sim\n");
