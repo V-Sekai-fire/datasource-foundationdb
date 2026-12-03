@@ -52,3 +52,12 @@ add_executable(netphys_wtclient netphys_wtclient.cpp)
 target_include_directories(netphys_wtclient PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(netphys_wtclient PRIVATE netphys)
 set_target_properties(netphys_wtclient PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+# ---- resident_proof: the standalone determinism/physics proof harness (a test driver, NOT deployed) ----
+# It drives the real content-addressed guest ELF through the real carved FlowRV interpreter over the per-
+# tick NETPHYS_TICK protocol -- no FDB, no network -- so a double-run with a different entropy/clock seed
+# must produce a bit-identical per-tick digest sequence (the BUGGIFY determinism bar, isolated to the
+# compute path). Header-only deps (FlowRV.h + IIoDriver.h); links nothing. Built explicitly, never in all.
+add_executable(resident_proof tools/resident_proof.cpp)
+target_include_directories(resident_proof PRIVATE ${CMAKE_SOURCE_DIR})
+set_target_properties(resident_proof PROPERTIES EXCLUDE_FROM_ALL TRUE)

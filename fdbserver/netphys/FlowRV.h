@@ -61,6 +61,18 @@ struct FlowRV {
 	uint64_t ecalls = 0, unimpl = 0, lastUnimpl = 0;
 	std::string capturedStdout; // the guest's fd-1 writes: the thin-Variant pose/digest out-buffer
 
+	// ---- resident (per-tick) coupling: the NETPHYS_TICK hypercall suspend/resume state ---------------
+	// The old batch guest runs once to exit via run(). The RESIDENT guest loops forever, issuing the
+	// NETPHYS_TICK hypercall (a7 == NETPHYS_TICK) each tick; runSlice() SUSPENDS the interpreter there and
+	// returns R_TICK so the host can read the guest's pose buffer, do its async FDB work, write the next
+	// tick's committed ops, and resumeTick() back in. All VM state (mem, regs, pc) lives in `this`, so a
+	// suspend is just returning from the loop -- no fork, no snapshot -- which is what keeps it
+	// double-run bit-identical under BUGGIFY (the only nondeterminism is the fed op stream).
+	static constexpr uint64_t NETPHYS_TICK = 1000; // a7 hypercall number (well above the Linux syscall range)
+	enum RunR { R_TICK, R_EXIT, R_FAULT, R_BUDGET };
+	uint64_t tickOutPtr = 0, tickOutLen = 0, tickInPtr = 0, tickInCap = 0; // the pending hypercall's args
+	bool started = false;
+
 	static uint64_t rd64(const std::vector<uint8_t>& b, size_t o) {
 		uint64_t v = 0;
 		for (int i = 0; i < 8; i++)
@@ -1210,7 +1222,9 @@ struct FlowRV {
 
 	// Run entry->exit (or a trap / instruction budget). Carve: harness_linux.cpp run(); FENCE/FENCE.I are
 	// now decoded inside step() (the one ISA delta the MuJoCo guest needed), not special-cased here.
-	bool run(IIoDriver& p_io, uint64_t p_maxInstrs) {
+	// Initialise the machine for execution: zero the regs, set pc to the entry, lay out brk/mmap/stack.
+	// Factored out of run() so the resident driver can begin() once then runSlice() tick by tick.
+	void begin(IIoDriver& p_io) {
 		io = &p_io;
 		for (int i = 0; i < 32; i++)
 			x[i] = 0;
@@ -1222,6 +1236,11 @@ struct FlowRV {
 		mmapEnd = memBase + mem.size() - (uint64_t(16) * 1024 * 1024); // leave 16 MiB for the stack
 		mmapNext = (mmapNext + 0xfff) & ~uint64_t(0xfff);
 		setupStack();
+		started = true;
+	}
+
+	bool run(IIoDriver& p_io, uint64_t p_maxInstrs) {
+		begin(p_io);
 		while (instrs < p_maxInstrs && !exited) {
 			StepR result = step();
 			if (result == HALT) {
@@ -1243,6 +1262,57 @@ struct FlowRV {
 		}
 		return exited;
 	}
+
+	// Run the resident guest until its next NETPHYS_TICK hypercall (R_TICK), clean exit (R_EXIT), trap
+	// (R_FAULT), or the per-slice instruction budget (R_BUDGET -- an error between ticks). begin() must
+	// have been called once. On R_TICK the hypercall args are latched in tickOut*/tickIn* and pc is NOT
+	// advanced; the host reads the pose buffer at [tickOutPtr, tickOutLen), writes the committed ops into
+	// [tickInPtr, tickInCap), then calls resumeTick(count) before the next runSlice().
+	RunR runSlice(IIoDriver& p_io, uint64_t p_maxInstrsThisSlice) {
+		io = &p_io;
+		uint64_t sliceStart = instrs;
+		while (!exited) {
+			if (instrs - sliceStart >= p_maxInstrsThisSlice)
+				return R_BUDGET;
+			StepR result = step();
+			if (result == HALT) {
+				faulted = true;
+				return R_FAULT;
+			}
+			if (result == ECALL) {
+				uint64_t number = (uint64_t)x[17];
+				if (number == NETPHYS_TICK) {
+					// Suspend at the tick boundary: latch the buffers, leave pc on the ecall so resumeTick
+					// (called after the host fills the input) advances past it with the return value.
+					tickOutPtr = (uint64_t)x[10];
+					tickOutLen = (uint64_t)x[11];
+					tickInPtr = (uint64_t)x[12];
+					tickInCap = (uint64_t)x[13];
+					return R_TICK;
+				}
+				ecalls++;
+				int64_t ret = syscall(number,
+				                      (uint64_t)x[10],
+				                      (uint64_t)x[11],
+				                      (uint64_t)x[12],
+				                      (uint64_t)x[13],
+				                      (uint64_t)x[14],
+				                      (uint64_t)x[15]);
+				x[10] = ret;
+				pc += 4;
+			}
+		}
+		return R_EXIT;
+	}
+	// Resume the guest from a suspended NETPHYS_TICK: set its return value (committed-op byte count, or a
+	// negative to signal shutdown) and step past the ecall.
+	void resumeTick(int64_t p_return) {
+		x[10] = p_return;
+		pc += 4;
+	}
+	// Copy the guest's pose buffer out / the committed-op buffer in (bounds-checked against the arena).
+	bool readGuest(uint64_t p_addr, void* p_dst, uint64_t p_count) { return rd(p_addr, p_dst, p_count); }
+	bool writeGuest(uint64_t p_addr, const void* p_src, uint64_t p_count) { return wr(p_addr, p_src, p_count); }
 };
 
 } // namespace netphys
