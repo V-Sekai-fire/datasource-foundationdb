@@ -853,6 +853,13 @@ struct FlowRVStoreWorkload : TestWorkload {
 			if (rd != 0)
 				x[rd] = (int64_t)cur;
 		} break;
+		case 0x0f: // MISC-MEM: FENCE (f3=0, incl. the PAUSE hint) / FENCE.I (f3=1, ext:zifencei). This is a
+		           // single-hart, in-order interpreter with no store buffer and no instruction cache -- it
+		           // re-fetches every instruction from the arena -- so both are architectural no-ops, per the
+		           // unprivileged ISA (ch. "Memory Ordering"/Zifencei). Other f3 encodings are reserved.
+			if (f3 != 0 && f3 != 1)
+				return HALT;
+			break;
 		default:
 			return HALT;
 		}
