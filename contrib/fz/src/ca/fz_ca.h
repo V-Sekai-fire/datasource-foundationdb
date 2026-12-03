@@ -35,7 +35,10 @@ enum {
 	FZ_BAD_PARSE = 16,
 };
 
-#define FZ_MAX_SECONDS 3600
+// Plan I Stage 6 prod leaf: the real-clock netphysd server/client certificates need a validity window
+// measured in days, not the sim gate's one-hour ceiling. 13 days (<= the WebTransport
+// serverCertificateHashes 14-day limit) so a pinned leaf stays valid across the deploy window.
+#define FZ_MAX_SECONDS 1123200
 #define FZ_NAME_SUFFIX ".zone.fabric.internal"
 #define FZ_FDB_NAME_SUFFIX ".fdb.fabric.internal"
 #define FZ_SEED_BYTES 32

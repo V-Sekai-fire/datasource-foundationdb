@@ -39,6 +39,12 @@ int fz_quic_incoming(fz_quic *p_quic, const uint8_t *p_bytes, size_t p_count, ui
 		uint32_t p_to_ip, uint16_t p_to_port, uint64_t p_now_us);
 int fz_quic_prepare(fz_quic *p_quic, uint64_t p_now_us, uint8_t *r_out, size_t p_capacity, size_t *r_count,
 		uint32_t *r_to_ip, uint16_t *r_to_port);
+// Browser-facing mode: a browser WebTransport client presents NO client certificate, so a server that
+// must accept browsers turns mutual-TLS off and relies on serverCertificateHashes pinning + app-layer
+// auth. Call after fz_quic_new on a server engine, before the handshake. Default (never called) is
+// mutual TLS on, the server-to-server / sim posture.
+void fz_quic_set_require_client_cert(fz_quic *p_quic, int p_require);
+
 int fz_quic_state(const fz_quic *p_quic);
 uint64_t fz_quic_error(const fz_quic *p_quic);
 uint64_t fz_quic_next_wake(fz_quic *p_quic, uint64_t p_now_us);
