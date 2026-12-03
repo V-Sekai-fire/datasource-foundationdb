@@ -853,10 +853,19 @@ struct FlowRVStoreWorkload : TestWorkload {
 			if (rd != 0)
 				x[rd] = (int64_t)cur;
 		} break;
-		case 0x0f: // MISC-MEM: FENCE (f3=0, incl. the PAUSE hint) / FENCE.I (f3=1, ext:zifencei). This is a
-		           // single-hart, in-order interpreter with no store buffer and no instruction cache -- it
-		           // re-fetches every instruction from the arena -- so both are architectural no-ops, per the
-		           // unprivileged ISA (ch. "Memory Ordering"/Zifencei). Other f3 encodings are reserved.
+		case 0x0f: // MISC-MEM: FENCE (f3=0, incl. the PAUSE hint) / FENCE.I (f3=1, ext:zifencei). Both are
+		           // architectural no-ops HERE, and no-op is a CONFORMING implementation -- not a shortcut:
+		           //  - FENCE orders the issuing hart's memory accesses only as observed by OTHER harts (and I/O).
+		           //    FlowRV is one in-order hart (a single x[]/pc/fpr, one serial step() loop; no hart array,
+		           //    no mhartid, no host/guest threads, no store buffer -- memWrite commits to the arena in
+		           //    program order). With nothing to reorder and no second hart to order against, FENCE has
+		           //    no observable effect. (This single-hart property is also WHY the sim is deterministic;
+		           //    multi-hart would inject ordering non-determinism. SMP throughput is fleet-level world
+		           //    sharding -- many single-hart worlds across cores -- never multiple harts inside one world.)
+		           //  - FENCE.I needs no action because there is no decoded/translated-instruction cache: step()
+		           //    re-fetches and re-decodes from the arena every instruction, so self-modifying guest code
+		           //    (glibc/newlib) is seen immediately; a JIT would have to flush here, but there is none.
+		           // Per the ratified unprivileged ISA (ch. "Memory Ordering" / Zifencei). Other f3: reserved.
 			if (f3 != 0 && f3 != 1)
 				return HALT;
 			break;
