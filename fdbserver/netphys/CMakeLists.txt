@@ -84,6 +84,23 @@ add_executable(throw_across_proof tools/throw_across_proof.cpp)
 target_include_directories(throw_across_proof PRIVATE ${CMAKE_SOURCE_DIR})
 set_target_properties(throw_across_proof PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
+# ---- ghost_differential: the Stage E warm-standby failover differential check (a test driver, NOT deployed)
+# Runs the REAL C++ failover transactions (leaseClaim / leaseCommitTick / leaseAdoptCheckpoint, NetphysLease.h)
+# over an in-memory Txn on the fence scenarios of IslandLease.lean (slow_owner_fenced, returning_owner_fenced)
+# plus the ghost adopt_checkpoint, and asserts the fence matches the Lean oracle -- no double-write on failover.
+# Header-only deps (NetphysLease.h + NetphysKeys.h + INetphysTxn.h); links nothing. Built explicitly.
+add_executable(ghost_differential tools/ghost_differential.cpp)
+target_include_directories(ghost_differential PRIVATE ${CMAKE_SOURCE_DIR})
+set_target_properties(ghost_differential PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+# ---- ghost_replay_proof: the Stage E hot-shadow determinism proof (a test driver, NOT deployed) --------
+# A deterministic fixed-point sim (transcribed from IslandLease.lean's abstract sim) proving that op-log
+# replay keeps a hot shadow bit-identical to the owner, and that a one-shot adopt_checkpoint reproduces the
+# un-killed baseline with zero gap-tick replay and no freeze. Header-only; links nothing. Built explicitly.
+add_executable(ghost_replay_proof tools/ghost_replay_proof.cpp)
+target_include_directories(ghost_replay_proof PRIVATE ${CMAKE_SOURCE_DIR})
+set_target_properties(ghost_replay_proof PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
 # ---- seed: the local-cluster seeder (a bring-up helper, NOT deployed) ---------------------------
 # Writes the content-addressed guest ELF asset relation + the initial cube world + the REBAC facts into
 # a fresh local cluster over libfdb_c (the sealed seam), so run_local.sh can bring the world up without
