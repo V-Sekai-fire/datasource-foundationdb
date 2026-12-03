@@ -22,7 +22,7 @@ static unsigned long dbits(double value) {
 	memcpy(&word, &value, 8);
 	return word;
 }
-static void mix(unsigned long *digest, unsigned long word) {
+static void mix(unsigned long* digest, unsigned long word) {
 	*digest ^= word;
 	*digest *= 0x100000001b3UL;
 	*digest ^= *digest >> 29;
@@ -32,13 +32,13 @@ int main(void) {
 	mjVFS vfs;
 	mj_defaultVFS(&vfs);
 	mj_addBufferVFS(&vfs, "cube.mjb", cube_mjb, (int)cube_mjb_len);
-	mjModel *m = mj_loadModel("cube.mjb", &vfs);
+	mjModel* m = mj_loadModel("cube.mjb", &vfs);
 	mj_deleteVFS(&vfs);
 	if (!m) {
 		printf("LOAD_FAIL\n");
 		return 1;
 	}
-	mjData *d = mj_makeData(m);
+	mjData* d = mj_makeData(m);
 	printf("nq=%d nv=%d nbody=%d\n", m->nq, m->nv, m->nbody);
 	printf("z_before %.6f %.6f %.6f\n", d->qpos[2], d->qpos[9], d->qpos[16]);
 	for (int i = 0; i < 1000; i++)
