@@ -1,0 +1,4 @@
+# freestanding rv64g N-body: interpreter vs native x86-64 (bit-identical)
+interp : REPORTS 3: 5c0ac9fc593e5a9b 3ffd72f3bf7847aa 3fc2dec61e089fbc
+native : REPORTS 3: 5c0ac9fc593e5a9b 3ffd72f3bf7847aa 3fc2dec61e089fbc
+rv64gc : REPORTS 3: 5c0ac9fc593e5a9b 3ffd72f3bf7847aa 3fc2dec61e089fbc

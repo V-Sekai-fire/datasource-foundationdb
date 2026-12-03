@@ -1,0 +1,20 @@
+# MuJoCo cube mj_step x1000 on the FlowRV interpreter core (with interpreter-native FENCE)
+## run A
+[unimpl syscall 293 at pc=0x1e9360]
+[unimpl syscall 78 at pc=0x1e589e]
+done ok=1 exited=1 code=0 faulted=0 instrs=144541464 ecalls=20 unimpl=2(last=78)
+z_before 1.000000 1.400000 1.800000
+z_after 0.099794 0.299545 0.099892
+DIGEST 3d1cb7abfcbe0740
+## run B (determinism)
+done ok=1 exited=1 code=0 faulted=0 instrs=144541464 ecalls=20 unimpl=2(last=78)
+DIGEST 3d1cb7abfcbe0740
+## run C, arena 200 MiB (address-independence)
+DIGEST 3d1cb7abfcbe0740
+## host x86 MuJoCo reference (same model, 1000 steps)
+
+## performance (interpreter, cube model, box load ~10.7/8cores -> conservative)
+N=1000 wall  : 7.87 s   (incl. ~2.9 s one-time static-init + mjb load + mj_makeData)
+N=11000 wall : 57.23 s
+marginal ms/step (10000-step delta) = 4.94 ms  (~202 steps/s, 155782 instrs/step, ~31.6 M instr/s)
+64 Hz budget = 15.625 ms/step -> 0.32x  => ~3x faster than real-time, 64-Hz viable for a modest cube count
