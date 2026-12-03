@@ -62,6 +62,15 @@ add_executable(resident_proof tools/resident_proof.cpp)
 target_include_directories(resident_proof PRIVATE ${CMAKE_SOURCE_DIR})
 set_target_properties(resident_proof PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
+# ---- lease_differential: the Stage C island-lease differential check (a test driver, NOT deployed) ----
+# Runs the REAL C++ lease transactions (NetphysLease.h) over an in-memory Txn on the exact #guard
+# scenarios of domain/spec/Hidama/IslandLease.lean (PR #74) and asserts they match the Lean `apply`
+# oracle -- including the split-brain crux (a superseded owner's commit fenced out). Header-only deps
+# (NetphysLease.h + NetphysKeys.h + INetphysTxn.h); links nothing. Built explicitly, never in `all`.
+add_executable(lease_differential tools/lease_differential.cpp)
+target_include_directories(lease_differential PRIVATE ${CMAKE_SOURCE_DIR})
+set_target_properties(lease_differential PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
 # ---- seed: the local-cluster seeder (a bring-up helper, NOT deployed) ---------------------------
 # Writes the content-addressed guest ELF asset relation + the initial cube world + the REBAC facts into
 # a fresh local cluster over libfdb_c (the sealed seam), so run_local.sh can bring the world up without
