@@ -160,7 +160,10 @@ void throwIfError(fdb_error_t p_error) {
 // and getrandom; a seeded/injected driver (the gate) overrides the same two hooks.
 class PosixUdpDriver final : public netphys::IIoDriver {
 public:
-	explicit PosixUdpDriver(uint16_t p_port) { open(p_port); }
+	// p_bindIp is the host-order IPv4 to bind (0 == INADDR_ANY). On Fly, netphysd must bind the
+	// fly-global-services address so inbound UDP is received there AND replies egress with that source --
+	// Fly's UDP proxy drops replies from any other source. Default 0 keeps run_local.sh unchanged.
+	explicit PosixUdpDriver(uint16_t p_port, uint32_t p_bindIp = 0) { open(p_port, p_bindIp); }
 	~PosixUdpDriver() override {
 		if (socketFd >= 0) {
 			close(socketFd);
@@ -236,7 +239,7 @@ public:
 
 private:
 	int socketFd = -1;
-	void open(uint16_t p_port) {
+	void open(uint16_t p_port, uint32_t p_bindIp) {
 		socketFd = socket(AF_INET, SOCK_DGRAM, 0);
 		if (socketFd < 0) {
 			return;
@@ -246,7 +249,7 @@ private:
 		struct sockaddr_in address;
 		std::memset(&address, 0, sizeof address);
 		address.sin_family = AF_INET;
-		address.sin_addr.s_addr = htonl(INADDR_ANY);
+		address.sin_addr.s_addr = htonl(p_bindIp); // 0 == INADDR_ANY; a specific IP for Fly's UDP proxy
 		address.sin_port = htons(p_port);
 		if (bind(socketFd, (struct sockaddr*)&address, sizeof address) < 0) {
 			close(socketFd);
@@ -733,8 +736,24 @@ int main(int argc, char** argv) {
 	             certDir.c_str(),
 	             (unsigned)hashPort);
 
-	// 3. the prod seam-B driver: a bound UDP socket + the monotonic clock + getrandom entropy.
-	PosixUdpDriver ioDriver(port);
+	// 3. the prod seam-B driver: a bound UDP socket + the monotonic clock + getrandom entropy. NETPHYSD_BIND
+	//    (dotted IPv4) binds a specific local address -- on Fly the entrypoint sets it to the
+	//    fly-global-services IP so inbound UDP arrives there and replies egress with that source (Fly's UDP
+	//    proxy drops replies from any other source). Empty / unset == INADDR_ANY, so run_local.sh is
+	//    unchanged.
+	std::string bindAddr = envOr("NETPHYSD_BIND", "");
+	uint32_t bindIp = 0;
+	if (!bindAddr.empty()) {
+		struct in_addr parsed;
+		if (inet_aton(bindAddr.c_str(), &parsed) != 0) {
+			bindIp = ntohl(parsed.s_addr);
+			std::fprintf(stderr, "netphysd: binding UDP to %s (Fly fly-global-services path)\n", bindAddr.c_str());
+		} else {
+			std::fprintf(
+			    stderr, "netphysd: NETPHYSD_BIND=%s is not a valid IPv4; using INADDR_ANY\n", bindAddr.c_str());
+		}
+	}
+	PosixUdpDriver ioDriver(port, bindIp);
 	if (ioDriver.fd() < 0) {
 		std::fprintf(stderr, "netphysd: UDP bind :%u failed\n", (unsigned)port);
 		return 1;
@@ -862,6 +881,7 @@ int main(int argc, char** argv) {
 	std::vector<netphys::CubePose> poses;
 	uint64_t lastSimTickUs = 0;
 	uint64_t simTicks = 0;
+	bool forceBroadcast = false; // a late joiner needs one FULL STATE snapshot (all cubes, asleep included)
 	auto encodeTransform = [](const netphys::CubePose& pose, uint8_t tf[TF_LEN]) {
 		std::memset(tf, 0, TF_LEN);
 		for (int a = 0; a < 3; a++) {
@@ -886,9 +906,25 @@ int main(int argc, char** argv) {
 	uint8_t packet[2048];
 	uint64_t served = 0, broadcasts = 0;
 	const uint32_t CUBE_COUNT = 16;
+	lastSimTickUs = ioDriver.now_us() - netphys::TICK_PERIOD_US; // fire the first sim tick promptly
 	while (!g_stop && (deadline == 0 || (int64_t)time(nullptr) < deadline)) {
 		struct epoll_event events[8];
-		int ready = epoll_wait(epollFd, events, 8, 15); // ~64 Hz cadence
+		// Event-driven sleep: block until the next real event -- the next 64 Hz sim tick, or a peer's
+		// fz_quic timer -- instead of spinning on a fixed poll. With idle sessions the loop sleeps until
+		// the next tick (~0% CPU) rather than busy-waiting. PROD ONLY: the sim gate drives its own loop off
+		// the injected clock, so determinism is untouched.
+		uint64_t nowUs = ioDriver.now_us();
+		uint64_t nextTickUs = lastSimTickUs + netphys::TICK_PERIOD_US;
+		uint64_t waitUs = nextTickUs > nowUs ? nextTickUs - nowUs : 0;
+		for (auto& kv : peers) {
+			uint64_t wake = fz_quic_next_wake(kv.second.quic, nowUs);
+			if (wake > nowUs && wake - nowUs < waitUs)
+				waitUs = wake - nowUs;
+		}
+		int timeoutMs = (int)((waitUs + 999) / 1000); // round up; 0 only when a tick is due right now
+		if (timeoutMs > 1000)
+			timeoutMs = 1000; // cap so SIGHUP / cert rotation still gets serviced when fully idle
+		int ready = epoll_wait(epollFd, events, 8, timeoutMs);
 		uint64_t t = ioDriver.now_us();
 		if (ready > 0) {
 			uint64_t drained = 0;
@@ -953,6 +989,7 @@ int main(int argc, char** argv) {
 					continue;
 				fz_quic_set_require_client_cert(sp.quic, requireClientCert); // 0 => browsers (no client cert) OK
 				it = peers.emplace(key, sp).first;
+				forceBroadcast = true; // send this late joiner the current world even if it is quiescent
 				std::fprintf(stderr,
 				             "netphysd: new peer %u.%u.%u.%u:%u\n",
 				             (fromIp >> 24) & 255,
@@ -1103,6 +1140,13 @@ int main(int argc, char** argv) {
 		// whole world ONCE with contacts, then persist all cube poses to their transforms and push them on
 		// the STATE feed. This is the authoritative shared sim -- both sessions see the same collision +
 		// scatter. Authority (above) stays the sole gate on what becomes an input.
+		//
+		// PER-ISLAND cost scaling is the GUEST's job: asleep islands have their contacts disabled and are
+		// pinned, so mj_step cost tracks the awake islands. netphysd just drives one step per tick and lets
+		// that per-island mechanism bound the cost -- it deliberately does NOT add a world-level
+		// all-islands-asleep shortcut. Only cubes AWAKE this tick had their pose change, so only their
+		// transforms are written + broadcast (asleep cubes keep the transform written when they last moved);
+		// that write/broadcast pruning is per-cube, the same island granularity.
 		if (worldUp && t - lastSimTickUs >= netphys::TICK_PERIOD_US) {
 			lastSimTickUs = t;
 			uint64_t digest = 0;
@@ -1115,6 +1159,8 @@ int main(int argc, char** argv) {
 				simTicks++;
 				FDBTransaction* t3 = freshTxn();
 				for (netphys::CubePose const& pose : poses) {
+					if ((pose.flags & 1u) && !forceBroadcast)
+						continue; // asleep cube: its transform is unchanged, skip the write
 					uint8_t tf[TF_LEN];
 					encodeTransform(pose, tf);
 					fdb_transaction_set(
@@ -1129,8 +1175,10 @@ int main(int argc, char** argv) {
 				CTask<netphys::Unit> c = tx.commit();
 				runToCompletion(loop, epollFd, c, netphys::Unit{});
 				fdb_transaction_destroy(t3);
-				if (!peers.empty()) {
+				if (!peers.empty())
 					for (netphys::CubePose const& pose : poses) {
+						if ((pose.flags & 1u) && !forceBroadcast)
+							continue; // asleep cube: nothing new to push this tick
 						FDBTransaction* ts = freshTxn();
 						FdbCTxn tx2{ ts };
 						CTask<netphys::EntityPacket> snap = snapshotCube(tx2, zone, pose.gid);
@@ -1139,7 +1187,7 @@ int main(int argc, char** argv) {
 						broadcast(pkt, t);
 						broadcasts++;
 					}
-				}
+				forceBroadcast = false; // a late joiner's full snapshot has now gone out
 				if ((simTicks % 64) == 0)
 					std::fprintf(stderr,
 					             "netphysd: sim tick %llu  awake=%d  digest=%016llx\n",

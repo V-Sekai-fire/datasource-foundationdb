@@ -48,8 +48,10 @@ chmod 600 "$DATA_DIR/certs/ca-seed.b64"
 # 3. seed the cube-world cluster: guest ELF as the content-addressed asset relation, the cube world, and
 #    the REBAC relations (see seed.cpp). SHA printed; reused as NETPHYSD_GUEST_SHA.
 SHA=$(sha256sum "$GUEST_ELF" | cut -d' ' -f1)
-LD_LIBRARY_PATH="$BUILD/lib" "$DATA_DIR/seed" "$CLUSTER" "$GUEST_ELF" || {
-  echo "seed binary missing: build it with the dev shell (see report)"; }
+# the seeder is an in-tree target (fdbserver/netphys/CMakeLists.txt); build it on demand.
+[ -x "$BUILD/bin/seed" ] || ninja -C "$BUILD" seed
+LD_LIBRARY_PATH="$BUILD/lib" "$BUILD/bin/seed" "$CLUSTER" "$GUEST_ELF" || {
+  echo "seed failed: build it with 'ninja -C $BUILD seed' in the dev shell"; }
 
 # 4. netphysd: immutable binary; everything injected via env/mount. Loads+steps the real MuJoCo world
 #    from FDB, serves WebTransport on :$((FDB_PORT_UDP)) with the discovery endpoint on +1.
