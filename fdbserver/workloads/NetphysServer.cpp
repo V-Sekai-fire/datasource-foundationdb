@@ -18,10 +18,17 @@
  * real time/entropy and a bound public UDP socket with this driver unchanged.
  */
 #include <cstring>
+#include <optional>
 #include "fdbclient/NativeAPI.h"
 #include "fdbserver/tester/workloads.h"
 #include "flow/IUDPSocket.h"
 #include "flow/Trace.h"
+// Plan I Stage 2: the authority + wire now live in libnetphys, behind the two seams. This workload is
+// the sim-gate DRIVER: it provides the gate's seam-A adapter (Flow `Transaction` -> the NetphysTxn
+// concept) and drives the carved layer, proving the carve is behaviour-identical under BUGGIFY.
+#include "fdbserver/netphys/INetphysTxn.h"
+#include "fdbserver/netphys/NetphysCore.h"
+#include "fdbserver/netphys/NetphysWire.h"
 extern "C" {
 #include "fz_ca.h"
 #include "fz_quic.h"
@@ -62,20 +69,6 @@ Key authKey(uint8_t tag, uint32_t zone, uint32_t gid) {
 	}
 	return Key(StringRef(s));
 }
-Value vU32(uint32_t v) {
-	std::string s(4, '\0');
-	for (int i = 0; i < 4; i++) {
-		s[i] = (char)(v >> (24 - 8 * i));
-	}
-	return Value(StringRef(s));
-}
-Value vU64(uint64_t v) {
-	std::string s(8, '\0');
-	for (int i = 0; i < 8; i++) {
-		s[i] = (char)(v >> (56 - 8 * i));
-	}
-	return Value(StringRef(s));
-}
 uint32_t beU32(const Value& v) {
 	uint32_t r = 0;
 	for (int i = 0; i < 4 && i < (int)v.size(); i++) {
@@ -104,11 +97,6 @@ void putU64LE(uint8_t* p, uint64_t v) {
 }
 void putI64LE(uint8_t* p, int64_t v) {
 	putU64LE(p, (uint64_t)v);
-}
-void putI16LE(uint8_t* p, int16_t v) {
-	uint16_t u = (uint16_t)v;
-	p[0] = (uint8_t)u;
-	p[1] = (uint8_t)(u >> 8);
 }
 int64_t getI64LE(const uint8_t* p) {
 	uint64_t u = 0;
@@ -273,6 +261,95 @@ std::string certHashB64Url(const char* pem) {
 	s.finish(h);
 	return base64url(h, 32);
 }
+
+// ── seam A (gate): a Flow `Transaction` wrapped as the NetphysTxn concept ─────────────────────────
+// This is the ONE place the gate maps Flow's internal transaction onto the neutral seam the carved
+// layer runs behind. It names `Transaction`/`Future`/`Error` -- which is why it STAYS OUT of
+// libnetphys (CARVE_MAP: the gate txn adapter is driver glue). `Result<T>` is Flow `Future<T>`, so a
+// carved core coroutine instantiated over this adapter is itself a Flow coroutine and legally
+// co_awaits these futures; libnetphys.a never sees Flow (the template compiles into this TU).
+StringRef toStringRef(netphys::ByteView bytes) {
+	return StringRef((const uint8_t*)bytes.data(), bytes.size());
+}
+netphys::ByteString toByteString(StringRef s) {
+	return netphys::ByteString((const char*)s.begin(), s.size());
+}
+
+struct FlowTxnAdapter {
+	Transaction* transaction = nullptr;
+
+	template <class T>
+	using Result = Future<T>;
+
+	// Non-snapshot, conflict-tracked point read (seam A get). A failed read surfaces the raw FDB code
+	// as TxnError so the carved guarded commit / rebacApply can branch 1020; cancellation propagates.
+	Future<std::optional<netphys::ByteString>> get(netphys::ByteView key) {
+		Key copied = Key(toStringRef(key));
+		try {
+			Optional<Value> value = co_await transaction->get(copied);
+			if (value.present()) {
+				co_return std::optional<netphys::ByteString>(toByteString(value.get()));
+			}
+			co_return std::optional<netphys::ByteString>();
+		} catch (Error& error) {
+			if (error.code() == error_code_actor_cancelled) {
+				throw;
+			}
+			throw netphys::TxnError{ error.code() };
+		}
+	}
+
+	// Forward, key-ordered range [begin, end); `limit` caps rows. Only the carved RelEngine uses it.
+	Future<netphys::RangeResult> getRange(netphys::ByteView beginKey, netphys::ByteView endKey, int limit) {
+		Key beginCopied = Key(toStringRef(beginKey));
+		Key endCopied = Key(toStringRef(endKey));
+		try {
+			RangeResult rows = co_await transaction->getRange(KeyRangeRef(beginCopied, endCopied), limit);
+			netphys::RangeResult out;
+			out.reserve(rows.size());
+			for (KeyValueRef const& row : rows) {
+				out.push_back(netphys::KeyValue{ toByteString(row.key), toByteString(row.value) });
+			}
+			co_return out;
+		} catch (Error& error) {
+			if (error.code() == error_code_actor_cancelled) {
+				throw;
+			}
+			throw netphys::TxnError{ error.code() };
+		}
+	}
+
+	void set(netphys::ByteView key, netphys::ByteView value) {
+		transaction->set(Key(toStringRef(key)), Value(toStringRef(value)));
+	}
+	void clear(netphys::ByteView key) { transaction->clear(Key(toStringRef(key))); }
+
+	Future<netphys::Unit> commit() {
+		try {
+			co_await transaction->commit();
+			co_return netphys::Unit{};
+		} catch (Error& error) {
+			if (error.code() == error_code_actor_cancelled) {
+				throw;
+			}
+			throw netphys::TxnError{ error.code() }; // 1020 (not_committed) -> the caller's terminal CONFLICT
+		}
+	}
+
+	Future<netphys::Unit> onError(int code) {
+		try {
+			co_await transaction->onError(Error::fromCode(code));
+			co_return netphys::Unit{};
+		} catch (Error& error) {
+			if (error.code() == error_code_actor_cancelled) {
+				throw;
+			}
+			throw netphys::TxnError{ error.code() };
+		}
+	}
+
+	void reset() { transaction->reset(); }
+};
 } // namespace
 
 struct NetphysServerWorkload : TestWorkload {
@@ -301,45 +378,15 @@ struct NetphysServerWorkload : TestWorkload {
 		}
 	}
 
-	// The REBAC authority commit on the ambient Flow transaction — verbatim from HidamaWt.cpp:81-108
-	// (Authority.lean). Kept separate per Plan H; do not unify with the op-32 referee.
+	// The REBAC authority commit — now CARVED into libnetphys (netphys::rebacApply, NetphysCore.h). The
+	// gate drives it on a fresh Flow transaction wrapped as the NetphysTxn concept, so the observed
+	// outcomes come from the carved layer, not an inline copy. Behaviour-identical to HidamaWt.cpp:
+	// same read/write/commit order, 1020 -> terminal CONFLICT.
 	static Future<int> rebacApply(Database cx, uint32_t zone, uint32_t gid, uint32_t player, int action) {
 		Transaction tr(cx);
-		try {
-			Optional<Value> h = co_await tr.get(authKey(9, zone, gid));
-			Optional<Value> o = co_await tr.get(authKey(4, zone, gid));
-			Optional<Value> c = co_await tr.get(authKey(5, zone, gid));
-			uint64_t clk = c.present() ? beU64(c.get()) : 0;
-			bool blocked = h.present() && beU32(h.get()) != player;
-			if (action == GRAB || action == TAKE) {
-				if (blocked) {
-					co_return OUT_DENIED;
-				}
-				if (action == GRAB) {
-					tr.set(authKey(9, zone, gid), vU32(player));
-				}
-				tr.set(authKey(4, zone, gid), vU32(player));
-			} else if (action == STATE) {
-				uint32_t ctrl = o.present() ? beU32(o.get()) : 0;
-				if (ctrl != player) {
-					co_return OUT_DENIED;
-				}
-				tr.set(authKey(2, zone, gid), vU32(player));
-			} else {
-				if (!(h.present() && beU32(h.get()) == player)) {
-					co_return OUT_DENIED;
-				}
-				tr.clear(authKey(9, zone, gid));
-			}
-			tr.set(authKey(5, zone, gid), vU64(clk + 1));
-			co_await tr.commit();
-			co_return OUT_COMMITTED;
-		} catch (Error& e) {
-			if (e.code() == error_code_not_committed) {
-				co_return OUT_CONFLICT;
-			}
-			co_return OUT_ERR;
-		}
+		FlowTxnAdapter adapter{ &tr };
+		int outcome = co_await netphys::rebacApply(adapter, zone, gid, player, action);
+		co_return outcome;
 	}
 
 	// Persist the transform bytes a STATE push carried, so the feed can rebroadcast real positions.
@@ -378,25 +425,23 @@ struct NetphysServerWorkload : TestWorkload {
 			}
 			co_await tr.onError(err);
 		}
-		Standalone<StringRef> pkt = makeString(EP_SIZE);
-		uint8_t* pk = mutateString(pkt);
-		memset(pk, 0, EP_SIZE);
-		putU32LE(pk + EP_GID, gid);
+		// Build the STATE EntityPacket through the carved codec (netphys::encodeEntityPacket zeroes the
+		// buffer, so accel/sub_index/payload stay 0 exactly as the inline build left them).
+		netphys::EntityPacket packet;
+		packet.gid = gid;
 		uint32_t own = owner.present() ? beU32(owner.get()) : 0;
-		putU32LE(pk + EP_CLASS_OWNER, ((uint32_t)CLASS_PROP << 24) | (own & 0xffffff));
-		putU64LE(pk + EP_HLC, clk.present() ? beU64(clk.get()) : 0);
+		packet.classOwner = ((uint32_t)CLASS_PROP << 24) | (own & 0xffffff);
+		packet.hlc = clk.present() ? beU64(clk.get()) : 0;
 		if (tf.present() && tf.get().size() >= TF_LEN) {
 			const uint8_t* b = tf.get().begin();
 			for (int a = 0; a < 3; a++) {
-				putI64LE(pk + EP_POS + (size_t)a * 8, getI64LE(b + (size_t)a * 8));
-			}
-			for (int a = 0; a < 3; a++) {
-				putI16LE(pk + EP_VEL + (size_t)a * 2, getI16LE(b + 24 + (size_t)a * 2));
-			}
-			for (int a = 0; a < 3; a++) {
-				putI16LE(pk + EP_ROT + (size_t)a * 2, getI16LE(b + 30 + (size_t)a * 2));
+				packet.posUm[a] = getI64LE(b + (size_t)a * 8);
+				packet.vel[a] = getI16LE(b + 24 + (size_t)a * 2);
+				packet.rot[a] = getI16LE(b + 30 + (size_t)a * 2);
 			}
 		}
+		Standalone<StringRef> pkt = makeString(EP_SIZE);
+		netphys::encodeEntityPacket(packet, mutateString(pkt));
 		co_return pkt;
 	}
 
@@ -604,17 +649,14 @@ struct NetphysServerWorkload : TestWorkload {
 			for (int i = 0; i < self->peerCount; i++) {
 				size_t n = fz_quic_take_datagram(rt->peers[i].server, rt->got, sizeof rt->got);
 				if (n >= 13 && n < EP_SIZE) {
-					uint32_t az = ((uint32_t)rt->got[1] << 24) | ((uint32_t)rt->got[2] << 16) |
-					              ((uint32_t)rt->got[3] << 8) | rt->got[4];
-					uint32_t gid = ((uint32_t)rt->got[5] << 24) | ((uint32_t)rt->got[6] << 16) |
-					               ((uint32_t)rt->got[7] << 8) | rt->got[8];
-					uint32_t player = ((uint32_t)rt->got[9] << 24) | ((uint32_t)rt->got[10] << 16) |
-					                  ((uint32_t)rt->got[11] << 8) | rt->got[12];
-					int o = co_await rebacApply(cx, az, gid, player, (int)rt->got[0]);
+					// Decode the authority request through the carved wire codec.
+					netphys::WireRequest request;
+					netphys::decodeRequest(rt->got, request);
+					uint32_t gid = request.gid;
+					int o = co_await rebacApply(cx, request.zone, gid, request.player, (int)request.action);
 					self->outcomes.push_back(o);
-					uint8_t rep[5] = {
-						(uint8_t)o, (uint8_t)(gid >> 24), (uint8_t)(gid >> 16), (uint8_t)(gid >> 8), (uint8_t)gid
-					};
+					uint8_t rep[netphys::WIRE_REPLY_BYTES];
+					netphys::encodeReply((uint8_t)o, gid, rep);
 					fz_quic_send_datagram(rt->peers[i].server, rep, sizeof rep);
 					co_await pumpAll(
 					    rt.get()); // flush the reply before queuing a STATE packet (one datagram queued each way)
@@ -657,12 +699,11 @@ struct NetphysServerWorkload : TestWorkload {
 						fz_quic_send_datagram(rt->peers[1].client, req, sizeof req);
 					}
 				} else if (n >= EP_SIZE) { // a held-transform push upstream: verify owner, store, rebroadcast
-					uint32_t gid = ((uint32_t)rt->got[EP_GID] | ((uint32_t)rt->got[EP_GID + 1] << 8) |
-					                ((uint32_t)rt->got[EP_GID + 2] << 16) | ((uint32_t)rt->got[EP_GID + 3] << 24));
-					uint32_t co =
-					    ((uint32_t)rt->got[EP_CLASS_OWNER] | ((uint32_t)rt->got[EP_CLASS_OWNER + 1] << 8) |
-					     ((uint32_t)rt->got[EP_CLASS_OWNER + 2] << 16) | ((uint32_t)rt->got[EP_CLASS_OWNER + 3] << 24));
-					uint32_t player = co & 0xffffff;
+					// Decode the pushed EntityPacket through the carved codec.
+					netphys::EntityPacket push;
+					netphys::decodeEntityPacket(rt->got, push);
+					uint32_t gid = push.gid;
+					uint32_t player = push.classOwner & 0xffffff;
 					int o = co_await rebacApply(cx, self->zone, gid, player, STATE);
 					if (o == OUT_COMMITTED) {
 						uint8_t tf[TF_LEN];
