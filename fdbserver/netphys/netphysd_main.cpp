@@ -379,6 +379,14 @@ constexpr uint8_t TF_TAG = 10;
 constexpr int TF_LEN = 36;
 constexpr uint8_t CLASS_PROP = 4;
 
+// Spike 5030 wire-up: with NETPHYS_POSITIONAL_KEYS=1, transform/body rows are keyed positionally
+// (tag + zone + Morton code + gid, netphys::keys::posAuthKey) so single-row commits spread across FDB
+// storage teams and an area-of-interest query is a range read; a gid->code index row (TF_PTR_TAG)
+// resolves point reads. The authority DECISION rows (holds/owner/clock) are untouched, so two writers
+// still serialize on one key (spike 5014's zero-forks invariant). Off by default == the plain-zone
+// keyspace is byte-identical, so the cube-sandbox sim and its per-tick digests are unchanged.
+bool g_positionalKeys = false;
+
 int64_t getI64LE(const uint8_t* p) {
 	uint64_t u = 0;
 	for (int i = 0; i < 8; i++)
@@ -399,7 +407,19 @@ CTask<netphys::EntityPacket> snapshotCube(FdbCTxn& txn, uint32_t zone, uint32_t 
 	packet.subIndex = zone;
 	std::optional<netphys::ByteString> owner = co_await txn.get(netphys::detail::authKey(4, zone, gid));
 	std::optional<netphys::ByteString> clock = co_await txn.get(netphys::detail::authKey(5, zone, gid));
-	std::optional<netphys::ByteString> transform = co_await txn.get(netphys::detail::authKey(TF_TAG, zone, gid));
+	// The transform row: the plain gid key when positional keys are off, else resolved through the
+	// gid->code index (TF_PTR_TAG) to its positional key. owner/clock stay on the plain decision keys.
+	std::optional<netphys::ByteString> transform;
+	if (g_positionalKeys) {
+		std::optional<netphys::ByteString> codePtr =
+		    co_await txn.get(netphys::detail::authKey(netphys::keys::TF_PTR_TAG, zone, gid));
+		if (codePtr.has_value()) {
+			uint32_t code = netphys::detail::bigEndianU32(*codePtr);
+			transform = co_await txn.get(netphys::keys::posAuthKey(TF_TAG, zone, code, gid));
+		}
+	} else {
+		transform = co_await txn.get(netphys::detail::authKey(TF_TAG, zone, gid));
+	}
 	uint32_t own = owner.has_value() ? netphys::detail::bigEndianU32(*owner) : 0;
 	packet.classOwner = ((uint32_t)CLASS_PROP << 24) | (own & 0xffffff);
 	packet.hlc = clock.has_value() ? netphys::detail::bigEndianU64(*clock) : 0;
@@ -655,6 +675,9 @@ int main(int argc, char** argv) {
 	// only those it holds, renews on NETPHYSD_LEASE_RENEW_MS (independent of the 64 Hz tick), and drops an
 	// island the moment it is fenced out. NETPHYSD_NODE_ID is this node's owner id (required, must be > 0).
 	const bool leaseMode = atoi(envOr("NETPHYSD_LEASE", "0").c_str()) != 0;
+	// Spike 5030: gate the positional (Morton) transform/body keyspace. Off keeps the plain keyspace
+	// byte-identical; the authority decision rows are unaffected either way.
+	g_positionalKeys = atoi(envOr("NETPHYS_POSITIONAL_KEYS", "0").c_str()) != 0;
 	const uint64_t nodeId = strtoull(envOr("NETPHYSD_NODE_ID", "0").c_str(), nullptr, 10);
 	const uint64_t leaseTtlMs = strtoull(envOr("NETPHYSD_LEASE_TTL_MS", "3000").c_str(), nullptr, 10);
 	uint64_t leaseRenewMs = strtoull(envOr("NETPHYSD_LEASE_RENEW_MS", "0").c_str(), nullptr, 10);
@@ -1356,8 +1379,23 @@ int main(int argc, char** argv) {
 						continue; // asleep cube: its transform is unchanged, skip the write
 					uint8_t tf[TF_LEN];
 					encodeTransform(pose, tf);
-					stateWrites.emplace_back(netphys::detail::authKey(TF_TAG, island.zone, pose.gid),
-					                         netphys::ByteString((const char*)tf, TF_LEN));
+					if (g_positionalKeys) {
+						// The Morton code from the SAME int64 micrometre value encodeTransform stores, so the
+						// code and the stored pose never disagree (and it is deterministic across nodes).
+						int64_t um[3];
+						for (int a = 0; a < 3; a++) {
+							um[a] = (int64_t)(pose.pos[a] * 1e6);
+						}
+						uint32_t code = netphys::keys::positional::codeOfPosUm(um[0], um[1], um[2]);
+						stateWrites.emplace_back(netphys::keys::posAuthKey(TF_TAG, island.zone, code, pose.gid),
+						                         netphys::ByteString((const char*)tf, TF_LEN));
+						stateWrites.emplace_back(
+						    netphys::detail::authKey(netphys::keys::TF_PTR_TAG, island.zone, pose.gid),
+						    netphys::detail::valueU32(code));
+					} else {
+						stateWrites.emplace_back(netphys::detail::authKey(TF_TAG, island.zone, pose.gid),
+						                         netphys::ByteString((const char*)tf, TF_LEN));
+					}
 				}
 				stateWrites.emplace_back(netphys::detail::authKey(11, island.zone, 0),
 				                         netphys::detail::valueU64(digest));
