@@ -252,6 +252,12 @@ extern "C" int fz_quic_prepare(fz_quic *p_quic, uint64_t p_now_us, uint8_t *r_ou
 	return ret;
 }
 
+extern "C" void fz_quic_set_require_client_cert(fz_quic *p_quic, int p_require) {
+	if (p_quic != nullptr && p_quic->is_server) {
+		picoquic_set_client_authentication(p_quic->quic, p_require ? 1 : 0);
+	}
+}
+
 extern "C" int fz_quic_state(const fz_quic *p_quic) {
 	if (p_quic->cnx == nullptr) {
 		return FZ_QUIC_IDLE;
