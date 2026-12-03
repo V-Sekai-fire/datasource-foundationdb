@@ -1,0 +1,82 @@
+name: Windows cross (llvm-mingw)
+
+# Replaces the retired windows-boost-test.yml vcpkg job. The Windows binaries are cross-built on a
+# Linux runner from the Nix flake with the mstorsjo/llvm-mingw toolchain -- "NixOS-only, even for
+# Windows". No windows-2025 runner is needed.
+#
+# Two tiers:
+#  * The toolchain + C/C++ deps (zlib/lz4/boost/openssl) cross-build cleanly -> BLOCKING (they prove
+#    the llvm-mingw cross is healthy).
+#  * The FDB outputs (fdb_c.dll/fdbserver.exe/netphysd.exe) are NON-BLOCKING: FDB's flow layer still
+#    requires MSVC on Windows (flow/Platform.h:74 `#error Visual Studio 2010 required`), so the cross
+#    reaches flow and stops. These steps track that work and turn green when flow gets an llvm-mingw
+#    path (and, for netphysd, when its POSIX seam-B driver gets a Winsock/IOCP port). See
+#    packaging/windows/README.md.
+
+on:
+  pull_request:
+    branches:
+      - main
+      - release-8.0
+
+permissions:
+  contents: read
+
+jobs:
+  windows-cross:
+    name: nix build the Windows cross toolchain + deps (+ FDB outputs, non-blocking)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@526118121621777ccd86f79b04685a9319637641 # v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      # --- Blocking: the toolchain and every cross dependency build and are Windows COFF ------------
+      - name: Build the llvm-mingw toolchain and cross deps
+        run: |
+          nix build --impure --print-build-logs \
+            '.#llvm-mingw' '.#zlib-windows' '.#lz4-windows' '.#boost-windows' '.#openssl-windows' \
+            -o result-deps
+
+      - name: Verify a cross dep is Windows COFF
+        run: |
+          ar="$(nix path-info --impure '.#lz4-windows')/lib/liblz4.a"
+          tc="$(nix path-info --impure '.#llvm-mingw')"
+          member="$("$tc"/bin/llvm-ar t "$ar" | grep -m1 '\.obj$')"; "$tc"/bin/llvm-ar p "$ar" "$member" > /tmp/lz4.obj
+          file /tmp/lz4.obj | grep -q 'COFF' || { echo 'cross dep is not COFF'; exit 1; }
+
+      # --- Non-blocking: the FDB outputs (blocked on flow's MSVC requirement) -----------------------
+      - name: Build fdb_c.dll (.#libfdb_c-windows) -- non-blocking (flow MSVC blocker)
+        id: libfdbc
+        continue-on-error: true
+        run: nix build --impure --print-build-logs '.#libfdb_c-windows' -o result-libfdb_c
+
+      - name: Verify fdb_c.dll is PE32+ -- non-blocking
+        if: steps.libfdbc.outcome == 'success'
+        continue-on-error: true
+        run: file "$(find ./result-libfdb_c -name 'fdb_c.dll' | head -1)" | grep -q 'PE32+'
+
+      - name: Build fdbserver.exe (.#fdbserver-windows) -- non-blocking (flow MSVC blocker)
+        id: fdbserver
+        continue-on-error: true
+        run: nix build --impure --print-build-logs '.#fdbserver-windows' -o result-fdbserver
+
+      - name: Verify fdbserver.exe is PE32+ -- non-blocking
+        if: steps.fdbserver.outcome == 'success'
+        continue-on-error: true
+        run: file "$(find ./result-fdbserver -name 'fdbserver.exe' | head -1)" | grep -q 'PE32+'
+
+      - name: Build netphysd.exe (.#netphysd-windows) -- non-blocking (flow MSVC + POSIX seam-B)
+        id: netphysd
+        continue-on-error: true
+        run: nix build --impure --print-build-logs '.#netphysd-windows' -o result-netphysd
+
+      - name: Verify netphysd.exe is PE32+ -- non-blocking
+        if: steps.netphysd.outcome == 'success'
+        continue-on-error: true
+        run: file "$(find ./result-netphysd -name 'netphysd.exe' | head -1)" | grep -q 'PE32+'
