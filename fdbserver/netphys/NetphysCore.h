@@ -33,6 +33,7 @@
 #include <coroutine> // the carved core is co_await-based; libnetphys must not lean on a consumer for this
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <optional>
@@ -52,6 +53,53 @@ enum Outcome : int { OUT_COMMITTED = 0, OUT_DENIED = 1, OUT_CONFLICT = 2, OUT_ER
 
 // The authority action codes the wire carries (NetphysWire.h WireOp; HidamaWt.cpp:27).
 enum AuthAction : int { ACTION_GRAB = 0, ACTION_TAKE = 1, ACTION_STATE = 2, ACTION_RELEASE = 3 };
+
+// ---- the resident world tick protocol shared with the guest (mjc_world_guest.c) --------------------
+// The guest holds mjModel+mjData across ticks and, each tick, emits all cube poses to its OUTPUT buffer,
+// issues the NETPHYS_TICK hypercall, and -- once the host writes this tick's committed ops into the INPUT
+// buffer and resumes it -- applies them and runs ONE mj_step with contacts. These layouts are the exact
+// little-endian bytes both sides read/write (guest is lp64d LE; every consumer here is LE too).
+enum WorldOpCode : uint32_t { WORLD_HOLD = 0, WORLD_THROW = 1, WORLD_RESET = 2, WORLD_NOP = 3 };
+// One committed op fed to the guest. HOLD: p = hand pos[3] + quat[4] (velocity-limited tracking). THROW/
+// RELEASE: p = linear[3] + angular[3] velocity. RESET: p[0] = cube count (>0), p[1] = layout.
+struct WorldOp {
+	uint32_t opcode = WORLD_NOP;
+	uint32_t gid = 0; // 1-based cube id; ignored for RESET
+	double p[7] = { 0, 0, 0, 0, 0, 0, 0 };
+};
+// One cube's pose read back from the guest after a step. flags bit0 == asleep (frozen this tick).
+struct CubePose {
+	double pos[3] = { 0, 0, 0 };
+	double quat[4] = { 1, 0, 0, 0 };
+	uint32_t gid = 0;
+	uint32_t flags = 0;
+};
+namespace world_wire {
+inline constexpr uint32_t OUT_MAGIC = 0x314F504Eu; // 'NPO1'
+inline constexpr uint32_t IN_MAGIC = 0x3149504Eu; // 'NPI1'
+inline constexpr int OUT_HEADER = 32, POSE_BYTES = 64, IN_HEADER = 8, OP_BYTES = 64;
+inline void putU32(uint8_t* p, uint32_t v) {
+	memcpy(p, &v, 4);
+}
+inline void putF64(uint8_t* p, double v) {
+	memcpy(p, &v, 8);
+}
+inline uint32_t getU32(const uint8_t* p) {
+	uint32_t v;
+	memcpy(&v, p, 4);
+	return v;
+}
+inline uint64_t getU64(const uint8_t* p) {
+	uint64_t v;
+	memcpy(&v, p, 8);
+	return v;
+}
+inline double getF64(const uint8_t* p) {
+	double v;
+	memcpy(&v, p, 8);
+	return v;
+}
+} // namespace world_wire
 
 namespace detail {
 
@@ -287,6 +335,101 @@ public:
 		co_return Unit{};
 	}
 
+	// ---- the RESIDENT per-tick world (the interactive-physics replacement for the one-shot batch) ----
+	// Load the content-addressed guest ELF, start the interpreter, and advance it to its FIRST tick
+	// boundary (the guest emits the initial pose set, then suspends on NETPHYS_TICK). After this returns
+	// true the driver drives the world with stepWorldTick() tick by tick. The guest ELF is resolved the
+	// same way as the batch path (the asset-relation fold), so a hot-swap is still a pure pointer
+	// migration -- point guestSha at a new ELF and beginResidentWorld loads it with no redeploy.
+	typename Txn::template Result<bool> beginResidentWorld(Txn& p_txn) {
+		std::vector<uint8_t> elf;
+		co_await loadGuestElf(p_txn, elf);
+		world = std::make_unique<FlowRV>();
+		world->STACK_BYTES = guestArenaBytes;
+		worldLoaded = !elf.empty() && world->loadElf(elf);
+		if (!worldLoaded) {
+			residentReady = false;
+			co_return false;
+		}
+		world->begin(io);
+		FlowRV::RunR result = world->runSlice(io, guestMaxInstrs);
+		residentReady = (result == FlowRV::R_TICK);
+		co_return residentReady;
+	}
+
+	// Feed this tick's committed ops (in FDB commit order), resume the guest exactly one tick (it applies
+	// the ops then runs ONE mj_step with contacts), and read back every cube pose + the world digest.
+	// PURE COMPUTE, no Txn: the driver gathers the committed ops from FDB (seam A), calls this, then
+	// persists/broadcasts the poses. Returns the awake-cube count, or -1 on fault/exit (world stops).
+	int stepWorldTick(std::vector<WorldOp> const& p_ops, std::vector<CubePose>& r_poses, uint64_t& r_digest) {
+		using namespace world_wire;
+		if (!residentReady || !world) {
+			return -1;
+		}
+		std::vector<uint8_t> in(IN_HEADER, 0);
+		putU32(&in[0], IN_MAGIC);
+		putU32(&in[4], (uint32_t)p_ops.size());
+		for (WorldOp const& op : p_ops) {
+			size_t off = in.size();
+			in.resize(off + OP_BYTES, 0);
+			putU32(&in[off], op.opcode);
+			putU32(&in[off + 4], op.gid);
+			for (int i = 0; i < 7; i++) {
+				putF64(&in[off + 8 + (size_t)i * 8], op.p[i]);
+			}
+		}
+		if (in.size() > world->tickInCap || !world->writeGuest(world->tickInPtr, in.data(), in.size())) {
+			return -1;
+		}
+		world->resumeTick((int64_t)in.size());
+		FlowRV::RunR result = world->runSlice(io, guestMaxInstrs);
+		if (result != FlowRV::R_TICK) {
+			residentReady = false;
+			return -1;
+		}
+		return readWorldPoses(r_poses, r_digest);
+	}
+
+	// Read the poses the guest emitted at the current tick boundary; returns the awake-cube count.
+	int readWorldPoses(std::vector<CubePose>& r_poses, uint64_t& r_digest) {
+		using namespace world_wire;
+		r_poses.clear();
+		r_digest = 0;
+		if (!world || world->tickOutLen < (uint64_t)OUT_HEADER) {
+			return -1;
+		}
+		std::vector<uint8_t> out(world->tickOutLen);
+		if (!world->readGuest(world->tickOutPtr, out.data(), out.size()) || getU32(&out[0]) != OUT_MAGIC) {
+			return -1;
+		}
+		uint32_t ncube = getU32(&out[8]);
+		uint32_t nactive = getU32(&out[12]);
+		r_digest = getU64(&out[16]);
+		for (uint32_t i = 0; i < ncube && OUT_HEADER + (size_t)(i + 1) * POSE_BYTES <= out.size(); i++) {
+			const uint8_t* record = &out[OUT_HEADER + (size_t)i * POSE_BYTES];
+			CubePose pose;
+			for (int c = 0; c < 3; c++) {
+				pose.pos[c] = getF64(record + (size_t)c * 8);
+			}
+			for (int c = 0; c < 4; c++) {
+				pose.quat[c] = getF64(record + 24 + (size_t)c * 8);
+			}
+			pose.gid = getU32(record + 56);
+			pose.flags = getU32(record + 60);
+			r_poses.push_back(pose);
+		}
+		return (int)nactive;
+	}
+	bool residentWorldReady() const { return residentReady; }
+	// Stop the resident guest cleanly (resume with the negative shutdown sentinel).
+	void stopResidentWorld() {
+		if (world && residentReady) {
+			world->resumeTick(-1);
+			world->runSlice(io, guestMaxInstrs);
+			residentReady = false;
+		}
+	}
+
 	// The fixed 64 Hz world tick: step the MuJoCo guest via the carved interpreter, then snapshot the
 	// world's deterministic digest to FDB (seam A) as the authoritative checkpoint. The per-cube
 	// EntityPacket STATE feed goes out through broadcastState()/stepEdge(); authority GRAB/TAKE/RELEASE
@@ -412,7 +555,7 @@ private:
 	uint64_t guestMaxInstrs = 20000000000ull;
 
 	std::unique_ptr<FlowRV> world;
-	bool worldLoaded = false, worldRan = false;
+	bool worldLoaded = false, worldRan = false, residentReady = false;
 	std::string lastStdout;
 	// EntityPacket / rot codecs live in NetphysWire.h (pure functions, no Txn/Io).
 };
