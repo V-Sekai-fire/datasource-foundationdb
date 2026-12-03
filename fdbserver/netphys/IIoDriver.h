@@ -57,6 +57,12 @@ public:
 	// HidamaWt::feedEntropy. Gate: bytes from deterministicRandom(). Prod: bytes from getrandom().
 	virtual void entropy_feed(const uint8_t* p_bytes, size_t p_count) = 0;
 
+	// The entropy SOURCE for the guest's getrandom() syscall (the carved FlowRV Linux bridge, FlowRV.h).
+	// Fills p_count bytes. Distinct from entropy_feed (which PUSHES seed into fz's TLS pool); this PULLS
+	// bytes for the guest. Gate: a seeded deterministicRandom() stream, so the physics run is fork-free
+	// and double-run bit-identical per seed. Prod: getrandom(). The guest's clock comes from now_us().
+	virtual void random_fill(uint8_t* r_buf, size_t p_count) = 0;
+
 	// Non-blocking receive of one inbound UDP datagram. Returns byte count written to r_buf (<= p_cap)
 	// and fills *r_from_ip / *r_from_port (host order, IPv4). Returns 0 when nothing is ready. Its
 	// output feeds fz_quic_incoming for the peer that (ip,port) demuxes to.
