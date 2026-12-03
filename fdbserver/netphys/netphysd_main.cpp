@@ -1130,6 +1130,8 @@ int main(int argc, char** argv) {
 				if (!netphys::decodeEntityPacket(got, push))
 					continue;
 				uint32_t gid = push.gid;
+				if (gid < 1 || gid > CUBE_COUNT)
+					continue; // bounds-check the wire gid: a malformed push must never reach the sim
 				uint32_t player = push.classOwner & 0xffffff;
 				FDBTransaction* t2 = freshTxn();
 				FdbCTxn tx{ t2 };

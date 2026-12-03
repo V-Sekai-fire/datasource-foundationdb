@@ -316,6 +316,34 @@ static double norm3(const double* v) {
 	return mju_sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
 }
 
+// ---- NaN/degenerate guards (the grab-ingest hardening) ----------------------------------------------
+// A held-cube stream can carry a degenerate pose: a zero / non-unit quaternion (e.g. a client that leaves
+// the rot codes zero decodes to a zero quat), or a NaN/huge position. Feeding that to the velocity-limited
+// tracker makes mju_quat2Vel divide by ~0 -> NaN angular velocity -> mj_step NaN -> MuJoCo aborts and the
+// resident world halts (the live "grab crashes the server"). These guards neutralise it deterministically.
+static int finiteD(double x) {
+	return x == x && x < 1e300 && x > -1e300; // false for NaN (x!=x) and +/-Inf
+}
+static int finite3(const double* v) {
+	return finiteD(v[0]) && finiteD(v[1]) && finiteD(v[2]);
+}
+// Normalise a quaternion in place; a zero / non-finite quat becomes the identity. Returns 1 if the input
+// was already a usable (finite, non-degenerate) rotation.
+static int normalizeQuat(double* q) {
+	double n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+	if (!finiteD(n2) || n2 < 1e-12) {
+		q[0] = 1.0;
+		q[1] = q[2] = q[3] = 0.0;
+		return 0;
+	}
+	double inv = 1.0 / mju_sqrt(n2);
+	q[0] *= inv;
+	q[1] *= inv;
+	q[2] *= inv;
+	q[3] *= inv;
+	return 1;
+}
+
 // ---- canonical-frame change of basis at the I/O boundary --------------------------------------------
 // The wire / FDB / STATE feed is GODOT-native (Y-up, right-handed, -Z forward, metres); the sim runs
 // MuJoCo (Z-up, RH) internally. M is the change of basis MuJoCo -> Godot: the proper rotation Rx(-90 deg)
@@ -449,14 +477,22 @@ static void applyHold(int i) {
 	vel[0] = dlin[0];
 	vel[1] = dlin[1];
 	vel[2] = dlin[2];
-	// orientation: angular velocity from the quaternion error (quat2Vel), clamped.
+	if (!finite3(dlin)) {
+		vel[0] = vel[1] = vel[2] = 0.0;
+	}
+	// orientation: angular velocity from the quaternion error (quat2Vel), clamped. Both the current and
+	// target quats are unit (the target was normalised on ingest; MuJoCo keeps qpos unit), so dq is unit
+	// and quat2Vel is well-defined -- but guard the result regardless so a bad quat can never reach mj_step.
 	double* q = pos + 3;
 	double* qt = g_handQuat + (size_t)i * 4;
 	double neg[4] = { q[0], -q[1], -q[2], -q[3] }, dq[4], w[3];
 	mju_mulQuat(dq, qt, neg);
+	normalizeQuat(dq);
 	mju_quat2Vel(w, dq, TICK_DT);
 	double om = norm3(w);
-	if (om > HOLD_MAX_OMEGA) {
+	if (!finite3(w)) {
+		w[0] = w[1] = w[2] = 0.0;
+	} else if (om > HOLD_MAX_OMEGA) {
 		double s = HOLD_MAX_OMEGA / om;
 		w[0] *= s;
 		w[1] *= s;
@@ -483,17 +519,35 @@ static void applyOps(const unsigned char* in, int nops) {
 		if (gid < 1 || (int)gid > g_ncube)
 			continue;
 		int i = (int)gid - 1;
-		// incoming grab/throw targets are GODOT-frame; convert to MuJoCo (M^T) before touching mjData.
+		// incoming grab/throw targets are GODOT-frame; convert to MuJoCo (M^T) before touching mjData, and
+		// harden every converted value -- a degenerate pose from the wire must never reach mj_step.
 		switch (code) {
-		case OP_HOLD:
+		case OP_HOLD: {
+			double handPos[3], handQuat[4];
+			vecGodotToMjc(pr, handPos);
+			quatGodotToMjc(pr + 3, handQuat);
+			normalizeQuat(handQuat); // zero / non-unit quat -> identity (the usual crash input)
+			// clamp the target to a sane world box; drop the hold for this tick on a non-finite position.
+			if (!finite3(handPos))
+				break;
+			for (int c = 0; c < 3; c++)
+				handPos[c] = handPos[c] < -50.0 ? -50.0 : (handPos[c] > 50.0 ? 50.0 : handPos[c]);
 			g_held[i] = 1;
-			vecGodotToMjc(pr, g_handPos + (size_t)i * 3);
-			quatGodotToMjc(pr + 3, g_handQuat + (size_t)i * 4);
+			memcpy(g_handPos + (size_t)i * 3, handPos, 3 * sizeof(double));
+			memcpy(g_handQuat + (size_t)i * 4, handQuat, 4 * sizeof(double));
 			break;
+		}
 		case OP_THROW: {
+			double lin[3], ang[3];
+			vecGodotToMjc(pr, lin); // linear velocity (world vector)
+			vecGodotToMjc(pr + 3, ang); // angular velocity (pure rotation -> same transform, both RH)
+			if (!finite3(lin) || !finite3(ang))
+				break; // ignore a garbage release rather than inject NaN
 			double* v = qv(i);
-			vecGodotToMjc(pr, v); // linear velocity (world vector)
-			vecGodotToMjc(pr + 3, v + 3); // angular velocity (pure rotation -> same transform, both RH)
+			for (int c = 0; c < 3; c++) {
+				v[c] = lin[c] < -100.0 ? -100.0 : (lin[c] > 100.0 ? 100.0 : lin[c]);
+				v[c + 3] = ang[c] < -200.0 ? -200.0 : (ang[c] > 200.0 ? 200.0 : ang[c]);
+			}
 			break;
 		}
 		default:
@@ -565,7 +619,29 @@ int main(void) {
 		applyOps(inBuf, nops);
 		int awake = sleepIslandPass(inBuf, nops);
 		(void)awake;
+		// Snapshot the pre-step state, then step. If anything in mjData went non-finite (a degenerate input
+		// that slipped every earlier guard), roll back to the snapshot and zero velocities -- the world
+		// freezes this tick instead of letting NaN reach the next mj_step and abort MuJoCo. Deterministic
+		// (the rollback is a pure function of the detected NaN), so the double-run stays bit-identical.
+		static double safeQpos[NCUBE_MAX * 7];
+		static double safeQvel[NCUBE_MAX * 6];
+		memcpy(safeQpos, g_d->qpos, (size_t)g_m->nq * sizeof(double));
+		memcpy(safeQvel, g_d->qvel, (size_t)g_m->nv * sizeof(double));
 		mj_step(g_m, g_d);
+		int bad = 0;
+		for (int k = 0; k < g_m->nq && !bad; k++)
+			if (!finiteD(g_d->qpos[k]))
+				bad = 1;
+		for (int k = 0; k < g_m->nv && !bad; k++)
+			if (!finiteD(g_d->qvel[k]))
+				bad = 1;
+		if (bad) {
+			memcpy(g_d->qpos, safeQpos, (size_t)g_m->nq * sizeof(double));
+			for (int k = 0; k < g_m->nv; k++)
+				g_d->qvel[k] = 0.0;
+			mj_forward(g_m, g_d); // re-derive a consistent, finite mjData from the restored qpos
+			sys_write("NANGUARD\n", 9);
+		}
 		// Freeze asleep cubes: restore the pinned qpos + keep qvel zero (gravity still pulls them, so the
 		// restore is what holds them static while their contacts are disabled).
 		for (int i = 0; i < g_ncube; i++) {

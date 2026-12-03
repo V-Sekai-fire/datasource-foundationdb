@@ -158,6 +158,34 @@ static bool scriptOps(const std::string& scn,
 			for (int k = 0; k < 5; k++)
 				addOp(in, OP_THROW, (uint32_t)few[k], p);
 		}
+	} else if (scn == "grabstress") {
+		// adversarial grab/drag/release: hammer the held-cube ingest with the inputs that crashed the live
+		// server -- a ZERO quaternion (degenerate), far/extreme targets -- interleaved with valid drags and
+		// periodic releases. The guest must hold the cube and NEVER fault mj_step.
+		maxTicks = 400;
+		if (tick == 0) {
+			reset(2, 2);
+		} else if (tick >= 20) {
+			uint32_t phase = (tick / 40) % 4;
+			double t = tick * 0.015625;
+			double p[7] = {
+				0.3 * std::sin(2.0 * t), 0.4 + 0.2 * std::sin(3.0 * t), 0.2 * std::cos(2.0 * t), 0, 0, 0, 0
+			};
+			if (phase == 1) { // a valid unit rotation
+				p[3] = std::cos(t);
+				p[4] = std::sin(t);
+			} else if (phase == 2) { // extreme / far target (position clamp must catch it)
+				p[0] = 1e6;
+				p[1] = -1e9;
+				p[3] = 1.0;
+			} // phases 0 and 3 leave the quaternion ZERO -- the exact degenerate crash input
+			if (tick % 80 == 0) {
+				double r[7] = { 0, 2.0, 0, 0, 0, 0, 0 }; // release: toss up (Godot +Y)
+				addOp(in, OP_THROW, 1, r);
+			} else {
+				addOp(in, OP_HOLD, 1, p);
+			}
+		}
 	} else if (scn == "settle16") {
 		maxTicks = 240; // the DEFAULT interactive world (no reset): 16 cubes settle into a clean grid
 	} else if (scn == "wake") {
@@ -297,6 +325,35 @@ int main(int argc, char** argv) {
 		printf("  final digest A=%016llx B=%016llx\n", (unsigned long long)finalA, (unsigned long long)finalB);
 		printf("  RESULT: %s\n", mism == 0 ? "BIT-IDENTICAL (fork-free, double-run stable)" : "DIVERGED");
 		return mism == 0 ? 0 : 1;
+	}
+
+	if (scn == "grabstress") {
+		// No-crash gate: the run must complete all ticks (runScenario returns false on any guest fault),
+		// AND a double-run with a different seed must be bit-identical (the hardening is deterministic).
+		std::vector<TickRec> a, b;
+		bool okA = runScenario(elf, "grabstress", 0x33, 0, a);
+		bool okB = runScenario(elf, "grabstress", 0xCC, 0, b);
+		size_t mism = 0;
+		if (okA && okB && a.size() == b.size())
+			for (size_t i = 0; i < a.size(); i++)
+				if (a[i].digest != b[i].digest)
+					mism++;
+		bool finite = true;
+		for (const TickRec& r : a)
+			for (const Pose& c : r.cubes)
+				for (int k = 0; k < 3; k++)
+					if (!std::isfinite(c.pos[k]))
+						finite = false;
+		printf("GRABSTRESS (adversarial grab/drag/release: zero-quat + extreme targets, repeated)\n");
+		printf("  run completed without guest fault: %s (ticks A=%zu B=%zu)\n",
+		       (okA && okB) ? "yes" : "NO",
+		       a.size(),
+		       b.size());
+		printf("  poses finite throughout (no NaN/Inf): %s\n", finite ? "yes" : "NO");
+		printf("  double-run digest mismatches: %zu -> %s\n", mism, mism == 0 ? "bit-identical" : "DIVERGED");
+		bool pass = okA && okB && finite && mism == 0 && a.size() > 300;
+		printf("  RESULT: %s\n", pass ? "ZERO crashes, held + settled, deterministic" : "FAIL");
+		return pass ? 0 : 1;
 	}
 
 	int sceneN = 0;
