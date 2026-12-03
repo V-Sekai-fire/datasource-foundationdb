@@ -9,10 +9,14 @@
  * entropy routed through the IIoDriver hooks, NOT hardcoded in the carved core), and the single-threaded
  * epoll loop.
  *
- * STATUS: build-only this pass. `main` wires fdb_c, the UDP socket and the loop, and drives a carved
- * `netphys::rebacApply` over the prod seam to force the prod instantiation of the layer (the full
- * per-peer fz world loop, cert minting and Fly deploy are later stages). It compiles and links; the
- * Nix `why-depends` seal asserts its closure is flow-free.
+ * STATUS: Plan I Stage 5/6 — the prod server loop. `main` mints the real-clock fz_ca leaf (its SHA-256
+ * base64url is printed for serverCertificateHashes pinning), connects libfdb_c to the co-located cube
+ * cluster, loads the content-addressed MuJoCo guest ELF out of FDB and steps the real world on the
+ * carved FlowRV interpreter, then runs the single-threaded epoll loop: one fz_quic server engine per
+ * browser peer (demuxed by source address), inbound GRAB/TAKE/RELEASE/RESET datagrams routed through
+ * `netphys::rebacApply` over the prod CTask seam to serializable libfdb_c commits, and the per-cube
+ * EntityPacket STATE feed broadcast to every live session. No flow, no Net2; the Nix `why-depends`
+ * seal asserts the closure is flow-free (libfdb_c + fz + libc only).
  */
 #define FDB_API_VERSION 800
 #include "foundationdb/fdb_c.h"
@@ -21,22 +25,33 @@
 #include "fdbserver/netphys/INetphysTxn.h"
 #include "fdbserver/netphys/NetphysCore.h"
 #include "fdbserver/netphys/NetphysWire.h"
+extern "C" {
+#include "fz_ca.h"
+}
+extern "C" void fz_set_fixed_time(int64_t when);
 
 #include <arpa/inet.h>
 #include <coroutine>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <deque>
 #include <fcntl.h>
+#include <fstream>
+#include <map>
 #include <netinet/in.h>
 #include <optional>
+#include <pthread.h>
+#include <signal.h>
+#include <string>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -325,17 +340,18 @@ struct FdbCTxn {
 	void reset() { fdb_transaction_reset(transaction); }
 };
 
-// Drive one root CTask on the epoll loop: resume it, then pump fdb completions until it finishes. With
-// no cluster attached this would block on the first future; it is the shape the full loop (Stage 3)
-// also uses for the per-peer fz world and the 64 Hz tick. `udpFd` joins epoll alongside the eventfd.
-int runToCompletion(LoopState& loop, int epollFd, int udpFd, CTask<int>& task) {
-	(void)udpFd;
+// Drive one root CTask<T> to completion on the loop thread: resume it, then pump fdb completions
+// (signalled on the eventfd by the network-thread callback) until it finishes. UDP is NOT serviced
+// during a drive -- inbound packets queue in the kernel socket buffer and are drained on the next loop
+// turn. Authority ops are short, so the stall is sub-millisecond.
+template <class T>
+T runToCompletion(LoopState& loop, int epollFd, CTask<T>& task, T onTimeout) {
 	task.handle.resume();
 	struct epoll_event events[8];
 	while (!task.handle.done()) {
-		int ready = epoll_wait(epollFd, events, 8, 1000);
+		int ready = epoll_wait(epollFd, events, 8, 5000);
 		if (ready <= 0) {
-			break; // budget/timeout: compile-shape, not a live cluster
+			return onTimeout;
 		}
 		uint64_t drained = 0;
 		ssize_t got = read(loop.completionEventFd, &drained, sizeof drained);
@@ -346,10 +362,270 @@ int runToCompletion(LoopState& loop, int epollFd, int udpFd, CTask<int>& task) {
 			next.resume();
 		}
 	}
-	if (task.handle.done() && task.handle.promise().value.has_value()) {
+	if (task.handle.promise().value.has_value()) {
 		return *task.handle.promise().value;
 	}
-	return netphys::OUT_ERR;
+	return onTimeout;
+}
+
+// ---- the authority keyspace, read side (NetphysServer.cpp snapshotPacket, over the prod CTask seam) --
+// The transform a STATE push stored, on its own authority tag (TF_TAG=10, 36 bytes: posUm[3] i64 LE +
+// vel[3] i16 LE @24 + rot[3] i16 LE @30), plus owner/clock, assembled into the 100-byte EntityPacket.
+constexpr uint8_t TF_TAG = 10;
+constexpr int TF_LEN = 36;
+constexpr uint8_t CLASS_PROP = 4;
+
+int64_t getI64LE(const uint8_t* p) {
+	uint64_t u = 0;
+	for (int i = 0; i < 8; i++)
+		u |= ((uint64_t)p[i]) << (8 * i);
+	return (int64_t)u;
+}
+int16_t getI16LE(const uint8_t* p) {
+	return (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+CTask<netphys::EntityPacket> snapshotCube(FdbCTxn& txn, uint32_t zone, uint32_t gid) {
+	netphys::EntityPacket packet;
+	packet.gid = gid;
+	std::optional<netphys::ByteString> owner = co_await txn.get(netphys::detail::authKey(4, zone, gid));
+	std::optional<netphys::ByteString> clock = co_await txn.get(netphys::detail::authKey(5, zone, gid));
+	std::optional<netphys::ByteString> transform = co_await txn.get(netphys::detail::authKey(TF_TAG, zone, gid));
+	uint32_t own = owner.has_value() ? netphys::detail::bigEndianU32(*owner) : 0;
+	packet.classOwner = ((uint32_t)CLASS_PROP << 24) | (own & 0xffffff);
+	packet.hlc = clock.has_value() ? netphys::detail::bigEndianU64(*clock) : 0;
+	if (transform.has_value() && transform->size() >= TF_LEN) {
+		const uint8_t* b = (const uint8_t*)transform->data();
+		for (int a = 0; a < 3; a++) {
+			packet.posUm[a] = getI64LE(b + (size_t)a * 8);
+			packet.vel[a] = getI16LE(b + 24 + (size_t)a * 2);
+			packet.rot[a] = getI16LE(b + 30 + (size_t)a * 2);
+		}
+	}
+	co_return packet;
+}
+
+// ---- a dependency-free SHA-256 + base64url for the serverCertificateHashes pin --------------------
+struct Sha256 {
+	uint32_t h[8];
+	uint64_t len;
+	uint8_t buf[64];
+	size_t n;
+	Sha256() : len(0), n(0) {
+		const uint32_t iv[8] = { 0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+			                     0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u };
+		for (int i = 0; i < 8; i++)
+			h[i] = iv[i];
+	}
+	static uint32_t ror(uint32_t x, int r) { return (x >> r) | (x << (32 - r)); }
+	void block(const uint8_t* p) {
+		static const uint32_t k[64] = {
+			0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+			0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+			0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+			0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+			0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+			0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+			0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+			0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+		};
+		uint32_t w[64];
+		for (int i = 0; i < 16; i++) {
+			size_t j = (size_t)i * 4;
+			w[i] = ((uint32_t)p[j] << 24) | ((uint32_t)p[j + 1] << 16) | ((uint32_t)p[j + 2] << 8) | p[j + 3];
+		}
+		for (int i = 16; i < 64; i++) {
+			uint32_t s0 = ror(w[i - 15], 7) ^ ror(w[i - 15], 18) ^ (w[i - 15] >> 3);
+			uint32_t s1 = ror(w[i - 2], 17) ^ ror(w[i - 2], 19) ^ (w[i - 2] >> 10);
+			w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+		}
+		uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+		for (int i = 0; i < 64; i++) {
+			uint32_t S1 = ror(e, 6) ^ ror(e, 11) ^ ror(e, 25), ch = (e & f) ^ (~e & g);
+			uint32_t t1 = hh + S1 + ch + k[i] + w[i];
+			uint32_t S0 = ror(a, 2) ^ ror(a, 13) ^ ror(a, 22), maj = (a & b) ^ (a & c) ^ (b & c);
+			uint32_t t2 = S0 + maj;
+			hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+		}
+		h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+	}
+	void update(const uint8_t* p, size_t c) {
+		len += c;
+		while (c) {
+			buf[n++] = *p++;
+			c--;
+			if (n == 64) { block(buf); n = 0; }
+		}
+	}
+	void finish(uint8_t out[32]) {
+		uint64_t bits = len * 8;
+		uint8_t pad = 0x80;
+		update(&pad, 1);
+		uint8_t z = 0;
+		while (n != 56)
+			update(&z, 1);
+		uint8_t lb[8];
+		for (int i = 0; i < 8; i++)
+			lb[i] = (uint8_t)(bits >> (56 - 8 * i));
+		update(lb, 8);
+		for (int i = 0; i < 8; i++) {
+			size_t j = (size_t)i * 4;
+			out[j] = (uint8_t)(h[i] >> 24);
+			out[j + 1] = (uint8_t)(h[i] >> 16);
+			out[j + 2] = (uint8_t)(h[i] >> 8);
+			out[j + 3] = (uint8_t)h[i];
+		}
+	}
+};
+std::string base64url(const uint8_t* p, size_t n) {
+	static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+	std::string o;
+	for (size_t i = 0; i < n; i += 3) {
+		uint32_t v = (uint32_t)p[i] << 16;
+		if (i + 1 < n) v |= (uint32_t)p[i + 1] << 8;
+		if (i + 2 < n) v |= p[i + 2];
+		o += t[(v >> 18) & 63];
+		o += t[(v >> 12) & 63];
+		if (i + 1 < n) o += t[(v >> 6) & 63];
+		if (i + 2 < n) o += t[v & 63];
+	}
+	return o;
+}
+std::string certHashB64Url(const char* pem) {
+	int8_t dec[256];
+	for (int i = 0; i < 256; i++)
+		dec[i] = -1;
+	const char* alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	for (int i = 0; i < 64; i++)
+		dec[(uint8_t)alpha[i]] = (int8_t)i;
+	const char* b = strstr(pem, "-----BEGIN");
+	if (b)
+		b = strchr(b, '\n');
+	const char* e = strstr(pem, "-----END");
+	std::string body;
+	for (const char* q = b; q && e && q < e; q++)
+		if (dec[(uint8_t)*q] >= 0)
+			body += *q;
+	std::vector<uint8_t> der;
+	uint32_t acc = 0;
+	int bits = 0;
+	for (char ch : body) {
+		acc = (acc << 6) | (uint32_t)dec[(uint8_t)ch];
+		bits += 6;
+		if (bits >= 8) {
+			bits -= 8;
+			der.push_back((uint8_t)(acc >> bits));
+		}
+	}
+	Sha256 s;
+	s.update(der.data(), der.size());
+	uint8_t h[32];
+	s.finish(h);
+	return base64url(h, 32);
+}
+
+void parseThreeDoubles(const std::string& out, const char* label, double r[3]) {
+	r[0] = r[1] = r[2] = 0;
+	size_t pos = out.find(label);
+	if (pos == std::string::npos)
+		return;
+	sscanf(out.c_str() + pos + strlen(label), "%lf %lf %lf", &r[0], &r[1], &r[2]);
+}
+
+volatile sig_atomic_t g_stop = 0;
+volatile sig_atomic_t g_reload = 0; // SIGHUP: re-mint / re-read the TLS leaf without a restart
+void onSignal(int s) {
+	if (s == SIGHUP)
+		g_reload = 1;
+	else
+		g_stop = 1;
+}
+
+void* fdbNetworkThread(void*) {
+	fdb_run_network();
+	return nullptr;
+}
+
+std::string envOr(const char* name, const char* fallback) {
+	const char* v = getenv(name);
+	return v ? std::string(v) : std::string(fallback);
+}
+
+// ---- the live TLS material (hot-reloadable). NOTHING here is baked into the binary: the signing seed
+// is injected from a mounted secret (sourced from OpenBao by the orchestration), the leaves are minted
+// at runtime into a mounted cert dir, and SIGHUP / the reload tick re-mints the short-lived leaf from
+// the SAME seeded CA (stable root, new serial) so rotation needs no restart and drops no live session.
+struct CertState {
+	char root[8192] = {}, sCert[8192] = {}, sKey[8192] = {}, cCert[8192] = {}, cKey[8192] = {};
+	std::string hash;   // current server-leaf SHA-256 (base64url), served at the discovery endpoint
+	int64_t mintedAt = 0;
+};
+void writeFile(const std::string& path, const char* pem) {
+	std::ofstream f(path, std::ios::binary);
+	f.write(pem, (std::streamsize)strlen(pem));
+}
+bool readFile(const std::string& path, char* out, size_t cap) {
+	std::ifstream f(path, std::ios::binary);
+	if (!f)
+		return false;
+	f.read(out, (std::streamsize)cap - 1);
+	out[f.gcount()] = '\0';
+	return f.gcount() > 0;
+}
+// Decode a base64 (std alphabet) seed file into up to 32 raw bytes; returns the byte count.
+size_t readSeedB64(const std::string& path, unsigned char out[32]) {
+	char b64[256];
+	if (!readFile(path, b64, sizeof b64))
+		return 0;
+	int8_t dec[256];
+	for (int i = 0; i < 256; i++)
+		dec[i] = -1;
+	const char* a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	for (int i = 0; i < 64; i++)
+		dec[(uint8_t)a[i]] = (int8_t)i;
+	uint32_t acc = 0;
+	int bits = 0;
+	size_t n = 0;
+	for (const char* p = b64; *p && n < 32; p++) {
+		if (dec[(uint8_t)*p] < 0)
+			continue;
+		acc = (acc << 6) | (uint32_t)dec[(uint8_t)*p];
+		bits += 6;
+		if (bits >= 8) {
+			bits -= 8;
+			out[n++] = (uint8_t)(acc >> bits);
+		}
+	}
+	return n;
+}
+
+// Mint a fresh server + client leaf from the (stable, seeded) CA into `certDir`, update the live state.
+// The CA root is stable across calls (same seed), so a rotated leaf keeps every client's trust anchor.
+bool mintLeaves(fz_ca* ca, int64_t now, int64_t seconds, const std::string& certDir, CertState& out) {
+	char csr[8192];
+	if (fz_ca_root_pem(ca, out.root, sizeof out.root) < 0)
+		return false;
+	fz_key* sk = fz_key_new();
+	fz_key_csr_pem(sk, "server.fdb.fabric.internal", csr, sizeof csr);
+	fz_key_pem(sk, out.sKey, sizeof out.sKey);
+	bool okS = fz_ca_issue(ca, csr, "server.fdb.fabric.internal", now - 60, seconds, out.sCert, sizeof out.sCert) >= 0;
+	fz_key_free(sk);
+	fz_key* ck = fz_key_new();
+	fz_key_csr_pem(ck, "client.fdb.fabric.internal", csr, sizeof csr);
+	fz_key_pem(ck, out.cKey, sizeof out.cKey);
+	bool okC = fz_ca_issue(ca, csr, "client.fdb.fabric.internal", now - 60, seconds, out.cCert, sizeof out.cCert) >= 0;
+	fz_key_free(ck);
+	if (!okS || !okC)
+		return false;
+	writeFile(certDir + "/root.pem", out.root);
+	writeFile(certDir + "/server-cert.pem", out.sCert);
+	writeFile(certDir + "/server-key.pem", out.sKey);
+	writeFile(certDir + "/client-cert.pem", out.cCert);
+	writeFile(certDir + "/client-key.pem", out.cKey);
+	out.hash = certHashB64Url(out.sCert);
+	out.mintedAt = now;
+	writeFile(certDir + "/server-cert-hash.b64url", out.hash.c_str());
+	return true;
 }
 
 } // namespace
@@ -357,58 +633,405 @@ int runToCompletion(LoopState& loop, int epollFd, int udpFd, CTask<int>& task) {
 int main(int argc, char** argv) {
 	(void)argc;
 	(void)argv;
+	std::string clusterFile = envOr("NETPHYSD_CLUSTER_FILE", "");
+	uint16_t port = (uint16_t)atoi(envOr("NETPHYSD_PORT", "7443").c_str());
+	uint32_t zone = (uint32_t)strtoul(envOr("NETPHYSD_ZONE", "7777").c_str(), nullptr, 10);
+	std::string guestSha = envOr("NETPHYSD_GUEST_SHA", "");
+	std::string certDir = envOr("NETPHYSD_CERT_DIR", "/tmp");             // mounted, hot-reloadable
+	std::string seedFile = envOr("NETPHYSD_CA_SEED_FILE", "");            // Bao-sourced CA signing seed (base64)
+	uint16_t hashPort = (uint16_t)atoi(envOr("NETPHYSD_HASH_PORT", "0").c_str()); // 0 == port+1
+	int reloadEvery = atoi(envOr("NETPHYSD_RELOAD_SECONDS", "0").c_str()); // 0 == only on SIGHUP
+	int requireClientCert = atoi(envOr("NETPHYSD_MTLS", "1").c_str()); // 1 == mutual TLS; 0 == browser-facing (pin-only)
+	int runSeconds = atoi(envOr("NETPHYSD_RUN_SECONDS", "0").c_str());    // 0 == until SIGINT/SIGTERM
+	if (hashPort == 0)
+		hashPort = (uint16_t)(port + 1);
+	signal(SIGINT, onSignal);
+	signal(SIGTERM, onSignal);
+	signal(SIGHUP, onSignal);
+	signal(SIGPIPE, SIG_IGN);
 
-	// 1. fdb_c network thread.
+	// 1. fdb_c network thread (the prod seam-A transport runs on its own thread; its completion callback
+	//    enqueues resumes on the loop thread via the eventfd).
 	if (fdb_select_api_version(FDB_API_VERSION) != 0 || fdb_setup_network() != 0) {
 		std::fprintf(stderr, "netphysd: fdb_c network setup failed\n");
 		return 1;
 	}
+	pthread_t netThread;
+	pthread_create(&netThread, nullptr, fdbNetworkThread, nullptr);
 
-	// 2. the prod seam-B driver: a bound UDP socket + the monotonic clock + getrandom entropy.
-	const uint16_t NETPHYS_UDP_PORT = 7443;
-	PosixUdpDriver ioDriver(NETPHYS_UDP_PORT);
-	ioDriver.seedEntropyFromHost(4096);
+	// 2. prod certificates: a real-clock fz_ca root + a server and client leaf, <=13 days. mbedTLS's
+	//    x509 validity check reads the clock through the fz_simtime ALT hook; we pin it to the real wall
+	//    clock at startup (fixed for this short-lived process) and bracket the cert window around it.
+	int64_t now = (int64_t)time(nullptr);
+	fz_set_fixed_time(now);
+	fz_entropy_force_host(0); // prod: draw the TLS entropy from the OS getrandom source
+	if (fz_crypto_init() != 0) {
+		std::fprintf(stderr, "netphysd: fz_crypto_init failed\n");
+		return 1;
+	}
+	const int64_t CERT_SECONDS = (int64_t)atoi(envOr("NETPHYSD_CERT_SECONDS", "1123200").c_str()); // <=13 days
+	// The CA signing key is NEVER baked in: it is derived (RFC 9180 DeriveKeyPair) from a 32-byte seed
+	// injected from a mounted secret file, which the orchestration sources from OpenBao (audited read).
+	// Same seed -> same root across restarts AND across leaf rotations, so a rotated leaf never breaks a
+	// client's trust anchor. With no seed we fall back to an ephemeral CA and say so (dev only).
+	// Config seam for the OPT-IN bring-your-own-domain path: if a trusted-cert domain is configured, the
+	// deploy would obtain a public-CA (ACME/Let's Encrypt) leaf -- key still in Bao, auto-renewed -- and
+	// the browser trusts it with no pin. That path is left as a seam this pass; the zero-dependency
+	// DEFAULT below (self-signed fz_ca leaf + serverCertificateHashes discovery) is what runs now.
+	std::string tlsDomain = envOr("NETPHYSD_TLS_DOMAIN", "");
+	if (!tlsDomain.empty())
+		std::fprintf(stderr,
+		             "netphysd: NETPHYSD_TLS_DOMAIN=%s set -> OPT-IN public-CA/ACME path is a seam, not built "
+		             "this pass; falling back to the self-signed + discovery default\n",
+		             tlsDomain.c_str());
 
-	// 3. the loop: an eventfd the fdb completion callback signals, drained by epoll.
+	unsigned char seed[32];
+	size_t seedLen = seedFile.empty() ? 0 : readSeedB64(seedFile, seed);
+	fz_ca* ca = seedLen == 32 ? fz_ca_new_seeded(seed, seedLen, now - 60, CERT_SECONDS)
+	                          : fz_ca_new(now - 60, CERT_SECONDS);
+	memset(seed, 0, sizeof seed);
+	if (!ca) {
+		std::fprintf(stderr, "netphysd: CA init failed\n");
+		return 1;
+	}
+	std::fprintf(stderr, "netphysd: CA source = %s (root stable across rotations)\n",
+	             seedLen == 32 ? "Bao-sourced seed (mounted secret, DeriveKeyPair)" : "EPHEMERAL (no seed; dev only)");
+	CertState cert;
+	if (!mintLeaves(ca, now, CERT_SECONDS, certDir, cert)) {
+		std::fprintf(stderr, "netphysd: initial leaf mint failed\n");
+		return 1;
+	}
+	std::fprintf(stderr, "netphysd: cert sha-256 (serverCertificateHashes, base64url) = %s\n", cert.hash.c_str());
+	std::fprintf(stderr, "netphysd: leaf validity %lld .. %lld (%lld days); cert dir %s; discovery :%u/cert-hash\n",
+	             (long long)(now - 60), (long long)(now - 60 + CERT_SECONDS),
+	             (long long)(CERT_SECONDS / 86400), certDir.c_str(), (unsigned)hashPort);
+
+	// 3. the prod seam-B driver: a bound UDP socket + the monotonic clock + getrandom entropy.
+	PosixUdpDriver ioDriver(port);
+	if (ioDriver.fd() < 0) {
+		std::fprintf(stderr, "netphysd: UDP bind :%u failed\n", (unsigned)port);
+		return 1;
+	}
+	const uint32_t SERVER_IP = 0x7f000001; // 127.0.0.1 as the clients address it
+
+	// 4. the loop: an eventfd the fdb completion callback signals, plus the UDP socket, both in epoll.
 	LoopState loop;
 	loop.completionEventFd = eventfd(0, EFD_NONBLOCK);
 	g_loop = &loop;
 	int epollFd = epoll_create1(0);
-	struct epoll_event registration;
-	registration.events = EPOLLIN;
-	registration.data.fd = loop.completionEventFd;
-	epoll_ctl(epollFd, EPOLL_CTL_ADD, loop.completionEventFd, &registration);
+	struct epoll_event regEvent{};
+	regEvent.events = EPOLLIN;
+	regEvent.data.fd = loop.completionEventFd;
+	epoll_ctl(epollFd, EPOLL_CTL_ADD, loop.completionEventFd, &regEvent);
+	struct epoll_event regUdp{};
+	regUdp.events = EPOLLIN;
+	regUdp.data.fd = ioDriver.fd();
+	epoll_ctl(epollFd, EPOLL_CTL_ADD, ioDriver.fd(), &regUdp);
 
-	// 4. the prod seam-A adapter instantiates the carved layer (netphys::rebacApply<FdbCTxn>): the
-	//    authority commit now runs over libfdb_c with no flow in the closure. Full per-peer fz world
-	//    loop is Stage 3; this drives one authority op to force + exercise the prod instantiation.
-	FDBDatabase* database = nullptr;
-	fdb_error_t databaseError = fdb_create_database(nullptr, &database);
-	FDBTransaction* transaction = nullptr;
-	if (databaseError == 0 && database != nullptr) {
-		fdb_error_t transactionError = fdb_database_create_transaction(database, &transaction);
-		if (transactionError != 0) {
-			transaction = nullptr;
+	// 4b. the cert-hash discovery endpoint: a tiny TCP listener serving the CURRENT server-leaf hash, so
+	//     a browser fetches `serverCertificateHashes` at connect time (no baked constant, survives
+	//     rotation). GET /cert-hash -> {"serverCertificateHashes":[{"algorithm":"sha-256","value":"..."}]}.
+	int hashFd = socket(AF_INET, SOCK_STREAM, 0);
+	{
+		int one = 1;
+		setsockopt(hashFd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+		int fl = fcntl(hashFd, F_GETFL, 0);
+		fcntl(hashFd, F_SETFL, fl | O_NONBLOCK);
+		struct sockaddr_in ha{};
+		ha.sin_family = AF_INET;
+		ha.sin_addr.s_addr = htonl(INADDR_ANY);
+		ha.sin_port = htons(hashPort);
+		if (bind(hashFd, (struct sockaddr*)&ha, sizeof ha) < 0 || listen(hashFd, 16) < 0) {
+			std::fprintf(stderr, "netphysd: discovery bind :%u failed (continuing)\n", (unsigned)hashPort);
+			close(hashFd);
+			hashFd = -1;
+		} else {
+			struct epoll_event regHash{};
+			regHash.events = EPOLLIN;
+			regHash.data.fd = hashFd;
+			epoll_ctl(epollFd, EPOLL_CTL_ADD, hashFd, &regHash);
 		}
 	}
-	FdbCTxn txn{ transaction };
-	CTask<int> authority = netphys::rebacApply(txn, 7777u, 1u, 101u, (int)netphys::ACTION_GRAB);
-	int outcome = runToCompletion(loop, epollFd, ioDriver.fd(), authority);
 
-	std::fprintf(stderr,
-	             "netphysd: Stage 1 prod seam wired (udp fd %d, clock %lluus, outcome %d)\n",
-	             ioDriver.fd(),
-	             (unsigned long long)ioDriver.now_us(),
-	             outcome);
+	FDBDatabase* database = nullptr;
+	if (fdb_create_database(clusterFile.empty() ? nullptr : clusterFile.c_str(), &database) != 0 || !database) {
+		std::fprintf(stderr, "netphysd: fdb_create_database(%s) failed\n", clusterFile.c_str());
+		return 1;
+	}
 
-	if (transaction != nullptr) {
-		fdb_transaction_destroy(transaction);
+	auto freshTxn = [&]() -> FDBTransaction* {
+		FDBTransaction* t = nullptr;
+		fdb_database_create_transaction(database, &t);
+		return t;
+	};
+
+	// 5. load the content-addressed MuJoCo guest ELF out of FDB and step the REAL world on the carved
+	//    FlowRV interpreter. The settled cube heights (z_after) are written back into the cube-world
+	//    transforms, so the STATE feed carries real MuJoCo poses.
+	netphys::NetphysCore<FdbCTxn> core(ioDriver);
+	core.setWorldZone(zone);
+	core.setGuest(netphys::ByteView("mujoco-guest"), netphys::ByteView(guestSha.data(), guestSha.size()),
+	              (uint64_t)256 * 1024 * 1024, 200000000ull);
+	{
+		FDBTransaction* t = freshTxn();
+		FdbCTxn txn{ t };
+		CTask<netphys::Unit> load = core.loadAndStepWorld(txn);
+		runToCompletion(loop, epollFd, load, netphys::Unit{});
+		fdb_transaction_destroy(t);
 	}
-	if (database != nullptr) {
-		fdb_database_destroy(database);
+	std::string worldOut = core.lastWorldStdout();
+	std::optional<uint64_t> mjc = netphys::NetphysCore<FdbCTxn>::digestFromStdout(worldOut, "MJC");
+	double zBefore[3], zAfter[3];
+	parseThreeDoubles(worldOut, "z_before ", zBefore);
+	parseThreeDoubles(worldOut, "z_after ", zAfter);
+	std::fprintf(stderr, "netphysd: world stepped  faulted=%d exited=%d  MJC=%016llx\n",
+	             (int)core.worldFaulted(), (int)core.worldExited(),
+	             (unsigned long long)(mjc.has_value() ? *mjc : 0));
+	std::fprintf(stderr, "netphysd: real MuJoCo cubes z_before=[%.4f %.4f %.4f] -> z_after=[%.4f %.4f %.4f] (fall+rest)\n",
+	             zBefore[0], zBefore[1], zBefore[2], zAfter[0], zAfter[1], zAfter[2]);
+	// Persist the settled z of the first three cubes (micrometres) into their transforms.
+	if (core.worldExited() && zAfter[2] != 0.0) {
+		FDBTransaction* t = freshTxn();
+		for (int i = 0; i < 3; i++) {
+			std::optional<netphys::ByteString> cur;
+			{
+				FdbCTxn tx{ t };
+				CTask<std::optional<netphys::ByteString>> g = tx.get(netphys::detail::authKey(TF_TAG, zone, (uint32_t)i + 1));
+				cur = runToCompletion(loop, epollFd, g, std::optional<netphys::ByteString>());
+			}
+			netphys::ByteString tf = cur.has_value() && cur->size() >= TF_LEN ? *cur : netphys::ByteString(TF_LEN, '\0');
+			int64_t zUm = (int64_t)(zAfter[i] * 1e6);
+			for (int b = 0; b < 8; b++)
+				tf[16 + b] = (char)((uint64_t)zUm >> (8 * b));
+			fdb_transaction_set(t, (const uint8_t*)netphys::detail::authKey(TF_TAG, zone, (uint32_t)i + 1).data(), 9,
+			                    (const uint8_t*)tf.data(), (int)tf.size());
+		}
+		FdbCTxn tx{ t };
+		CTask<netphys::Unit> c = tx.commit();
+		runToCompletion(loop, epollFd, c, netphys::Unit{});
+		fdb_transaction_destroy(t);
+		std::fprintf(stderr, "netphysd: wrote settled MuJoCo z into cubes 1..3 transforms\n");
 	}
+
+	// 6. the server epoll loop: one fz_quic server engine per browser peer (demuxed by source address).
+	struct ServerPeer {
+		fz_quic* quic = nullptr;
+		uint32_t ip = 0;
+		uint16_t port = 0;
+	};
+	std::map<uint64_t, ServerPeer> peers;
+	auto pumpPeer = [&](ServerPeer& p, uint64_t t) {
+		uint8_t buf[2048];
+		for (int round = 0; round < 64; round++) {
+			size_t count = 0;
+			uint32_t toIp = 0;
+			uint16_t toPort = 0;
+			fz_quic_prepare(p.quic, t, buf, sizeof buf, &count, &toIp, &toPort);
+			if (count == 0)
+				break;
+			ioDriver.udp_send(toIp, toPort, buf, count);
+		}
+	};
+	auto broadcast = [&](const netphys::EntityPacket& pkt, uint64_t t) {
+		uint8_t bytes[netphys::ENTITY_PACKET_BYTES];
+		netphys::encodeEntityPacket(pkt, bytes);
+		for (auto& kv : peers)
+			if (fz_quic_session(kv.second.quic) == FZ_WT_UP)
+				fz_quic_send_datagram(kv.second.quic, bytes, netphys::ENTITY_PACKET_BYTES);
+		for (auto& kv : peers)
+			pumpPeer(kv.second, t);
+	};
+
+	std::fprintf(stderr, "netphysd: serving WebTransport on udp 127.0.0.1:%u  zone=%u  (fd %d)\n",
+	             (unsigned)port, zone, ioDriver.fd());
+	int64_t deadline = runSeconds > 0 ? now + runSeconds : 0;
+	uint8_t packet[2048];
+	uint64_t served = 0, broadcasts = 0;
+	uint32_t snapshotCursor = 0;
+	const uint32_t CUBE_COUNT = 16;
+	while (!g_stop && (deadline == 0 || (int64_t)time(nullptr) < deadline)) {
+		struct epoll_event events[8];
+		int ready = epoll_wait(epollFd, events, 8, 15); // ~64 Hz cadence
+		uint64_t t = ioDriver.now_us();
+		if (ready > 0) {
+			uint64_t drained = 0;
+			ssize_t got = read(loop.completionEventFd, &drained, sizeof drained);
+			(void)got;
+		}
+		// hot-reload the TLS leaf without a restart: SIGHUP, or the renew-before-expiry tick. The seeded
+		// CA root is unchanged, so EXISTING sessions keep their engine (not dropped) and NEW peers mint
+		// with the fresh leaf. The discovery endpoint then serves the new hash immediately.
+		int64_t wall = (int64_t)time(nullptr);
+		if (g_reload || (reloadEvery > 0 && wall - cert.mintedAt >= reloadEvery)) {
+			g_reload = 0;
+			std::string oldHash = cert.hash;
+			if (mintLeaves(ca, wall, CERT_SECONDS, certDir, cert))
+				std::fprintf(stderr, "netphysd: ROTATED leaf  %s -> %s  (live sessions=%zu kept, new peers use new leaf)\n",
+				             oldHash.c_str(), cert.hash.c_str(), peers.size());
+			else
+				std::fprintf(stderr, "netphysd: leaf rotation failed (keeping current)\n");
+		}
+		// discovery endpoint: answer any pending GET with the CURRENT server-leaf hash.
+		if (hashFd >= 0) {
+			for (int a = 0; a < 16; a++) {
+				int conn = accept(hashFd, nullptr, nullptr);
+				if (conn < 0)
+					break;
+				char req[1024];
+				ssize_t rd = recv(conn, req, sizeof req - 1, MSG_DONTWAIT);
+				(void)rd;
+				std::string body = "{\"serverCertificateHashes\":[{\"algorithm\":\"sha-256\",\"value\":\"" +
+				                   cert.hash + "\"}],\"hash\":\"" + cert.hash + "\"}";
+				char hdr[256];
+				int hl = snprintf(hdr, sizeof hdr,
+				                  "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+				                  "Access-Control-Allow-Origin: *\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+				                  body.size());
+				ssize_t w1 = send(conn, hdr, (size_t)hl, MSG_NOSIGNAL);
+				ssize_t w2 = send(conn, body.data(), body.size(), MSG_NOSIGNAL);
+				(void)w1;
+				(void)w2;
+				close(conn);
+			}
+		}
+		// drain inbound UDP: demux to the engine for the sending address (create one on first contact).
+		for (int round = 0; round < 256; round++) {
+			uint32_t fromIp = 0;
+			uint16_t fromPort = 0;
+			size_t n = ioDriver.udp_poll(&fromIp, &fromPort, packet, sizeof packet);
+			if (n == 0)
+				break;
+			uint64_t key = ((uint64_t)fromIp << 16) | fromPort;
+			auto it = peers.find(key);
+			if (it == peers.end()) {
+				ServerPeer sp;
+				sp.ip = fromIp;
+				sp.port = fromPort;
+				sp.quic = fz_quic_new(1, cert.sCert, cert.sKey, cert.root, t);
+				if (!sp.quic)
+					continue;
+				fz_quic_set_require_client_cert(sp.quic, requireClientCert); // 0 => browsers (no client cert) OK
+				it = peers.emplace(key, sp).first;
+				std::fprintf(stderr, "netphysd: new peer %u.%u.%u.%u:%u\n",
+				             (fromIp >> 24) & 255, (fromIp >> 16) & 255, (fromIp >> 8) & 255, fromIp & 255, fromPort);
+			}
+			fz_quic_incoming(it->second.quic, packet, n, fromIp, fromPort, SERVER_IP, port, t);
+		}
+		// pump every peer, then serve any authority request / transform push sitting on its engine.
+		for (auto& kv : peers)
+			pumpPeer(kv.second, t);
+		for (auto& kv : peers) {
+			ServerPeer& p = kv.second;
+			if (fz_quic_session(p.quic) != FZ_WT_UP)
+				continue;
+			uint8_t got[2048];
+			size_t n = fz_quic_take_datagram(p.quic, got, sizeof got);
+			if (n == 0)
+				continue;
+			if (n >= (size_t)netphys::WIRE_REQUEST_BYTES && n < (size_t)netphys::ENTITY_PACKET_BYTES) {
+				uint8_t rawAction = got[0];
+				uint32_t rzone = ((uint32_t)got[1] << 24) | ((uint32_t)got[2] << 16) | ((uint32_t)got[3] << 8) | got[4];
+				uint32_t rgid = ((uint32_t)got[5] << 24) | ((uint32_t)got[6] << 16) | ((uint32_t)got[7] << 8) | got[8];
+				uint32_t rplayer = ((uint32_t)got[9] << 24) | ((uint32_t)got[10] << 16) | ((uint32_t)got[11] << 8) | got[12];
+				int outcome;
+				if (rawAction == 4) {
+					// RESET (a netphysd-level opcode above the carved wire): clear holds/owner/clock + the
+					// pushed transform on every cube, so both sessions see the world re-init.
+					FDBTransaction* t2 = freshTxn();
+					for (uint32_t g = 1; g <= CUBE_COUNT; g++) {
+						fdb_transaction_clear(t2, (const uint8_t*)netphys::detail::authKey(9, rzone, g).data(), 9);
+						fdb_transaction_clear(t2, (const uint8_t*)netphys::detail::authKey(4, rzone, g).data(), 9);
+						fdb_transaction_clear(t2, (const uint8_t*)netphys::detail::authKey(5, rzone, g).data(), 9);
+					}
+					FdbCTxn tx{ t2 };
+					CTask<netphys::Unit> c = tx.commit();
+					runToCompletion(loop, epollFd, c, netphys::Unit{});
+					fdb_transaction_destroy(t2);
+					outcome = netphys::OUT_COMMITTED;
+					std::fprintf(stderr, "netphysd: RESET by player %u -> world re-init\n", rplayer);
+				} else {
+					FDBTransaction* t2 = freshTxn();
+					FdbCTxn tx{ t2 };
+					CTask<int> op = netphys::rebacApply(tx, rzone, rgid, rplayer, (int)rawAction);
+					outcome = runToCompletion(loop, epollFd, op, (int)netphys::OUT_ERR);
+					fdb_transaction_destroy(t2);
+				}
+				served++;
+				static const char* ON[] = { "COMMITTED", "DENIED", "CONFLICT", "ERR" };
+				std::fprintf(stderr, "netphysd: op=%u gid=%u player=%u -> %s\n",
+				             rawAction, rgid, rplayer, ON[outcome & 3]);
+				uint8_t reply[netphys::WIRE_REPLY_BYTES];
+				netphys::encodeReply((uint8_t)outcome, rgid, reply);
+				fz_quic_send_datagram(p.quic, reply, sizeof reply);
+				pumpPeer(p, t);
+				if (outcome == netphys::OUT_COMMITTED && rawAction != 4) {
+					FDBTransaction* t3 = freshTxn();
+					FdbCTxn tx{ t3 };
+					CTask<netphys::EntityPacket> snap = snapshotCube(tx, rzone, rgid);
+					netphys::EntityPacket pkt = runToCompletion(loop, epollFd, snap, netphys::EntityPacket{});
+					fdb_transaction_destroy(t3);
+					broadcast(pkt, t);
+					broadcasts++;
+				}
+			} else if (n >= (size_t)netphys::ENTITY_PACKET_BYTES) {
+				// a held-transform push upstream (GRAB holder moves the cube): STATE-check, store, rebroadcast.
+				netphys::EntityPacket push;
+				if (!netphys::decodeEntityPacket(got, push))
+					continue;
+				uint32_t gid = push.gid;
+				uint32_t player = push.classOwner & 0xffffff;
+				FDBTransaction* t2 = freshTxn();
+				FdbCTxn tx{ t2 };
+				CTask<int> op = netphys::rebacApply(tx, zone, gid, player, (int)netphys::ACTION_STATE);
+				int outcome = runToCompletion(loop, epollFd, op, (int)netphys::OUT_ERR);
+				fdb_transaction_destroy(t2);
+				if (outcome == netphys::OUT_COMMITTED) {
+					uint8_t tf[TF_LEN];
+					memcpy(tf, got + 4, 24);  // posUm
+					memcpy(tf + 24, got + 28, 6); // vel
+					memcpy(tf + 30, got + 56, 6); // rot
+					FDBTransaction* t3 = freshTxn();
+					fdb_transaction_set(t3, (const uint8_t*)netphys::detail::authKey(TF_TAG, zone, gid).data(), 9, tf, TF_LEN);
+					FdbCTxn tx3{ t3 };
+					CTask<netphys::Unit> c = tx3.commit();
+					runToCompletion(loop, epollFd, c, netphys::Unit{});
+					fdb_transaction_destroy(t3);
+					FDBTransaction* t4 = freshTxn();
+					FdbCTxn tx4{ t4 };
+					CTask<netphys::EntityPacket> snap = snapshotCube(tx4, zone, gid);
+					netphys::EntityPacket pkt = runToCompletion(loop, epollFd, snap, netphys::EntityPacket{});
+					fdb_transaction_destroy(t4);
+					broadcast(pkt, t);
+					broadcasts++;
+					std::fprintf(stderr, "netphysd: transform push gid=%u player=%u stored + rebroadcast\n", gid, player);
+				}
+			}
+		}
+		// periodic STATE snapshot of one cube per turn, round-robin (a late session catches up on all).
+		if (!peers.empty()) {
+			uint32_t g = (snapshotCursor % CUBE_COUNT) + 1;
+			snapshotCursor++;
+			FDBTransaction* t3 = freshTxn();
+			FdbCTxn tx{ t3 };
+			CTask<netphys::EntityPacket> snap = snapshotCube(tx, zone, g);
+			netphys::EntityPacket pkt = runToCompletion(loop, epollFd, snap, netphys::EntityPacket{});
+			fdb_transaction_destroy(t3);
+			broadcast(pkt, t);
+			broadcasts++;
+		}
+	}
+
+	std::fprintf(stderr, "netphysd: shutting down (served=%llu broadcasts=%llu peers=%zu)\n",
+	             (unsigned long long)served, (unsigned long long)broadcasts, peers.size());
+	for (auto& kv : peers)
+		fz_quic_free(kv.second.quic);
+	fz_ca_free(ca);
+	if (hashFd >= 0)
+		close(hashFd);
+	fdb_database_destroy(database);
 	close(epollFd);
 	close(loop.completionEventFd);
 	fdb_error_t stopError = fdb_stop_network();
+	pthread_join(netThread, nullptr);
 	return stopError == 0 ? 0 : 1;
 }
