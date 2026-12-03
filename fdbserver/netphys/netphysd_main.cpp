@@ -404,6 +404,21 @@ int16_t getI16LE(const uint8_t* p) {
 	return (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
+CTask<std::optional<netphys::ByteString>> readTransform(FdbCTxn& txn, uint32_t zone, uint32_t gid) {
+	if (!g_positionalKeys) {
+		std::optional<netphys::ByteString> transform = co_await txn.get(netphys::detail::authKey(TF_TAG, zone, gid));
+		co_return transform;
+	}
+	std::optional<netphys::ByteString> codePtr =
+	    co_await txn.get(netphys::detail::authKey(netphys::keys::TF_PTR_TAG, zone, gid));
+	if (!codePtr.has_value()) {
+		co_return std::nullopt;
+	}
+	uint32_t code = netphys::detail::bigEndianU32(*codePtr);
+	std::optional<netphys::ByteString> transform = co_await txn.get(netphys::keys::posAuthKey(TF_TAG, zone, code, gid));
+	co_return transform;
+}
+
 CTask<netphys::EntityPacket> snapshotCube(FdbCTxn& txn, uint32_t zone, uint32_t gid) {
 	netphys::EntityPacket packet;
 	packet.gid = gid;
@@ -414,19 +429,7 @@ CTask<netphys::EntityPacket> snapshotCube(FdbCTxn& txn, uint32_t zone, uint32_t 
 	packet.subIndex = zone;
 	std::optional<netphys::ByteString> owner = co_await txn.get(netphys::detail::authKey(4, zone, gid));
 	std::optional<netphys::ByteString> clock = co_await txn.get(netphys::detail::authKey(5, zone, gid));
-	// The transform row: the plain gid key when positional keys are off, else resolved through the
-	// gid->code index (TF_PTR_TAG) to its positional key. owner/clock stay on the plain decision keys.
-	std::optional<netphys::ByteString> transform;
-	if (g_positionalKeys) {
-		std::optional<netphys::ByteString> codePtr =
-		    co_await txn.get(netphys::detail::authKey(netphys::keys::TF_PTR_TAG, zone, gid));
-		if (codePtr.has_value()) {
-			uint32_t code = netphys::detail::bigEndianU32(*codePtr);
-			transform = co_await txn.get(netphys::keys::posAuthKey(TF_TAG, zone, code, gid));
-		}
-	} else {
-		transform = co_await txn.get(netphys::detail::authKey(TF_TAG, zone, gid));
-	}
+	std::optional<netphys::ByteString> transform = co_await readTransform(txn, zone, gid);
 	uint32_t own = owner.has_value() ? netphys::detail::bigEndianU32(*owner) : 0;
 	packet.classOwner = ((uint32_t)CLASS_PROP << 24) | (own & 0xffffff);
 	packet.hlc = clock.has_value() ? netphys::detail::bigEndianU64(*clock) : 0;
@@ -447,7 +450,7 @@ CTask<netphys::EntityPacket> snapshotCube(FdbCTxn& txn, uint32_t zone, uint32_t 
 CTask<std::vector<netphys::merge::Body>> readIslandBodies(FdbCTxn& txn, uint32_t zone, uint32_t cubeCount) {
 	std::vector<netphys::merge::Body> bodies;
 	for (uint32_t gid = 1; gid <= cubeCount; gid++) {
-		std::optional<netphys::ByteString> transform = co_await txn.get(netphys::detail::authKey(TF_TAG, zone, gid));
+		std::optional<netphys::ByteString> transform = co_await readTransform(txn, zone, gid);
 		if (transform.has_value() && transform->size() >= TF_LEN) {
 			const uint8_t* b = (const uint8_t*)transform->data();
 			netphys::merge::Body body;
