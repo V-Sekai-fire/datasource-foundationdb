@@ -299,6 +299,11 @@ if(WITH_PYTHON AND WITH_C_BINDING)
     add_subdirectory(bindings)
   endif()
 endif()
+# Plan I: the libnetphys layer + the netphysd sealed sidecar. Additive -- fdbserver.cpp is untouched;
+# the gate meets libnetphys only via workloads/CMakeLists.txt. After bindings so fdb_c exists; after
+# contrib/fz so fz_ca/fz_quic exist. libnetphys (static) is in the default build; netphysd is
+# EXCLUDE_FROM_ALL so it never perturbs the fdbserver gate.
+add_subdirectory(fdbserver/netphys)
 if(WITH_DOCUMENTATION)
   add_subdirectory(documentation)
   if(BUILD_JAVA_BINDING AND TARGET CopyJavadoc)

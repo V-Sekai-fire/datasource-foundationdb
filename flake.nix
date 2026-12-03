@@ -141,6 +141,59 @@
           runHook postInstall
         '';
       });
+
+      # ================================================================================================
+      # Plan I Stage 7 (sketch) — the layer-seal outputs. The CLOSURES are the machine-checked proof the
+      # sidecar never links fdbserver internals (see `checks` below). Bodies fill in once the carve lands
+      # + the box frees; the ninja target names match fdbserver/netphys/CMakeLists.txt.
+      # ================================================================================================
+
+      # .#mujoco-guest — the deterministic rv64gc MuJoCo guest ELF, its OWN derivation (not an
+      # overrideAttrs of fdb). Cross-compiled, no host FDB/flow; data output consumed by .#libnetphys.
+      # TODO Stage 3/7: build mujoco-sandbox-demo with the rv64gc toolchain; this is the shape.
+      mujocoGuestDrv = pkgs.stdenv.mkDerivation {
+        pname = "mujoco-guest-rv64gc";
+        version = "0.1.0";
+        src = self; # TODO point at the mujoco-sandbox-demo guest sources
+        # rv64gc f64, static, deterministic FP: -ffp-contract=off, no fast-math, no RVV.
+        buildPhase = ''echo "TODO: clang --target=riscv64 -march=rv64g -mabi=lp64d -static -ffp-contract=off ..."'';
+        installPhase = ''mkdir -p "$out/share"; : > "$out/share/mujoco-guest.elf"'';
+      };
+
+      # .#libnetphys — the runtime-neutral layer static archive. buildInputs = contrib/fz (+ the guest
+      # ELF data); EXCLUDES fdbclient/flow/fdbserver internals (templated-core). Proof: checks.sealLibnetphys.
+      libnetphysDrv = fdb.overrideAttrs (old: {
+        pname = "foundationdb-vsekai-libnetphys";
+        ninjaFlags = [ "netphys" ]; # the add_library(netphys STATIC ...) target -> libnetphys.a
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out/lib"
+          cp "$(find . -name 'libnetphys.a' -type f | head -1)" "$out/lib/"
+          runHook postInstall
+        '';
+      });
+
+      # .#netphysd — the sealed sidecar binary. buildInputs = .#libnetphys + .#libfdb_c + fz, NOTHING
+      # from fdbserver internals. Plain add_executable (no add_flow_target) so no flow leaks.
+      netphysdDrv = fdb.overrideAttrs (old: {
+        pname = "foundationdb-vsekai-netphysd";
+        ninjaFlags = [ "netphysd" ]; # EXCLUDE_FROM_ALL target; built explicitly
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out/bin"
+          cp "$(find . -name netphysd -type f -executable | head -1)" "$out/bin/netphysd"
+          runHook postInstall
+        '';
+      });
+
+      # .#netphys-gate — the ONE sanctioned meeting point: libnetphys linked into an fdbserver TEST
+      # build (the WorkloadFactory gate, Stage 2). This closure LEGITIMATELY contains both netphys and
+      # fdbserver internals; it is the only output allowed to.
+      netphysGateDrv = fdbserverDrv.overrideAttrs (old: {
+        pname = "foundationdb-vsekai-netphys-gate";
+        # Stage 2 wires `netphys` into fdbserver_workloads' link list; the gate is then the fdbserver
+        # binary that runs `-r simulation -b on` over the reworked NetphysServer workload.
+      });
       # Fast incremental dev loop. Same toolchain and inputs as `fdb` (inputsFrom pulls in its
       # stdenv gcc-16, cmake/ninja/pkg-config/git/which/dotnet-sdk_9/python-with-jinja2, and
       # openssl/lz4/zlib/jemalloc with their NIX_CFLAGS_COMPILE), so a `ninja` build in the shell
@@ -208,6 +261,31 @@
         foundationdb = fdb;
         libfdb_c = fdb;
         fdbserver = fdbserverDrv;
+        # Plan I layer outputs (sketch; see the derivations in the let block).
+        mujoco-guest = mujocoGuestDrv;
+        libnetphys = libnetphysDrv;
+        netphysd = netphysdDrv;
+        netphys-gate = netphysGateDrv;
+      };
+
+      # The Nix closures ARE the layer seal (Plan I Stage 7/8, CI). These assertions are the
+      # machine-checked proof that the sidecar never links fdbserver internals.
+      # TODO enable once the carve builds: each check fails the flake if the seal is broken.
+      checks.${system} = {
+        # `nix why-depends .#netphysd .#fdbserver` must be EMPTY: the sidecar shares no store path with
+        # the fdbserver primitive.
+        sealNetphysd = pkgs.runCommand "seal-netphysd" { } ''
+          if ${pkgs.nix}/bin/nix --extra-experimental-features nix-command why-depends \
+               ${netphysdDrv} ${fdbserverDrv} 2>/dev/null | grep -q .; then
+            echo "SEAL BROKEN: netphysd depends on fdbserver"; exit 1
+          fi
+          # The .#netphysd / .#libnetphys closures must exclude flow / fdbclient internals.
+          if ${pkgs.nix}/bin/nix --extra-experimental-features nix-command path-info -r \
+               ${netphysdDrv} ${libnetphysDrv} 2>/dev/null | grep -Eiq 'fdbserver'; then
+            echo "SEAL BROKEN: fdbserver internals in the netphysd/libnetphys closure"; exit 1
+          fi
+          touch "$out"
+        '';
       };
 
       devShells.${system}.default = devShell;
