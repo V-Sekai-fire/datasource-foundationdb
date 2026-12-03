@@ -1,0 +1,245 @@
+/*
+ * NetphysLease.h — Plan I Stage C: the island-lease + epoch fence (the one load-bearing primitive).
+ *
+ * A faithful C++ port of the PROVEN design: hidama `spike/5025-island-lease` (lease.py) + the
+ * epoch/heartbeat `spike/5027-warm-standby` (lease2.py), whose invariants are machine-checked in
+ * `domain/spec/Hidama/IslandLease.lean` (PR #74). DO NOT redesign — the Lean is the oracle, and
+ * `tools/lease_differential.cpp` differential-checks these functions against it on its #guard scenarios.
+ *
+ * The one primitive: a lease `authKey(LEASE_TAG, zone, 0) -> (owner, epoch, expiry)` in FDB. claim /
+ * renew / transfer / commit are single SERIALIZABLE FDB transactions -- FDB's commit IS the agreement
+ * (no Paxos/Raft of our own). The lease is BOTH authority (who may write the island) AND the routing
+ * directory (read it to find an island's owner).
+ *
+ * THE FENCE (split-brain guard): every owner write checks (owner == me AND epoch == my_epoch) in the
+ * SAME serializable txn as the write, so a superseded owner is CAS-rejected -- this IS the Lean
+ * `at_most_one_writer` / `stale_epoch_rejected`. `claim`/`transfer` BUMP the epoch; `renew`/`commit`
+ * KEEP it. The per-tick commit additionally CASes a durable tick (prevTick -> prevTick+1): the
+ * no-double-apply invariant that makes failover bit-identical (`failover_resume`). expiry governs
+ * failover LATENCY only (the TTL), never correctness.
+ *
+ * These are free functions templated over the NetphysTxn concept (seam A), exactly like rebacApply, and
+ * they follow doGuardedCommit's serializable read-check-write discipline: a 1020 (not_committed) is the
+ * terminal observed CONFLICT, 1101 (cancelled) always rethrows, and 1007/1009/1021 replay via onError.
+ * No flow / fdbclient / fdbserver type is named, so the carve stays sealed.
+ */
+#ifndef FDBSERVER_NETPHYS_NETPHYSLEASE_H
+#define FDBSERVER_NETPHYS_NETPHYSLEASE_H
+#pragma once
+
+#include "fdbserver/netphys/INetphysTxn.h"
+#include "fdbserver/netphys/NetphysKeys.h"
+
+#include <coroutine> // the lease txns are co_await-based; this header must not lean on a consumer for it
+#include <cstdint>
+#include <optional>
+#include <utility>
+#include <vector>
+
+namespace netphys {
+
+// The result of a claim attempt. claimed == false means a live owner still holds the island (the
+// expiry has not passed) or the serializable claim lost its race; the epoch/tick are then unset.
+struct ClaimResult {
+	bool claimed = false;
+	uint64_t epoch = 0; // the epoch we now hold (bumped past the previous owner's) -- the fence token
+	uint64_t tick = 0; // the durable committed tick we inherit (claim preserves it -> bit-identical resume)
+};
+
+// The outcome of a fenced per-tick commit.
+enum LeaseCommitOutcome : int {
+	LEASE_COMMITTED = 0, // wrote tick prevTick+1 (+ the staged state) under our held epoch
+	LEASE_FENCED = 1, // we no longer hold (owner/epoch moved) OR the tick was stale: nothing written
+	LEASE_CONFLICT = 2 // 1020: a serializable conflict, terminal (retry the whole tick)
+};
+
+// Read the lease (the routing directory + the claim/renew decision input). nullopt == unleased.
+template <class Txn>
+typename Txn::template Result<std::optional<keys::LeaseRecord>> leaseRead(Txn& p_txn, uint32_t p_zone) {
+	std::optional<ByteString> raw = co_await p_txn.get(keys::authKey(keys::LEASE_TAG, p_zone, 0));
+	if (!raw.has_value()) {
+		co_return std::optional<keys::LeaseRecord>{};
+	}
+	co_return keys::parseLease(*raw);
+}
+
+/*
+ * claim — a takeover. Port of lease2.py `claim_fenced` with 5025's expiry policy: claim iff the island
+ * is free, EXPIRED, or already ours (a live other owner blocks us). The claim BUMPS the epoch (the
+ * fence that will CAS-reject the old owner) and reads back the durable committed tick (claim PRESERVES
+ * it -- the Lean models claim as epoch += 1 with tick untouched). The epoch bump itself is
+ * unconditional once we decide to claim; that is exactly why the Lean split-brain proof covers a
+ * false-positive claim against an alive-but-slow owner.
+ */
+template <class Txn>
+typename Txn::template Result<ClaimResult> leaseClaim(Txn& p_txn,
+                                                      uint32_t p_zone,
+                                                      uint64_t p_me,
+                                                      uint64_t p_nowMs,
+                                                      uint64_t p_ttlMs) {
+	for (;;) {
+		int transient = 0;
+		try {
+			std::optional<ByteString> raw = co_await p_txn.get(keys::authKey(keys::LEASE_TAG, p_zone, 0));
+			std::optional<keys::LeaseRecord> cur = raw.has_value() ? keys::parseLease(*raw) : std::nullopt;
+			if (cur.has_value() && cur->owner != p_me && cur->expiry > p_nowMs) {
+				p_txn.reset();
+				co_return ClaimResult{ false, 0, 0 }; // held by a live owner (expiry is the latency policy)
+			}
+			uint64_t newEpoch = cur.has_value() ? cur->epoch + 1 : 1; // claim BUMPS the epoch
+			std::optional<ByteString> sraw = co_await p_txn.get(keys::authKey(keys::LEASE_STATE_TAG, p_zone, 0));
+			uint64_t tick = sraw.has_value() ? keys::parseU64(*sraw) : 0; // claim PRESERVES the durable tick
+			p_txn.set(keys::authKey(keys::LEASE_TAG, p_zone, 0), keys::leaseValue(p_me, newEpoch, p_nowMs + p_ttlMs));
+			co_await p_txn.commit();
+			p_txn.reset();
+			co_return ClaimResult{ true, newEpoch, tick };
+		} catch (TxnError& error) {
+			if (error.code == TXN_OPERATION_CANCELLED) {
+				throw; // 1101: never swallowed
+			}
+			if (error.code == TXN_NOT_COMMITTED) {
+				p_txn.reset();
+				co_return ClaimResult{ false, 0, 0 }; // 1020: another claimer won the serializable race
+			}
+			transient = error.code;
+		}
+		co_await p_txn.onError(transient);
+	}
+}
+
+// renew — the owner extends its expiry; epoch UNCHANGED; FENCED. false == we were fenced out (another
+// node claimed, bumping the epoch past ours) -> the driver drops the island.
+template <class Txn>
+typename Txn::template Result<bool> leaseRenew(Txn& p_txn,
+                                               uint32_t p_zone,
+                                               uint64_t p_me,
+                                               uint64_t p_epoch,
+                                               uint64_t p_nowMs,
+                                               uint64_t p_ttlMs) {
+	for (;;) {
+		int transient = 0;
+		try {
+			std::optional<ByteString> raw = co_await p_txn.get(keys::authKey(keys::LEASE_TAG, p_zone, 0));
+			std::optional<keys::LeaseRecord> cur = raw.has_value() ? keys::parseLease(*raw) : std::nullopt;
+			if (!cur.has_value() || cur->owner != p_me || cur->epoch != p_epoch) {
+				p_txn.reset();
+				co_return false; // FENCED: (owner == me AND epoch == my_epoch) failed
+			}
+			p_txn.set(keys::authKey(keys::LEASE_TAG, p_zone, 0), keys::leaseValue(p_me, p_epoch, p_nowMs + p_ttlMs));
+			co_await p_txn.commit();
+			p_txn.reset();
+			co_return true;
+		} catch (TxnError& error) {
+			if (error.code == TXN_OPERATION_CANCELLED) {
+				throw;
+			}
+			if (error.code == TXN_NOT_COMMITTED) {
+				p_txn.reset();
+				co_return false;
+			}
+			transient = error.code;
+		}
+		co_await p_txn.onError(transient);
+	}
+}
+
+// transfer — the merge handoff frm -> to in one txn; FENCED on frm's (owner, epoch), BUMPS the epoch so
+// frm is fenced out. Not wired into a merge yet (Stage D); provided as the proven lease primitive.
+template <class Txn>
+typename Txn::template Result<bool> leaseTransfer(Txn& p_txn,
+                                                  uint32_t p_zone,
+                                                  uint64_t p_from,
+                                                  uint64_t p_epoch,
+                                                  uint64_t p_to,
+                                                  uint64_t p_nowMs,
+                                                  uint64_t p_ttlMs) {
+	for (;;) {
+		int transient = 0;
+		try {
+			std::optional<ByteString> raw = co_await p_txn.get(keys::authKey(keys::LEASE_TAG, p_zone, 0));
+			std::optional<keys::LeaseRecord> cur = raw.has_value() ? keys::parseLease(*raw) : std::nullopt;
+			if (!cur.has_value() || cur->owner != p_from || cur->epoch != p_epoch) {
+				p_txn.reset();
+				co_return false;
+			}
+			p_txn.set(keys::authKey(keys::LEASE_TAG, p_zone, 0),
+			          keys::leaseValue(p_to, cur->epoch + 1, p_nowMs + p_ttlMs)); // BUMP the epoch on handoff
+			co_await p_txn.commit();
+			p_txn.reset();
+			co_return true;
+		} catch (TxnError& error) {
+			if (error.code == TXN_OPERATION_CANCELLED) {
+				throw;
+			}
+			if (error.code == TXN_NOT_COMMITTED) {
+				p_txn.reset();
+				co_return false;
+			}
+			transient = error.code;
+		}
+		co_await p_txn.onError(transient);
+	}
+}
+
+/*
+ * commit — the gated per-tick write. In ONE serializable txn: verify we still hold the lease (owner ==
+ * me AND epoch == my_epoch), CAS the durable tick (== prevTick -> prevTick+1), apply the caller's staged
+ * state writes (the island's cube transforms + digest), and renew the expiry. A superseded owner's
+ * commit is rejected having written NOTHING -- this plus the monotone epoch is the split-brain proof.
+ * `p_stateWrites` are the island's state mutations (nullopt value == a clear), applied only inside the
+ * fence, exactly as doGuardedCommit replays its `pending` buffer.
+ */
+template <class Txn>
+typename Txn::template Result<int> leaseCommitTick(
+    Txn& p_txn,
+    uint32_t p_zone,
+    uint64_t p_me,
+    uint64_t p_epoch,
+    uint64_t p_prevTick,
+    uint64_t p_nowMs,
+    uint64_t p_ttlMs,
+    std::vector<std::pair<ByteString, std::optional<ByteString>>> const& p_stateWrites) {
+	for (;;) {
+		int transient = 0;
+		try {
+			std::optional<ByteString> raw = co_await p_txn.get(keys::authKey(keys::LEASE_TAG, p_zone, 0));
+			std::optional<keys::LeaseRecord> cur = raw.has_value() ? keys::parseLease(*raw) : std::nullopt;
+			if (!cur.has_value() || cur->owner != p_me || cur->epoch != p_epoch) {
+				p_txn.reset();
+				co_return LEASE_FENCED; // the fence rejected us: owner/epoch moved on
+			}
+			std::optional<ByteString> sraw = co_await p_txn.get(keys::authKey(keys::LEASE_STATE_TAG, p_zone, 0));
+			uint64_t curTick = sraw.has_value() ? keys::parseU64(*sraw) : 0;
+			if (curTick != p_prevTick) {
+				p_txn.reset();
+				co_return LEASE_FENCED; // stale tick: another writer advanced it (no double-apply)
+			}
+			for (std::pair<ByteString, std::optional<ByteString>> const& staged : p_stateWrites) {
+				if (staged.second.has_value()) {
+					p_txn.set(staged.first, *staged.second);
+				} else {
+					p_txn.clear(staged.first);
+				}
+			}
+			p_txn.set(keys::authKey(keys::LEASE_STATE_TAG, p_zone, 0), keys::valueU64(p_prevTick + 1));
+			p_txn.set(keys::authKey(keys::LEASE_TAG, p_zone, 0), keys::leaseValue(p_me, p_epoch, p_nowMs + p_ttlMs));
+			co_await p_txn.commit();
+			p_txn.reset();
+			co_return LEASE_COMMITTED;
+		} catch (TxnError& error) {
+			if (error.code == TXN_OPERATION_CANCELLED) {
+				throw;
+			}
+			if (error.code == TXN_NOT_COMMITTED) {
+				p_txn.reset();
+				co_return LEASE_CONFLICT; // 1020: terminal, the observed serializable conflict
+			}
+			transient = error.code;
+		}
+		co_await p_txn.onError(transient);
+	}
+}
+
+} // namespace netphys
+
+#endif // FDBSERVER_NETPHYS_NETPHYSLEASE_H
