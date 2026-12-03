@@ -1219,7 +1219,7 @@ struct FlowRV {
 		uint64_t imageEnd = ((memBase + (mem.size() - STACK_BYTES)) + 0xfff) & ~uint64_t(0xfff);
 		brkBase = brkCur = imageEnd;
 		mmapNext = imageEnd + (STACK_BYTES / 2);
-		mmapEnd = memBase + mem.size() - (16 * 1024 * 1024); // leave 16 MiB for the stack
+		mmapEnd = memBase + mem.size() - (uint64_t(16) * 1024 * 1024); // leave 16 MiB for the stack
 		mmapNext = (mmapNext + 0xfff) & ~uint64_t(0xfff);
 		setupStack();
 		while (instrs < p_maxInstrs && !exited) {

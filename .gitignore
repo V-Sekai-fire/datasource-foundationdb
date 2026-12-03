@@ -119,3 +119,6 @@ temp/
 *.aider*
 *.fdq
 .claude/
+
+# The real MuJoCo cube-world guest ELF is 3.6 MiB; rebuild it with mjc_world_guest.build.sh.
+fdbserver/workloads/guests/mjc_world_guest.elf

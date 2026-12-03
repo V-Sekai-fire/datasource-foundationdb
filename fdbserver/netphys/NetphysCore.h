@@ -294,7 +294,7 @@ public:
 	// the one-shot thin-Variant run is the determinism-safe shape the de-risk mandated.)
 	typename Txn::template Result<Unit> tick(Txn& p_txn) {
 		co_await loadAndStepWorld(p_txn);
-		std::optional<uint64_t> digest = digestFromStdout(lastStdout, "NBODY");
+		std::optional<uint64_t> digest = digestFromStdout(lastStdout, "MJC");
 		if (digest.has_value()) {
 			int transient = 0;
 			try {
@@ -330,7 +330,7 @@ public:
 			size_t received = io.udp_poll(&fromIp, &fromPort, buffer, sizeof buffer);
 			if (received == 0)
 				break;
-			std::map<uint64_t, Peer>::iterator peer = peers.find(((uint64_t)fromIp << 16) | fromPort);
+			auto peer = peers.find(((uint64_t)fromIp << 16) | fromPort);
 			if (peer != peers.end() && peer->second.quic)
 				fz_quic_incoming(peer->second.quic, buffer, received, fromIp, fromPort, serverIp, serverPort, p_now);
 		}

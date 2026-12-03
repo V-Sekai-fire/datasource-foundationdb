@@ -1,10 +1,15 @@
-# Plan I - the physics determinism gate for the carved libnetphys COMPUTE layer. Stores the rv64gc guest
-# ELF as a content-addressed asset RELATION, loads it back with a RelEngine ordered-fold query, runs it on
-# the carved FENCE'd FlowRV interpreter inside Sim2 over the gate seam adapters, and asserts the guest
-# digest is (a) the cross-host golden N-body value (seed-independent: the carve preserved the exact f64
-# semantics) and (b) double-run bit-identical (the IIoDriver clock/entropy seam is deterministic). The
-# guest speaks the real MuJoCo glibc syscall ABI, so the carved Linux-syscall bridge is exercised end to
-# end; the real mjb guest swaps in at the identical seam. BUGGIFY-gated: fork-free + double-run identical.
+# Plan I - the physics determinism gate for the carved libnetphys COMPUTE layer. Stores the REAL rv64gc
+# MuJoCo cube-world server ELF (embedded cube+floor+gravity model, 1000 real mj_steps, libm/libc/libstdc++
+# compiled into the guest) as a content-addressed asset RELATION, loads it back with a RelEngine ordered-
+# fold query, runs it on the carved FENCE'd FlowRV interpreter inside Sim2 over the gate seam adapters, and
+# asserts the guest's mjc_digest is (a) the cross-host golden MuJoCo value (seed-independent: the carve
+# preserved the exact f64 semantics) and (b) double-run bit-identical, with an IODIGEST folding the IIoDriver
+# clock/entropy seam (deterministic). The guest speaks the real MuJoCo glibc syscall ABI, so the carved
+# Linux-syscall bridge runs mj_step end to end. BUGGIFY-gated: fork-free + double-run identical.
+#
+# The guest ELF is not committed as a blob (3.6 MiB, .gitignore'd); build it with
+# fdbserver/workloads/guests/mjc_world_guest.build.sh (clang 23.1.1 + the riscv64-mujoco/riscv64-sysroot
+# subtrees of interactor-mujoco-sandbox-demo). sha256 464a2de6db2f699a497c7611bf1e1eadbfbf1a2b74a3ac959ccd1e4ba50d8a98.
 #
 # Run (from the worktree root, so the guestElf path resolves):
 #   build/bin/fdbserver -r simulation -f fdbserver/workloads/NetphysCompute.toml -b on -s <seed>
@@ -13,6 +18,6 @@ testTitle = 'NetphysCompute'
 
     [[test.workload]]
     testName = 'NetphysCompute'
-    guestElf = 'fdbserver/workloads/guests/mjc_canary_guest.elf'
+    guestElf = 'fdbserver/workloads/guests/mjc_world_guest.elf'
     zone = 7777
-    arenaMiB = 16
+    arenaMiB = 256

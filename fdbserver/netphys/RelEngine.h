@@ -306,6 +306,7 @@ typename Txn::template Result<Unit> continueBody(Txn& transaction,
 
 	// Relation literal: build a sub-pattern from the resolved arguments, solve it, bind outputs, continue.
 	std::vector<std::optional<ByteString>> subPattern;
+	subPattern.reserve(literal.arguments.size());
 	for (Term const& argument : literal.arguments)
 		subPattern.push_back(resolveTerm(argument, bindings));
 	std::vector<std::vector<ByteString>> subSolutions;
@@ -352,11 +353,12 @@ struct RelEngine {
 		    transaction, predicate, argumentPattern, raw, &fuelRemaining, releng::DEFAULT_DEPTH);
 		for (std::vector<ByteString> const& candidate : raw) {
 			bool seen = false;
-			for (std::vector<ByteString> const& kept : solutions)
+			for (std::vector<ByteString> const& kept : solutions) {
 				if (kept == candidate) {
 					seen = true;
 					break;
 				}
+			}
 			if (!seen)
 				solutions.push_back(candidate);
 		}

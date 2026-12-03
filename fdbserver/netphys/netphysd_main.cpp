@@ -121,7 +121,7 @@ struct FutureAwaiter {
 
 	std::coroutine_handle<> handleToResume;
 	static void onReady(FDBFuture*, void* p_context) {
-		FutureAwaiter* self = static_cast<FutureAwaiter*>(p_context);
+		auto* self = static_cast<FutureAwaiter*>(p_context);
 		g_loop->ready.push_back(self->handleToResume);
 		uint64_t one = 1;
 		ssize_t written = write(g_loop->completionEventFd, &one, sizeof one);

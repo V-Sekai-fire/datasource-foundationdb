@@ -3,14 +3,16 @@
  *
  * The de-risk spike 5023 proved, standalone, that MuJoCo mj_step runs bit-identically on the FlowRV
  * interpreter core (144.5M instructions, fork-free, double-run bit-identical digest). This gate proves
- * the same property THROUGH the carved layer: it stores the rv64gc guest ELF as a content-addressed
- * asset RELATION in FDB, loads it back with a RelEngine ordered-fold query (guest-as-data), runs it on
- * the carved FlowRV interpreter inside the Sim2/BUGGIFY world over the gate's seam-A/-B adapters, and
- * checks the guest digest is (a) the cross-host golden value (seed-independent -- the carve preserved
- * the exact f64 instruction semantics) and (b) double-run bit-identical (the IIoDriver clock/entropy
- * seam is deterministic). The guest talks the real MuJoCo glibc syscall ABI (write/getrandom/
- * clock_gettime/exit_group), so the carved Linux-syscall bridge is exercised end to end; the real mjb
- * guest swaps in at the identical seam.
+ * the same property THROUGH the carved layer with the REAL guest: it stores the rv64gc MuJoCo cube-world
+ * server ELF (the embedded cube+floor+gravity model, 1000 real mj_steps, libm/libc/libstdc++ compiled
+ * INTO the guest -- no host ecalls for math) as a content-addressed asset RELATION in FDB, loads it back
+ * with a RelEngine ordered-fold query (guest-as-data), runs it on the carved FlowRV interpreter inside
+ * the Sim2/BUGGIFY world over the gate's seam-A/-B adapters, and checks the guest's mjc_digest is (a) the
+ * cross-host golden MuJoCo value (seed-independent -- the carve preserved the exact f64 instruction
+ * semantics) and (b) double-run bit-identical, together with an IODIGEST that folds the IIoDriver
+ * clock/entropy seam (seed-dependent, double-run stable). The guest talks the real MuJoCo glibc syscall
+ * ABI (write/getrandom/clock_gettime/brk/mmap/exit_group), so the carved Linux-syscall bridge is
+ * exercised end to end; the cubes fall under gravity and rest on the floor.
  *
  * Determinism (the Plan I gate): the interpreter is pure arithmetic over a flat arena and the seam-B
  * clock + entropy are injected (a counter + a seeded PRNG), so `fdbserver -r simulation -b on` is
@@ -36,9 +38,10 @@
 
 namespace {
 
-// The cross-host golden N-body digest (de-risk evidence/nbody_determinism.txt: interp == native x86-64
-// == rv64gc). The carved interpreter must reproduce it bit-for-bit, seed-independently.
-const uint64_t NBODY_GOLDEN = 0x5c0ac9fc593e5a9bULL;
+// The cross-host golden MuJoCo digest: the qpos/qvel hash after 1000 real mj_steps of the cube+floor+
+// gravity world (de-risk evidence/mujoco_mjstep.txt: double-run and address-independent on this core).
+// The carved interpreter must reproduce it bit-for-bit, seed-independently.
+const uint64_t MJC_GOLDEN = 0x3d1cb7abfcbe0740ULL;
 
 // ── seam A (gate): a Flow `Transaction` wrapped as the NetphysTxn concept (same shape as NetphysServer
 // FlowTxnAdapter; it names Transaction/Future/Error so it STAYS OUT of libnetphys). ────────────────
@@ -83,10 +86,13 @@ struct FlowTxnAdapter {
 			}
 			co_return out;
 		} catch (Error& error) {
-			if (error.code() == error_code_actor_cancelled) {
-				throw;
-			}
-			throw netphys::TxnError{ error.code() };
+			// Re-raise the Flow Error unchanged (a transient like transaction_too_old from a fold over a
+			// shard the distributor is relocating). getRange feeds only RelEngine's key-ordered read fold,
+			// never the authority commit path, so it need not carry the layer's portable TxnError -- and a
+			// TxnError, being a non-Error exception, is flattened to unknown_error (4000) at the foldChunks
+			// coroutine boundary, which flow/Error.cpp logs as a SevError and fails the sim. The raw Error
+			// keeps its code across the boundary, so the caller's onError retries it cleanly.
+			throw;
 		}
 	}
 
@@ -257,11 +263,11 @@ struct NetphysComputeWorkload : TestWorkload {
 	uint32_t zone;
 	int64_t arenaMiB;
 	bool verified = false;
-	uint64_t nbodyDigest = 0, ioDigestFirst = 0, ioDigestSecond = 0;
+	uint64_t mjcDigest = 0, ioDigestFirst = 0, ioDigestSecond = 0;
 	bool golden = false, doubleRunIdentical = false, worldOk = false;
 
 	NetphysComputeWorkload(WorkloadContext const& wcx) : TestWorkload(wcx) {
-		guestElfPath = getOption(options, "guestElf"_sr, "mjc_canary_guest.elf"_sr).toString();
+		guestElfPath = getOption(options, "guestElf"_sr, "mjc_world_guest.elf"_sr).toString();
 		zone = (uint32_t)getOption(options, "zone"_sr, 7777);
 		arenaMiB = getOption(options, "arenaMiB"_sr, (int64_t)16);
 	}
@@ -271,36 +277,46 @@ struct NetphysComputeWorkload : TestWorkload {
 	void getMetrics(std::vector<PerfMetric>&) override {}
 
 	// Chunk the guest ELF into the content-addressed asset relation ("asset","mujoco-guest",sha,idxBE8)
-	// -> bytes, exactly the keyspace RelEngine::foldChunks folds back in key order (guest-as-data).
+	// -> bytes, exactly the keyspace RelEngine::foldChunks folds back in key order (guest-as-data). The
+	// real MuJoCo guest is ~3.6 MiB, so the chunks are seeded in small batched transactions rather than
+	// one commit: the memory storage engine's single-commit path chokes on a multi-MiB write under
+	// BUGGIFY fault injection on some seeds, and foldChunks reads the relation in key order regardless of
+	// how many transactions wrote it. Each batch retries on its own transient.
 	static Future<Void> seedGuestAsset(Database cx, std::string path, std::string shaHex, std::vector<uint8_t> elf) {
 		const size_t CHUNK = 1024;
-		Transaction tr(cx);
-		for (;;) {
-			// co_await must not appear in a catch handler: capture the error, retry after.
-			Error err;
-			try {
-				size_t chunkIndex = 0;
-				for (size_t offset = 0; offset < elf.size(); offset += CHUNK, chunkIndex++) {
-					size_t count = std::min(CHUNK, elf.size() - offset);
-					std::string indexBE(8, '\0');
-					for (int b = 0; b < 8; b++) {
-						indexBE[b] = (char)(chunkIndex >> (56 - 8 * b));
+		const size_t CHUNKS_PER_TXN = 64; // ~64 KiB a commit -- small enough for the sim's fault injection
+		size_t totalChunks = (elf.size() + CHUNK - 1) / CHUNK;
+		for (size_t batchStart = 0; batchStart < totalChunks; batchStart += CHUNKS_PER_TXN) {
+			size_t batchEnd = std::min(batchStart + CHUNKS_PER_TXN, totalChunks);
+			Transaction tr(cx);
+			for (;;) {
+				// co_await must not appear in a catch handler: capture the error, retry after.
+				Error err;
+				try {
+					for (size_t chunkIndex = batchStart; chunkIndex < batchEnd; chunkIndex++) {
+						size_t offset = chunkIndex * CHUNK;
+						size_t count = std::min(CHUNK, elf.size() - offset);
+						std::string indexBE(8, '\0');
+						for (int b = 0; b < 8; b++) {
+							indexBE[b] = (char)(chunkIndex >> (56 - 8 * b));
+						}
+						netphys::ByteString key = netphys::releng::encodeTuple({ netphys::ByteView("asset"),
+						                                                         netphys::ByteView("mujoco-guest"),
+						                                                         netphys::ByteView(shaHex),
+						                                                         netphys::ByteView(indexBE) });
+						netphys::ByteString value((const char*)&elf[offset], count);
+						tr.set(Key(StringRef((const uint8_t*)key.data(), key.size())),
+						       Value(StringRef((const uint8_t*)value.data(), value.size())));
 					}
-					netphys::ByteString key = netphys::releng::encodeTuple({ netphys::ByteView("asset"),
-					                                                         netphys::ByteView("mujoco-guest"),
-					                                                         netphys::ByteView(shaHex),
-					                                                         netphys::ByteView(indexBE) });
-					netphys::ByteString value((const char*)&elf[offset], count);
-					tr.set(Key(StringRef((const uint8_t*)key.data(), key.size())),
-					       Value(StringRef((const uint8_t*)value.data(), value.size())));
+					co_await tr.commit();
+					break;
+				} catch (Error& e) {
+					err = e;
 				}
-				co_await tr.commit();
-				co_return;
-			} catch (Error& e) {
-				err = e;
+				co_await tr.onError(err);
 			}
-			co_await tr.onError(err);
 		}
+		co_return;
 	}
 
 	// Run the carved COMPUTE layer once: load the guest ELF by a RelEngine fold over the asset relation,
@@ -315,18 +331,26 @@ struct NetphysComputeWorkload : TestWorkload {
 		              200000000ull);
 		Transaction tr(cx);
 		FlowTxnAdapter adapter{ &tr };
+		// The fold read of the multi-MiB asset relation can hit a transient (transaction_too_old /
+		// future_version) while the distributor relocates its shard; onError resets to a fresh read version
+		// and backs off, then the whole load replays (a fresh FlowRV and a fresh fold each attempt, so the
+		// guest step -- which runs only after a successful fold -- never repeats). getRange re-raises the
+		// raw Flow Error, so the transient keeps its code across the foldChunks coroutine boundary instead
+		// of flattening to unknown_error. Deterministic under BUGGIFY: the same seed drives the same
+		// shard-move schedule, so both passes replay alike.
 		for (;;) {
-			// A fold getRange can hit a transient (future_version/too_old); onError backs off and replays.
+			// co_await must not appear in a catch handler: capture the error, call onError after it.
 			Error err;
 			try {
 				co_await core.loadAndStepWorld(adapter);
 				break;
 			} catch (netphys::TxnError& e) {
-				if (e.code == error_code_actor_cancelled) {
+				if (e.code == error_code_actor_cancelled)
 					throw Error::fromCode(error_code_actor_cancelled);
-				}
 				err = Error::fromCode(e.code);
 			} catch (Error& e) {
+				if (e.code() == error_code_actor_cancelled)
+					throw;
 				err = e;
 			}
 			co_await tr.onError(err);
@@ -357,26 +381,26 @@ struct NetphysComputeWorkload : TestWorkload {
 		std::string out1 = co_await runWorld(cx, shaHex, self->arenaMiB, ioSeed);
 		std::string out2 = co_await runWorld(cx, shaHex, self->arenaMiB, ioSeed);
 
-		std::optional<uint64_t> nbody1 = netphys::NetphysCore<FlowTxnAdapter>::digestFromStdout(out1, "NBODY");
-		std::optional<uint64_t> nbody2 = netphys::NetphysCore<FlowTxnAdapter>::digestFromStdout(out2, "NBODY");
+		std::optional<uint64_t> mjc1 = netphys::NetphysCore<FlowTxnAdapter>::digestFromStdout(out1, "MJC");
+		std::optional<uint64_t> mjc2 = netphys::NetphysCore<FlowTxnAdapter>::digestFromStdout(out2, "MJC");
 		std::optional<uint64_t> io1 = netphys::NetphysCore<FlowTxnAdapter>::digestFromStdout(out1, "IODIGEST");
 		std::optional<uint64_t> io2 = netphys::NetphysCore<FlowTxnAdapter>::digestFromStdout(out2, "IODIGEST");
 
-		self->worldOk = nbody1.has_value() && nbody2.has_value() && io1.has_value() && io2.has_value();
+		self->worldOk = mjc1.has_value() && mjc2.has_value() && io1.has_value() && io2.has_value();
 		if (self->worldOk) {
-			self->nbodyDigest = nbody1.value();
+			self->mjcDigest = mjc1.value();
 			self->ioDigestFirst = io1.value();
 			self->ioDigestSecond = io2.value();
-			// The cross-host golden digest (carve preserved the exact f64 semantics; seed-independent).
-			self->golden = nbody1.value() == NBODY_GOLDEN && nbody2.value() == NBODY_GOLDEN;
-			// Double-run bit-identical (both the pure compute AND the IIoDriver clock/entropy seam).
-			self->doubleRunIdentical = nbody1.value() == nbody2.value() && io1.value() == io2.value();
+			// The cross-host golden MuJoCo digest (carve preserved the exact f64 semantics; seed-independent).
+			self->golden = mjc1.value() == MJC_GOLDEN && mjc2.value() == MJC_GOLDEN;
+			// Double-run bit-identical (both the real mj_step compute AND the IIoDriver clock/entropy seam).
+			self->doubleRunIdentical = mjc1.value() == mjc2.value() && io1.value() == io2.value();
 		}
 
 		TraceEvent("NetphysComputeResult")
 		    .detail("GuestSha256", shaHex)
 		    .detail("WorldOk", self->worldOk)
-		    .detail("NBodyDigest", format("%016llx", (unsigned long long)self->nbodyDigest))
+		    .detail("MjcDigest", format("%016llx", (unsigned long long)self->mjcDigest))
 		    .detail("Golden", self->golden)
 		    .detail("IoDigest", format("%016llx", (unsigned long long)self->ioDigestFirst))
 		    .detail("DoubleRunIdentical", self->doubleRunIdentical);
