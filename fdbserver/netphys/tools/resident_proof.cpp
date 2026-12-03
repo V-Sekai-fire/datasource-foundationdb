@@ -125,9 +125,9 @@ static bool scriptOps(const std::string& scn,
 		if (tick == 0) {
 			reset(1, 2);
 		} else if (tick == 30) {
-			double p[7] = { 1.2, 0.0, 3.5, 8.0, 5.0, 3.0, 0 };
+			double p[7] = { 1.2, 3.5, 0.0, 8.0, 3.0, -5.0, 0 }; // GODOT frame: +Y is up -> lob + spin
 			addOp(in, OP_THROW, 1, p);
-		} // lob + spin
+		}
 	} else if (scn == "grab") {
 		maxTicks = 360;
 		if (tick == 0) {
@@ -138,7 +138,7 @@ static bool scriptOps(const std::string& scn,
 			double p[7] = { -0.5 + 0.9 * t, 0.3 * std::sin(6.0 * t), 0.8 + 0.3 * t, 1, 0, 0, 0 };
 			addOp(in, OP_HOLD, 1, p);
 		} else if (tick == 180) {
-			double p[7] = { 5.0, 0.0, 2.0, 0, 6.0, 0, 0 };
+			double p[7] = { 5.0, 2.0, 0.0, 0, 0, -6.0, 0 }; // GODOT frame: fly +X and up (+Y)
 			addOp(in, OP_THROW, 1, p);
 		} // release/throw
 	} else if (scn == "scale") {
@@ -154,7 +154,7 @@ static bool scriptOps(const std::string& scn,
 			reset(150, 3);
 		} else if (tick == 160) {
 			int few[5] = { 20, 55, 75, 95, 130 };
-			double p[7] = { 0.0, 0.0, 3.5, 2.0, 0.0, 0.0, 0 };
+			double p[7] = { 0.0, 3.5, 0.0, 2.0, 0.0, 0.0, 0 }; // GODOT frame: straight up (+Y)
 			for (int k = 0; k < 5; k++)
 				addOp(in, OP_THROW, (uint32_t)few[k], p);
 		}
@@ -253,10 +253,11 @@ static double dist3(const double* a, const double* b) {
 static double faceAlign(const double* q) {
 	double R[9];
 	double w = q[0], x = q[1], y = q[2], z = q[3];
-	R[6] = 2 * (x * z - w * y);
-	R[7] = 2 * (y * z + w * x);
-	R[8] = 1 - 2 * (x * x + y * y);
-	double zc[3] = { std::fabs(R[6]), std::fabs(R[7]), std::fabs(R[8]) };
+	// GODOT frame: "up" is +Y, so a face-down cube has a local axis aligned with world Y -> use the Y row.
+	R[3] = 2 * (x * y + w * z);
+	R[4] = 1 - 2 * (x * x + z * z);
+	R[5] = 2 * (y * z - w * x);
+	double zc[3] = { std::fabs(R[3]), std::fabs(R[4]), std::fabs(R[5]) };
 	double mx = zc[0] > zc[1] ? zc[0] : zc[1];
 	if (zc[2] > mx)
 		mx = zc[2];
@@ -412,8 +413,8 @@ int main(int argc, char** argv) {
 			for (int c = 0; c < 3; c++)
 				if (!std::isfinite(r.cubes[0].pos[c]))
 					fin = false;
-		printf("TOSS/TUMBLE (cube lobbed with spin)\n");
-		printf("  settle: z=%.3f  faceAlign=%.3f -> %s  finite=%s\n", last.pos[2], mx, cls, fin ? "yes" : "NO");
+		printf("TOSS/TUMBLE (cube lobbed with spin; GODOT frame, up = +Y)\n");
+		printf("  settle: y=%.3f  faceAlign=%.3f -> %s  finite=%s\n", last.pos[1], mx, cls, fin ? "yes" : "NO");
 		printf("  RESULT: %s\n", (fin && mx > 0.985) ? "settled FACE-down (no corner-freeze)" : "check");
 		return (fin && mx > 0.985) ? 0 : 1;
 	}

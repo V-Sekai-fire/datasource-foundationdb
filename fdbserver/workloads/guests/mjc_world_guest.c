@@ -316,6 +316,43 @@ static double norm3(const double* v) {
 	return mju_sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
 }
 
+// ---- canonical-frame change of basis at the I/O boundary --------------------------------------------
+// The wire / FDB / STATE feed is GODOT-native (Y-up, right-handed, -Z forward, metres); the sim runs
+// MuJoCo (Z-up, RH) internally. M is the change of basis MuJoCo -> Godot: the proper rotation Rx(-90 deg)
+// that sends +Z -> +Y. det(M) = +1 (both frames right-handed, so a pure rotation, never a reflection), so
+// this is a clean linear map, not ad-hoc axis negation. Positions and world vectors (velocities):
+// p' = M p. Orientations: the matching quaternion similarity q' = qM (x) q (x) qM^-1. The inverse
+// (Godot -> MuJoCo, for input ops) is M^T (M is orthonormal). The round-trip M M^T = I is proven as a
+// Lean #guard in spec/Hidama/EntityPacket.lean.
+static const double M_MJC_TO_GODOT[9] = { 1, 0, 0, 0, 0, 1, 0, -1, 0 }; // row-major Rx(-90 deg)
+static const double QM[4] = { 0.70710678118654752440, -0.70710678118654752440, 0, 0 }; // qM {w,x,y,z}
+static const double QM_INV[4] = { 0.70710678118654752440, 0.70710678118654752440, 0, 0 };
+static void mat3Vec(const double* m, const double* v, double* o) {
+	o[0] = m[0] * v[0] + m[1] * v[1] + m[2] * v[2];
+	o[1] = m[3] * v[0] + m[4] * v[1] + m[5] * v[2];
+	o[2] = m[6] * v[0] + m[7] * v[1] + m[8] * v[2];
+}
+static void mat3TVec(const double* m, const double* v, double* o) { // M^T v
+	o[0] = m[0] * v[0] + m[3] * v[1] + m[6] * v[2];
+	o[1] = m[1] * v[0] + m[4] * v[1] + m[7] * v[2];
+	o[2] = m[2] * v[0] + m[5] * v[1] + m[8] * v[2];
+}
+static void quatSim(const double* ql, const double* q, const double* qr, double* o) {
+	double t[4];
+	mju_mulQuat(t, ql, q);
+	mju_mulQuat(o, t, qr);
+}
+static void poseMjcToGodot(const double* pos, const double* quat, double* posG, double* quatG) {
+	mat3Vec(M_MJC_TO_GODOT, pos, posG);
+	quatSim(QM, quat, QM_INV, quatG);
+}
+static void vecGodotToMjc(const double* v, double* o) {
+	mat3TVec(M_MJC_TO_GODOT, v, o);
+}
+static void quatGodotToMjc(const double* quat, double* o) {
+	quatSim(QM_INV, quat, QM, o);
+}
+
 // The deterministic sleeping + islanding pass, run every tick BEFORE mj_step. Returns the awake count.
 static int sleepIslandPass(const unsigned char* inOps, int nops) {
 	const double half = 0.1 + WAKE_MARGIN; // box half-extent + wake margin
@@ -446,20 +483,17 @@ static void applyOps(const unsigned char* in, int nops) {
 		if (gid < 1 || (int)gid > g_ncube)
 			continue;
 		int i = (int)gid - 1;
+		// incoming grab/throw targets are GODOT-frame; convert to MuJoCo (M^T) before touching mjData.
 		switch (code) {
 		case OP_HOLD:
 			g_held[i] = 1;
-			memcpy(g_handPos + (size_t)i * 3, pr, 3 * sizeof(double));
-			memcpy(g_handQuat + (size_t)i * 4, pr + 3, 4 * sizeof(double));
+			vecGodotToMjc(pr, g_handPos + (size_t)i * 3);
+			quatGodotToMjc(pr + 3, g_handQuat + (size_t)i * 4);
 			break;
 		case OP_THROW: {
 			double* v = qv(i);
-			v[0] = pr[0];
-			v[1] = pr[1];
-			v[2] = pr[2];
-			v[3] = pr[3];
-			v[4] = pr[4];
-			v[5] = pr[5];
+			vecGodotToMjc(pr, v); // linear velocity (world vector)
+			vecGodotToMjc(pr + 3, v + 3); // angular velocity (pure rotation -> same transform, both RH)
 			break;
 		}
 		default:
@@ -491,13 +525,16 @@ static void emitPoses(unsigned char* out, u32 tick, int nactive, u64 stepCount) 
 	for (int i = 0; i < g_ncube; i++) {
 		unsigned char* r = out + OUT_HEADER + (size_t)i * POSE_BYTES;
 		double* pos = qp(i);
-		putF64(r + 0, pos[0]);
-		putF64(r + 8, pos[1]);
-		putF64(r + 16, pos[2]);
-		putF64(r + 24, pos[3]);
-		putF64(r + 32, pos[4]);
-		putF64(r + 40, pos[5]);
-		putF64(r + 48, pos[6]);
+		// convert the MuJoCo-frame pose to the GODOT-frame wire pose (p' = M p, q' = qM (x) q (x) qM^-1).
+		double posG[3], quatG[4];
+		poseMjcToGodot(pos, pos + 3, posG, quatG);
+		putF64(r + 0, posG[0]);
+		putF64(r + 8, posG[1]);
+		putF64(r + 16, posG[2]);
+		putF64(r + 24, quatG[0]);
+		putF64(r + 32, quatG[1]);
+		putF64(r + 40, quatG[2]);
+		putF64(r + 48, quatG[3]);
 		putU32(r + 56, (u32)(i + 1));
 		putU32(r + 60, (u32)(g_asleep[i] ? 1u : 0u) | ((u32)(g_forcedDbg[i] ? 1u : 0u) << 1) | ((u32)g_repDbg[i] << 8));
 	}
