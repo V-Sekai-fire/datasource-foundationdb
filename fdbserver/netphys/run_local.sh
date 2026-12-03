@@ -19,6 +19,9 @@ FDB_PORT="${FDB_PORT:-4801}"
 GUEST_ELF="${GUEST_ELF:-/mnt/fire/5-repository/netphys-guests/mjc_world_guest.elf}"
 MTLS="${MTLS:-1}"
 BAO="${BAO:-1}"
+# ZONES: comma-separated island zones this node hosts (Stage B). Default single zone 7777 == the prior
+# single-world bring-up. Set e.g. ZONES=7777,7778 for the >=2-island demo; the seeder seeds each zone.
+ZONES="${ZONES:-7777}"
 mkdir -p "$DATA_DIR/data" "$DATA_DIR/logs" "$DATA_DIR/certs"
 chmod 700 "$DATA_DIR/certs"
 CLUSTER="$DATA_DIR/fdb.cluster"
@@ -50,7 +53,7 @@ chmod 600 "$DATA_DIR/certs/ca-seed.b64"
 SHA=$(sha256sum "$GUEST_ELF" | cut -d' ' -f1)
 # the seeder is an in-tree target (fdbserver/netphys/CMakeLists.txt); build it on demand.
 [ -x "$BUILD/bin/seed" ] || ninja -C "$BUILD" seed
-LD_LIBRARY_PATH="$BUILD/lib" "$BUILD/bin/seed" "$CLUSTER" "$GUEST_ELF" || {
+SEED_ZONES="$ZONES" LD_LIBRARY_PATH="$BUILD/lib" "$BUILD/bin/seed" "$CLUSTER" "$GUEST_ELF" || {
   echo "seed failed: build it with 'ninja -C $BUILD seed' in the dev shell"; }
 
 # 4. netphysd: immutable binary; everything injected via env/mount. Loads+steps the real MuJoCo world
@@ -59,6 +62,6 @@ NETPHYSD_CLUSTER_FILE="$CLUSTER" \
 NETPHYSD_GUEST_SHA="$SHA" \
 NETPHYSD_CERT_DIR="$DATA_DIR/certs" \
 NETPHYSD_CA_SEED_FILE="$DATA_DIR/certs/ca-seed.b64" \
-NETPHYSD_ZONE=7777 NETPHYSD_PORT=7443 NETPHYSD_HASH_PORT=7444 NETPHYSD_MTLS="$MTLS" \
+NETPHYSD_ZONES="$ZONES" NETPHYSD_PORT=7443 NETPHYSD_HASH_PORT=7444 NETPHYSD_MTLS="$MTLS" \
 LD_LIBRARY_PATH="$BUILD/lib" \
 exec "$BUILD/bin/netphysd"

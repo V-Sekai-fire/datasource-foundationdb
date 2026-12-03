@@ -68,7 +68,16 @@ struct WorldOp {
 	uint32_t gid = 0; // 1-based cube id; ignored for RESET
 	double p[7] = { 0, 0, 0, 0, 0, 0, 0 };
 };
-// One cube's pose read back from the guest after a step. flags bit0 == asleep (frozen this tick).
+// One cube's pose read back from the guest after a step.
+// `flags` is the island-membership wire contract (mjc_world_guest.c packs it at CubePose offset 60):
+//   bit0      == asleep  (frozen/pinned this tick)
+//   bit1      == forced-awake this tick
+//   bits 8..  == the deterministic union-find island REPRESENTATIVE (min body index of the cube's
+//                AABB-overlap connected component). `flags >> 8` is the sub-island id.
+// The representative is a contract, NOT a diagnostic: the host groups cubes into sub-islands by it each
+// tick (netphysd Island::repMembers) to drive which bodies belong to which island, so the guest must not
+// change the packing without the host. The guest keeps its OWN union-find (not mjENBL_ISLAND) for bit-
+// identity; see mjc_world_guest.c. netphysd uses bit0 to prune asleep writes and bits 8+ for membership.
 struct CubePose {
 	double pos[3] = { 0, 0, 0 };
 	double quat[4] = { 1, 0, 0, 0 };

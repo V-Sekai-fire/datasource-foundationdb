@@ -392,6 +392,11 @@ int16_t getI16LE(const uint8_t* p) {
 CTask<netphys::EntityPacket> snapshotCube(FdbCTxn& txn, uint32_t zone, uint32_t gid) {
 	netphys::EntityPacket packet;
 	packet.gid = gid;
+	// Stage B: the union STATE feed carries every island's cubes to every client, so the packet names its
+	// island (zone) in subIndex (u32@52, previously unused). gids repeat across islands; (subIndex, gid)
+	// is the global key a client dedupes on. A single-island world sets subIndex to its one zone, so a
+	// client that ignores the field still behaves exactly as before.
+	packet.subIndex = zone;
 	std::optional<netphys::ByteString> owner = co_await txn.get(netphys::detail::authKey(4, zone, gid));
 	std::optional<netphys::ByteString> clock = co_await txn.get(netphys::detail::authKey(5, zone, gid));
 	std::optional<netphys::ByteString> transform = co_await txn.get(netphys::detail::authKey(TF_TAG, zone, gid));
@@ -565,6 +570,48 @@ bool mintLeaves(fz_ca* ca, int64_t now, int64_t seconds, const std::string& cert
 	return true;
 }
 
+// ---- one authoritative island: a resident MuJoCo world on its own zone -----------------------------
+// Stage B generalizes netphysd from a single world to N independent islands on one node. Each Island
+// bundles its own NetphysCore (one guest VM, one 64 Hz sim) with the resident per-tick state that used
+// to live as loop locals. Islands are keyed by zone: a distinct zone is a distinct keyspace partition
+// (authKey(tag, zone, gid)), a distinct world, and -- Stage C -- a distinct lease. One libfdb_c
+// connection and one epoll loop serve every island; the sim-tick loop body steps each island in turn.
+struct HeldHand {
+	uint32_t player = 0;
+	double pos[3] = { 0, 0, 0 };
+	double quat[4] = { 1, 0, 0, 0 };
+	double prevPos[3] = { 0, 0, 0 };
+	bool havePrev = false;
+};
+
+struct Island {
+	Island(netphys::IIoDriver& p_io, uint32_t p_zone, uint32_t p_cubeCount)
+	  : core(p_io), zone(p_zone), cubeCount(p_cubeCount) {}
+
+	netphys::NetphysCore<FdbCTxn> core;
+	uint32_t zone = 0;
+	uint32_t cubeCount = 16;
+
+	// Resident per-tick state, lifted verbatim from the single-world loop locals. Committed authority
+	// inputs accumulate in pendingOps between ticks (in commit order); held tracks each grabbed cube's
+	// latest hand pose (for throw-velocity estimation); poses is the last read-back pose set.
+	std::vector<netphys::WorldOp> pendingOps;
+	std::map<uint32_t, HeldHand> held; // gid -> the holder's latest hand pose
+	std::vector<netphys::CubePose> poses;
+	uint64_t lastSimTickUs = 0;
+	uint64_t simTicks = 0;
+	bool forceBroadcast = false; // a late joiner needs one FULL STATE snapshot (all cubes, asleep included)
+	int loggedAwake = -1; // last awake count we logged (prod logs only on CHANGE, never per tick)
+	bool worldUp = false;
+
+	// Stage B: the per-tick decode of the guest's union-find island membership. CubePose.flags packs
+	// asleep(bit0) | forcedDbg(bit1) | (representative << 8), so flags >> 8 is the deterministic
+	// connected-component representative (min body index). This map (rep -> the gids in that component)
+	// is rebuilt each tick from the wire; it is a documented contract (NetphysCore.h), not a diagnostic,
+	// and drives which bodies belong to which sub-island -- the input Stage C/D lease + merge logic reads.
+	std::map<uint32_t, std::vector<uint32_t>> repMembers;
+};
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -573,6 +620,28 @@ int main(int argc, char** argv) {
 	std::string clusterFile = envOr("NETPHYSD_CLUSTER_FILE", "");
 	uint16_t port = (uint16_t)atoi(envOr("NETPHYSD_PORT", "7443").c_str());
 	uint32_t zone = (uint32_t)strtoul(envOr("NETPHYSD_ZONE", "7777").c_str(), nullptr, 10);
+	// Stage B: the set of islands this node hosts, one zone each. NETPHYSD_ZONES is a comma-separated list
+	// (e.g. "7777,7778"); unset falls back to the single NETPHYSD_ZONE, so a one-island world is byte-for-
+	// byte the prior behavior. Duplicate/zero entries are dropped; order does not matter (islands step
+	// independently). NETPHYSD_CUBE_COUNT is the per-island cube count (one value applied to every island).
+	std::vector<uint32_t> zones;
+	{
+		std::string list = envOr("NETPHYSD_ZONES", "");
+		for (size_t pos = 0; pos < list.size();) {
+			size_t comma = list.find(',', pos);
+			std::string token = list.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+			uint32_t parsed = (uint32_t)strtoul(token.c_str(), nullptr, 10);
+			bool seen = false;
+			for (uint32_t existing : zones)
+				seen = seen || existing == parsed;
+			if (parsed != 0 && !seen)
+				zones.push_back(parsed);
+			pos = comma == std::string::npos ? list.size() : comma + 1;
+		}
+		if (zones.empty())
+			zones.push_back(zone);
+	}
+	const uint32_t cubeCount = (uint32_t)strtoul(envOr("NETPHYSD_CUBE_COUNT", "16").c_str(), nullptr, 10);
 	std::string guestSha = envOr("NETPHYSD_GUEST_SHA", "");
 	std::string certDir = envOr("NETPHYSD_CERT_DIR", "/tmp"); // mounted, hot-reloadable
 	std::string seedFile = envOr("NETPHYSD_CA_SEED_FILE", ""); // Bao-sourced CA signing seed (base64)
@@ -730,24 +799,33 @@ int main(int argc, char** argv) {
 	//    FlowRV interpreter: the guest holds mjModel+mjData across ticks and is driven per tick by the
 	//    committed authority inputs (step 6). This REPLACES the old one-shot batch step -- the world is now
 	//    real interactive physics (thrown cubes COLLIDE), not an authority-transform overwrite.
-	netphys::NetphysCore<FdbCTxn> core(ioDriver);
-	core.setWorldZone(zone);
-	core.setGuest(netphys::ByteView("mujoco-guest"),
-	              netphys::ByteView(guestSha.data(), guestSha.size()),
-	              (uint64_t)256 * 1024 * 1024,
-	              (uint64_t)8e9);
-	bool worldUp = false;
-	{
+	// Stage B: one resident MuJoCo world per island (keyed by zone), each on its own NetphysCore. They
+	// share the single libfdb_c connection and the one epoll loop; each loads the SAME content-addressed
+	// guest ELF from the SAME deterministic initial state, so a fresh island is bit-identical to any
+	// other until the clients' committed authority inputs diverge them. A single-zone list builds exactly
+	// one island, reproducing the prior single-world bring-up.
+	std::map<uint32_t, Island> islands;
+	for (uint32_t z : zones) {
+		auto entry = islands.try_emplace(z, ioDriver, z, cubeCount);
+		Island& island = entry.first->second;
+		island.core.setWorldZone(z);
+		island.core.setGuest(netphys::ByteView("mujoco-guest"),
+		                     netphys::ByteView(guestSha.data(), guestSha.size()),
+		                     (uint64_t)256 * 1024 * 1024,
+		                     (uint64_t)8e9);
 		FDBTransaction* t = freshTxn();
 		FdbCTxn txn{ t };
-		CTask<bool> begin = core.beginResidentWorld(txn);
-		worldUp = runToCompletion(loop, epollFd, begin, false);
+		CTask<bool> begin = island.core.beginResidentWorld(txn);
+		island.worldUp = runToCompletion(loop, epollFd, begin, false);
 		fdb_transaction_destroy(t);
+		island.lastSimTickUs = ioDriver.now_us() - netphys::TICK_PERIOD_US; // fire the first sim tick promptly
+		std::fprintf(stderr,
+		             "netphysd: island zone=%u resident MuJoCo world %s (cubes=%u, guest sha prefix %.12s)\n",
+		             z,
+		             island.worldUp ? "UP -- stepping per committed-op tick" : "FAILED to load",
+		             island.cubeCount,
+		             guestSha.c_str());
 	}
-	std::fprintf(stderr,
-	             "netphysd: resident MuJoCo world %s (guest sha prefix %.12s)\n",
-	             worldUp ? "UP -- stepping per committed-op tick" : "FAILED to load",
-	             guestSha.c_str());
 
 	// 6. the server epoll loop: one fz_quic server engine per browser peer (demuxed by source address).
 	struct ServerPeer {
@@ -779,25 +857,13 @@ int main(int argc, char** argv) {
 	};
 
 	// ---- resident-world per-tick state -------------------------------------------------------------
-	// Committed authority inputs accumulate here between sim ticks (in the order they commit); each 64 Hz
-	// tick they are handed to the guest IN FDB COMMIT ORDER, the guest steps the whole world once with
-	// contacts, and the resulting 16 poses are written back to the transforms + broadcast on the STATE
-	// feed. The authority (rebacApply, below) is UNCHANGED -- a grab/throw/release only turns into a world
-	// op AFTER it commits, so the single-writer authority still gates every input.
-	std::vector<netphys::WorldOp> pendingOps;
-	struct HeldHand {
-		uint32_t player = 0;
-		double pos[3] = { 0, 0, 0 };
-		double quat[4] = { 1, 0, 0, 0 };
-		double prevPos[3] = { 0, 0, 0 };
-		bool havePrev = false;
-	};
-	std::map<uint32_t, HeldHand> held; // gid -> the holder's latest hand pose (for throw-velocity estim.)
-	std::vector<netphys::CubePose> poses;
-	uint64_t lastSimTickUs = 0;
-	uint64_t simTicks = 0;
-	bool forceBroadcast = false; // a late joiner needs one FULL STATE snapshot (all cubes, asleep included)
-	int loggedAwake = -1; // last awake count we logged (prod logs only on CHANGE, never per tick)
+	// Per-island now (see the Island struct): committed authority inputs accumulate in island.pendingOps
+	// between sim ticks (in the order they commit); each 64 Hz tick they are handed to that island's guest
+	// IN FDB COMMIT ORDER, the guest steps its world once with contacts, and the resulting poses are
+	// written back to the transforms + broadcast on the STATE feed. The authority (rebacApply, below) is
+	// UNCHANGED -- a grab/throw/release only turns into a world op AFTER it commits, so the single-writer
+	// authority still gates every input -- and it is already zone-parameterized, so it routes per island
+	// by the datagram's zone with no change. encodeTransform is shared (pure, island-independent).
 	auto encodeTransform = [](const netphys::CubePose& pose, uint8_t tf[TF_LEN]) {
 		std::memset(tf, 0, TF_LEN);
 		for (int a = 0; a < 3; a++) {
@@ -814,15 +880,13 @@ int main(int argc, char** argv) {
 	};
 
 	std::fprintf(stderr,
-	             "netphysd: serving WebTransport on udp 127.0.0.1:%u  zone=%u  (fd %d)\n",
+	             "netphysd: serving WebTransport on udp 127.0.0.1:%u  islands=%zu  (fd %d)\n",
 	             (unsigned)port,
-	             zone,
+	             islands.size(),
 	             ioDriver.fd());
 	int64_t deadline = runSeconds > 0 ? now + runSeconds : 0;
 	uint8_t packet[2048];
 	uint64_t served = 0, broadcasts = 0;
-	const uint32_t CUBE_COUNT = 16;
-	lastSimTickUs = ioDriver.now_us() - netphys::TICK_PERIOD_US; // fire the first sim tick promptly
 	while (!g_stop && (deadline == 0 || (int64_t)time(nullptr) < deadline)) {
 		struct epoll_event events[8];
 		// Event-driven sleep: block until the next real event -- the next 64 Hz sim tick, or a peer's
@@ -830,8 +894,17 @@ int main(int argc, char** argv) {
 		// the next tick (~0% CPU) rather than busy-waiting. PROD ONLY: the sim gate drives its own loop off
 		// the injected clock, so determinism is untouched.
 		uint64_t nowUs = ioDriver.now_us();
-		uint64_t nextTickUs = lastSimTickUs + netphys::TICK_PERIOD_US;
-		uint64_t waitUs = nextTickUs > nowUs ? nextTickUs - nowUs : 0;
+		// The loop wakes for the EARLIEST island's next tick (min over islands of lastSimTickUs + period),
+		// capped at one period so an idle node still wakes each tick to service rotation/signals.
+		uint64_t waitUs = netphys::TICK_PERIOD_US;
+		for (std::pair<const uint32_t, Island>& entry : islands) {
+			if (!entry.second.worldUp)
+				continue;
+			uint64_t nextTickUs = entry.second.lastSimTickUs + netphys::TICK_PERIOD_US;
+			uint64_t islandWait = nextTickUs > nowUs ? nextTickUs - nowUs : 0;
+			if (islandWait < waitUs)
+				waitUs = islandWait;
+		}
 		for (auto& kv : peers) {
 			uint64_t wake = fz_quic_next_wake(kv.second.quic, nowUs);
 			if (wake > nowUs && wake - nowUs < waitUs)
@@ -928,7 +1001,8 @@ int main(int argc, char** argv) {
 					continue;
 				fz_quic_set_require_client_cert(sp.quic, requireClientCert); // 0 => browsers (no client cert) OK
 				it = peers.emplace(key, sp).first;
-				forceBroadcast = true; // send this late joiner the current world even if it is quiescent
+				for (std::pair<const uint32_t, Island>& island : islands)
+					island.second.forceBroadcast = true; // send this late joiner every island, even if quiescent
 				std::fprintf(stderr,
 				             "netphysd: new peer %u.%u.%u.%u:%u\n",
 				             (fromIp >> 24) & 255,
@@ -956,12 +1030,20 @@ int main(int argc, char** argv) {
 				uint32_t rgid = ((uint32_t)got[5] << 24) | ((uint32_t)got[6] << 16) | ((uint32_t)got[7] << 8) | got[8];
 				uint32_t rplayer =
 				    ((uint32_t)got[9] << 24) | ((uint32_t)got[10] << 16) | ((uint32_t)got[11] << 8) | got[12];
+				// The datagram's zone selects the island (routing is Stage F; here we simply ignore a request
+				// for a zone this node does not host). rebacApply is already zone-parameterized, so it writes
+				// the right keyspace partition; the sim-side bookkeeping (held/poses/pendingOps) lives on the
+				// island and is routed by this lookup.
+				auto islandIt = islands.find(rzone);
+				if (islandIt == islands.end())
+					continue;
+				Island& island = islandIt->second;
 				int outcome;
 				if (rawAction == 4) {
 					// RESET (a netphysd-level opcode above the carved wire): clear holds/owner/clock + the
 					// pushed transform on every cube, so both sessions see the world re-init.
 					FDBTransaction* t2 = freshTxn();
-					for (uint32_t g = 1; g <= CUBE_COUNT; g++) {
+					for (uint32_t g = 1; g <= island.cubeCount; g++) {
 						fdb_transaction_clear(t2, (const uint8_t*)netphys::detail::authKey(9, rzone, g).data(), 9);
 						fdb_transaction_clear(t2, (const uint8_t*)netphys::detail::authKey(4, rzone, g).data(), 9);
 						fdb_transaction_clear(t2, (const uint8_t*)netphys::detail::authKey(5, rzone, g).data(), 9);
@@ -991,34 +1073,34 @@ int main(int argc, char** argv) {
 					switch (rawAction) {
 					case 4: // RESET
 						worldOp.opcode = netphys::WORLD_RESET;
-						worldOp.p[0] = CUBE_COUNT;
+						worldOp.p[0] = island.cubeCount;
 						worldOp.p[1] = 0;
-						held.clear();
-						pendingOps.push_back(worldOp);
+						island.held.clear();
+						island.pendingOps.push_back(worldOp);
 						break;
 					case 0: // GRAB
 					case 1: { // TAKE: begin velocity-limited hand tracking from the cube's current pose
 						HeldHand hand;
 						hand.player = rplayer;
-						if (rgid >= 1 && rgid <= poses.size()) {
+						if (rgid >= 1 && rgid <= island.poses.size()) {
 							for (int a = 0; a < 3; a++)
-								hand.pos[a] = hand.prevPos[a] = poses[rgid - 1].pos[a];
+								hand.pos[a] = hand.prevPos[a] = island.poses[rgid - 1].pos[a];
 							for (int a = 0; a < 4; a++)
-								hand.quat[a] = poses[rgid - 1].quat[a];
+								hand.quat[a] = island.poses[rgid - 1].quat[a];
 						}
-						held[rgid] = hand;
+						island.held[rgid] = hand;
 						break;
 					}
 					case 3: { // RELEASE: impart the throw velocity from the holder's recent hand motion
-						auto it = held.find(rgid);
+						auto it = island.held.find(rgid);
 						worldOp.opcode = netphys::WORLD_THROW;
-						if (it != held.end() && it->second.havePrev) {
+						if (it != island.held.end() && it->second.havePrev) {
 							for (int a = 0; a < 3; a++)
 								worldOp.p[a] =
 								    (it->second.pos[a] - it->second.prevPos[a]) / (netphys::TICK_PERIOD_US / 1e6);
 						}
-						pendingOps.push_back(worldOp);
-						held.erase(rgid);
+						island.pendingOps.push_back(worldOp);
+						island.held.erase(rgid);
 						break;
 					}
 					default:
@@ -1045,13 +1127,24 @@ int main(int argc, char** argv) {
 				netphys::EntityPacket push;
 				if (!netphys::decodeEntityPacket(got, push))
 					continue;
+				// The client echoes the island zone back in subIndex (we stamped it on the STATE feed). A
+				// single-island node also accepts subIndex 0 (a client that never saw the field) by falling
+				// back to its one island, so a one-world deploy is unchanged.
+				auto islandIt = islands.find(push.subIndex);
+				if (islandIt == islands.end()) {
+					if (islands.size() == 1)
+						islandIt = islands.begin();
+					else
+						continue;
+				}
+				Island& island = islandIt->second;
 				uint32_t gid = push.gid;
-				if (gid < 1 || gid > CUBE_COUNT)
+				if (gid < 1 || gid > island.cubeCount)
 					continue; // bounds-check the wire gid: a malformed push must never reach the sim
 				uint32_t player = push.classOwner & 0xffffff;
 				FDBTransaction* t2 = freshTxn();
 				FdbCTxn tx{ t2 };
-				CTask<int> op = netphys::rebacApply(tx, zone, gid, player, (int)netphys::ACTION_STATE);
+				CTask<int> op = netphys::rebacApply(tx, island.zone, gid, player, (int)netphys::ACTION_STATE);
 				int outcome = runToCompletion(loop, epollFd, op, (int)netphys::OUT_ERR);
 				fdb_transaction_destroy(t2);
 				if (outcome == netphys::OUT_COMMITTED) {
@@ -1064,9 +1157,9 @@ int main(int argc, char** argv) {
 						targetPos[a] = (double)push.posUm[a] / 1e6;
 					double quat[4];
 					netphys::decodeRotSwingTwist(push.rot, quat);
-					auto it = held.find(gid);
-					if (it == held.end())
-						it = held.emplace(gid, HeldHand{ player, {}, {}, {}, false }).first;
+					auto it = island.held.find(gid);
+					if (it == island.held.end())
+						it = island.held.emplace(gid, HeldHand{ player, {}, {}, {}, false }).first;
 					for (int a = 0; a < 3; a++) {
 						it->second.prevPos[a] = it->second.pos[a];
 						it->second.pos[a] = targetPos[a];
@@ -1088,15 +1181,24 @@ int main(int argc, char** argv) {
 		// all-islands-asleep shortcut. Only cubes AWAKE this tick had their pose change, so only their
 		// transforms are written + broadcast (asleep cubes keep the transform written when they last moved);
 		// that write/broadcast pruning is per-cube, the same island granularity.
-		if (worldUp && t - lastSimTickUs >= netphys::TICK_PERIOD_US) {
-			lastSimTickUs = t;
+		// THE RESIDENT SIM TICK (64 Hz), now PER ISLAND: step every island whose tick is due this loop turn.
+		// Each island is an independent world (its own guest VM + its own keyspace partition by zone), so a
+		// tick on one neither blocks nor perturbs another -- that is the Stage-B parallelism on one node.
+		// Each island's step is deterministic, so a double-run of the same island yields a bit-identical
+		// per-tick digest sequence (the determinism bar). The STATE feed carries every island's cubes to
+		// every peer (the consistent union), each packet stamped with its island zone in subIndex.
+		for (std::pair<const uint32_t, Island>& islandEntry : islands) {
+			Island& island = islandEntry.second;
+			if (!(island.worldUp && t - island.lastSimTickUs >= netphys::TICK_PERIOD_US))
+				continue;
+			island.lastSimTickUs = t;
 			// Re-emit a HOLD op for every currently-held cube from its stored target, so a grabbed cube is
 			// driven to the drag position EVERY tick (not only on push ticks). These go FIRST; the committed
 			// grab/throw/release/reset ops follow in commit order (a RELEASE already erased its cube from
 			// `held`, so a throw is never overwritten by a stale hold).
 			std::vector<netphys::WorldOp> tickOps;
-			tickOps.reserve(held.size() + pendingOps.size());
-			for (std::pair<const uint32_t, HeldHand>& entry : held) {
+			tickOps.reserve(island.held.size() + island.pendingOps.size());
+			for (std::pair<const uint32_t, HeldHand>& entry : island.held) {
 				netphys::WorldOp holdOp;
 				holdOp.opcode = netphys::WORLD_HOLD;
 				holdOp.gid = entry.first;
@@ -1106,27 +1208,38 @@ int main(int argc, char** argv) {
 					holdOp.p[3 + a] = entry.second.quat[a];
 				tickOps.push_back(holdOp);
 			}
-			for (netphys::WorldOp const& committed : pendingOps)
+			for (netphys::WorldOp const& committed : island.pendingOps)
 				tickOps.push_back(committed);
 			uint64_t digest = 0;
-			int awake = core.stepWorldTick(tickOps, poses, digest);
-			pendingOps.clear();
+			int awake = island.core.stepWorldTick(tickOps, island.poses, digest);
+			island.pendingOps.clear();
 			if (awake < 0) {
-				std::fprintf(stderr, "netphysd: resident world FAULTED/exited -- stopping sim\n");
-				worldUp = false;
+				std::fprintf(
+				    stderr, "netphysd: island zone=%u resident world FAULTED/exited -- stopping\n", island.zone);
+				island.worldUp = false;
 			} else {
-				simTicks++;
+				island.simTicks++;
+				// Stage B: decode the guest's union-find island membership from the wire every tick. The guest
+				// packs its deterministic representative (min body index) into CubePose.flags >> 8, so group
+				// the gids by that key. This rep -> [gids] map is the documented wire contract (NetphysCore.h)
+				// the Stage C lease + Stage D merge logic reads; here it drives the per-component view.
+				island.repMembers.clear();
+				for (netphys::CubePose const& pose : island.poses)
+					island.repMembers[pose.flags >> 8].push_back(pose.gid);
 				FDBTransaction* t3 = freshTxn();
-				for (netphys::CubePose const& pose : poses) {
-					if ((pose.flags & 1u) && !forceBroadcast)
+				for (netphys::CubePose const& pose : island.poses) {
+					if ((pose.flags & 1u) && !island.forceBroadcast)
 						continue; // asleep cube: its transform is unchanged, skip the write
 					uint8_t tf[TF_LEN];
 					encodeTransform(pose, tf);
-					fdb_transaction_set(
-					    t3, (const uint8_t*)netphys::detail::authKey(TF_TAG, zone, pose.gid).data(), 9, tf, TF_LEN);
+					fdb_transaction_set(t3,
+					                    (const uint8_t*)netphys::detail::authKey(TF_TAG, island.zone, pose.gid).data(),
+					                    9,
+					                    tf,
+					                    TF_LEN);
 				}
 				fdb_transaction_set(t3,
-				                    (const uint8_t*)netphys::detail::authKey(11, zone, 0).data(),
+				                    (const uint8_t*)netphys::detail::authKey(11, island.zone, 0).data(),
 				                    9,
 				                    (const uint8_t*)netphys::detail::valueU64(digest).data(),
 				                    8);
@@ -1135,43 +1248,48 @@ int main(int argc, char** argv) {
 				runToCompletion(loop, epollFd, c, netphys::Unit{});
 				fdb_transaction_destroy(t3);
 				if (!peers.empty()) {
-					for (netphys::CubePose const& pose : poses) {
-						if ((pose.flags & 1u) && !forceBroadcast)
+					for (netphys::CubePose const& pose : island.poses) {
+						if ((pose.flags & 1u) && !island.forceBroadcast)
 							continue; // asleep cube: nothing new to push this tick
 						FDBTransaction* ts = freshTxn();
 						FdbCTxn tx2{ ts };
-						CTask<netphys::EntityPacket> snap = snapshotCube(tx2, zone, pose.gid);
+						CTask<netphys::EntityPacket> snap = snapshotCube(tx2, island.zone, pose.gid);
 						netphys::EntityPacket pkt = runToCompletion(loop, epollFd, snap, netphys::EntityPacket{});
 						fdb_transaction_destroy(ts);
 						broadcast(pkt, t);
 						broadcasts++;
 					}
 				}
-				forceBroadcast = false; // a late joiner's full snapshot has now gone out
+				island.forceBroadcast = false; // a late joiner's full snapshot has now gone out
 				// Prod log hygiene: near-silent when idle. Verbose per-tick only under NETPHYSD_DEBUG;
 				// otherwise log a single line only when the awake-cube count CHANGES (world woke / settled).
 				if (debugLog) {
-					if ((simTicks % 64) == 0) {
-						std::fprintf(stderr,
-						             "netphysd: sim tick %llu  awake=%d  digest=%016llx\n",
-						             (unsigned long long)simTicks,
-						             awake,
-						             (unsigned long long)digest);
+					if ((island.simTicks % 64) == 0) {
+						std::fprintf(
+						    stderr,
+						    "netphysd: island zone=%u sim tick %llu  awake=%d  components=%zu  digest=%016llx\n",
+						    island.zone,
+						    (unsigned long long)island.simTicks,
+						    awake,
+						    island.repMembers.size(),
+						    (unsigned long long)digest);
 					}
-				} else if (awake != loggedAwake) {
-					loggedAwake = awake;
+				} else if (awake != island.loggedAwake) {
+					island.loggedAwake = awake;
 					std::fprintf(stderr,
-					             "netphysd: world %s  awake=%d  (tick %llu, digest %016llx)\n",
+					             "netphysd: island zone=%u %s  awake=%d  (tick %llu, digest %016llx)\n",
+					             island.zone,
 					             awake > 0 ? "active" : "settled",
 					             awake,
-					             (unsigned long long)simTicks,
+					             (unsigned long long)island.simTicks,
 					             (unsigned long long)digest);
 				}
 			}
 		}
 	}
-	if (worldUp)
-		core.stopResidentWorld();
+	for (std::pair<const uint32_t, Island>& islandEntry : islands)
+		if (islandEntry.second.worldUp)
+			islandEntry.second.core.stopResidentWorld();
 
 	std::fprintf(stderr,
 	             "netphysd: shutting down (served=%llu broadcasts=%llu peers=%zu)\n",
