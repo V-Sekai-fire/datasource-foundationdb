@@ -6,37 +6,43 @@
  * instantiates NetphysCore<FlowTxnAdapter> inside the fdbserver test build; netphysd instantiates
  * NetphysCore<FdbCTxnAdapter> and its closure stays flow-free (the Nix why-depends seal, Stage 7).
  *
- * STATUS: SKELETON + STUBS. Bodies are filled in mechanically once (a) the FENCE/FENCE.I interpreter
- * fix lands on `v-sekai-fire/main` (the de-risk spike is mid-committing it to FlowRVStore.cpp) and the
- * real interpreter is rebased in, and (b) the box frees for a build. Each stub names its carve source
- * at f247af82ed. Nothing here is compiled yet (Plan I Stage 1 = editing only).
+ * STATUS: FILLED (Plan I Stage 3). The FENCE'd RV64GC interpreter is carved into FlowRV.h; RelEngine is
+ * carved into RelEngine.h (templated over Txn); the authority (rebacApply / doGuardedCommit), the
+ * relational query, the content-addressed guest-ELF asset fold, the 64 Hz world tick and the sans-io
+ * fz_quic edge pump are the member bodies below. The de-risk (spike 5023) proved MuJoCo mj_step runs
+ * bit-identically on this exact interpreter core; the physics determinism gate (NetphysCompute) now
+ * proves it THROUGH the carved libnetphys.
  *
- * WHAT CARVES IN HERE (see CARVE_MAP.md for the full move/stay table):
- *   - the FlowRV rv64gc interpreter      <- FlowRVStore.cpp:212-370 step(), :504-645 _run loop
- *   - rebacApply / guarded-commit        <- FlowRVStore.cpp:446-502, HidamaWt.cpp:81-108
- *   - the RelEngine relational evaluator <- RelEngine.{h,cpp} (templated over Txn)
+ * WHAT CARVED IN HERE (see CARVE_MAP.md for the full move/stay table):
+ *   - the FlowRV rv64gc interpreter      -> FlowRV.h (verbatim decode/execute + the Linux-syscall bridge)
+ *   - rebacApply / guarded-commit        <- FlowRVStore.cpp doGuardedCommit, HidamaWt.cpp rebacApply
+ *   - the RelEngine relational evaluator -> RelEngine.h (templated over Txn)
  *   - EntityPacket + rot swing-twist     <- NetphysWire.h (ported from spec/Hidama/EntityPacket.lean)
- *   - the fz_quic WT demux + per-peer map <- new; fz_quic.h sans-io calls driven via IIoDriver
+ *   - the fz_quic WT demux + per-peer map <- stepEdge, driven through IIoDriver
  */
 #ifndef FDBSERVER_NETPHYS_NETPHYSCORE_H
 #define FDBSERVER_NETPHYS_NETPHYSCORE_H
 #pragma once
 
+#include "fdbserver/netphys/FlowRV.h"
 #include "fdbserver/netphys/IIoDriver.h"
 #include "fdbserver/netphys/INetphysTxn.h"
 #include "fdbserver/netphys/NetphysWire.h"
+#include "fdbserver/netphys/RelEngine.h"
 
 #include <coroutine> // the carved core is co_await-based; libnetphys must not lean on a consumer for this
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 // fz_quic is the sans-io transport core; it is linked into libnetphys (buildInputs = contrib/fz) and
-// carries no flow dependency. Opaque here; driven through IIoDriver in stepEdge().
+// carries no flow dependency. Driven through IIoDriver in stepEdge().
 extern "C" {
-struct fz_quic;
+#include "fz_quic.h"
 }
 
 namespace netphys {
@@ -144,68 +150,270 @@ typename Txn::template Result<int> rebacApply(Txn& p_txn,
 	}
 }
 
-// One browser peer: its fz_quic engine, keyed in the demux map by (ip,port). Prod uses full
-// NetworkAddress-equivalent (ip,port); the gate uses the sim peer address.
+// One browser peer: its fz_quic engine, keyed in the demux map by (ip,port). Prod uses the real
+// (ip,port); the gate uses the sim peer address.
 struct Peer {
 	fz_quic* quic = nullptr;
 	uint32_t ip = 0;
 	uint16_t port = 0;
 };
 
+// The fixed authority tick: 64 Hz, the whole world's single-writer cadence (no RVV, no variable step).
+inline constexpr uint64_t TICK_HZ = 64;
+inline constexpr uint64_t TICK_PERIOD_US = 1000000 / TICK_HZ; // 15625 us
+
 /*
- * NetphysCore<Txn> — one authoritative MuJoCo world + its browser edge. `Txn` satisfies NetphysTxn.
+ * NetphysCore<Txn> -- one authoritative MuJoCo world + its browser edge. `Txn` satisfies NetphysTxn.
  * `Io` is the async-IO driver (seam B). A single world is single-writer by design (one 64 Hz sim);
- * horizontal scale is N cores over disjoint worlds (Plan I "Scaling").
+ * horizontal scale is N cores over disjoint worlds (Plan I "Scaling"). Every co_await'd method returns
+ * the adapter's associated awaitable (`Txn::Result<T>`), so a gate instantiation is a Flow coroutine
+ * and a netphysd instantiation a CTask coroutine, without libnetphys ever naming either runtime.
  */
 template <class Txn, class Io = IIoDriver>
 class NetphysCore {
 public:
-	NetphysCore(Io& p_io) : io(p_io) {}
+	explicit NetphysCore(Io& p_io) : io(p_io) {}
+
+	// ---- configuration (the driver wires the world + edge; the layer stays runtime-neutral) ---------
+	void setGuest(ByteView p_name, ByteView p_sha256, uint64_t p_arenaBytes, uint64_t p_maxInstrs) {
+		guestName = ByteString(p_name);
+		guestSha = ByteString(p_sha256);
+		guestArenaBytes = p_arenaBytes;
+		guestMaxInstrs = p_maxInstrs;
+	}
+	void setWorldZone(uint32_t p_zone) { worldZone = p_zone; }
+	void setServerAddress(uint32_t p_ip, uint16_t p_port) {
+		serverIp = p_ip;
+		serverPort = p_port;
+	}
+	void addPeer(fz_quic* p_quic, uint32_t p_ip, uint16_t p_port) {
+		peers[((uint64_t)p_ip << 16) | p_port] = Peer{ p_quic, p_ip, p_port };
+	}
 
 	// ---- seam A: authority, all relational, all through Txn (co_await'd; no flow type named) --------
 
-	// The REBAC authority commit. Carve: HidamaWt.cpp:81-108 rebacApply, made Txn-generic. Returns an
-	// Outcome; TXN_NOT_COMMITTED -> OUT_CONFLICT (observed, not retried).
-	// auto rebacApply(Txn& tr, uint32_t zone, uint32_t gid, uint32_t player, int action)
-	//     -> /* awaitable<int> */;                                                     // TODO carve
+	// The REBAC authority commit. Free function netphys::rebacApply(Txn&, ...) (carve of HidamaWt.cpp);
+	// this member forwards to it, so a driver can route GRAB/TAKE/STATE/RELEASE through the core.
+	typename Txn::template Result<int> routeAuthority(Txn& p_txn, uint32_t p_gid, uint32_t p_player, int p_action) {
+		co_return co_await rebacApply(p_txn, worldZone, p_gid, p_player, p_action);
+	}
 
-	// The referee guarded read-check-write. Carve: FlowRVStore.cpp:454-502 doGuardedCommit. Staged
-	// non-authority writes live in `pending` (host-side), re-applied each attempt; 1020 is terminal.
-	// See INetphysTxn.h for the full contract this body must honour.
-	// auto doGuardedCommit(Txn& tr, ByteView authKey, uint32_t writer, uint64_t mode)
-	//     -> /* awaitable<int> */;                                                     // TODO carve
-	// std::vector<std::pair<ByteString, std::optional<ByteString>>> pending;           // the stage buffer
+	// The referee guarded read-check-write. Carve: FlowRVStore.cpp doGuardedCommit, over Txn&. Staged
+	// non-authority writes live in the HOST-side `pending` buffer, re-applied every attempt; a transient
+	// (1007/1009/1021) replays via onError, 1020 (not_committed) is the terminal observed CONFLICT, and
+	// 1101 (cancelled) always rethrows. Returns OUT_COMMITTED / OUT_DENIED / OUT_CONFLICT.
+	typename Txn::template Result<int> doGuardedCommit(Txn& p_txn,
+	                                                   ByteView p_authKey,
+	                                                   uint32_t p_writer,
+	                                                   uint64_t p_mode) {
+		ByteString authKey(p_authKey);
+		for (;;) {
+			int transient = 0;
+			try {
+				std::optional<ByteString> current = co_await p_txn.get(authKey);
+				uint32_t holder = current.has_value() ? detail::bigEndianU32(*current) : 0;
+				bool allow = (p_mode == 0) ? (holder == 0 || holder == p_writer) : (holder == p_writer);
+				if (!allow) {
+					p_txn.reset();
+					pending.clear();
+					co_return OUT_DENIED;
+				}
+				for (std::pair<ByteString, std::optional<ByteString>> const& staged : pending) {
+					if (staged.second.has_value())
+						p_txn.set(staged.first, *staged.second);
+					else
+						p_txn.clear(staged.first);
+				}
+				if (p_mode == 0)
+					p_txn.set(authKey, detail::valueU32(p_writer));
+				else if (p_mode == 2)
+					p_txn.clear(authKey);
+				co_await p_txn.commit();
+				p_txn.reset();
+				pending.clear();
+				co_return OUT_COMMITTED;
+			} catch (TxnError& error) {
+				if (error.code == TXN_OPERATION_CANCELLED)
+					throw; // 1101: never swallowed
+				if (error.code == TXN_NOT_COMMITTED) {
+					p_txn.reset();
+					pending.clear();
+					co_return OUT_CONFLICT; // 1020: terminal, the observed conflict (fork-count==0 proof)
+				}
+				transient = error.code; // co_await is forbidden in a catch handler: onError after
+			}
+			co_await p_txn.onError(transient); // 1007/1009/1021: transient -> replay the attempt
+		}
+	}
+	// Stage one non-authority write for the next guarded commit (nullopt value = a clear).
+	void stage(ByteView p_key, std::optional<ByteString> p_value) {
+		pending.emplace_back(ByteString(p_key), std::move(p_value));
+	}
 
-	// The relational evaluator: predicate(argumentPattern) -> solutions, goal-directed, fuel-bounded,
-	// key-ordered (deterministic). Carve: RelEngine.{h,cpp}, template param Txn replacing Transaction*.
-	// Serves REBAC `check`, content-type, web_body, AND the content-addressed guest-ELF asset fold.
-	// auto query(Txn& tr, ByteView predicate, std::vector<std::optional<ByteString>> const& argPattern,
-	//            std::vector<std::vector<ByteString>>& solutions, int fuel = 10000)
-	//     -> /* awaitable<void> */;                                                     // TODO carve
+	// The relational evaluator (RelEngine, Txn-generic). Serves REBAC `check`, content-type, web_body,
+	// AND the content-addressed guest-ELF asset fold -- rules and facts as DATA, never new engine code.
+	typename Txn::template Result<Unit> query(Txn& p_txn,
+	                                          ByteView p_predicate,
+	                                          std::vector<std::optional<ByteString>> const& p_argPattern,
+	                                          std::vector<std::vector<ByteString>>& p_solutions,
+	                                          int p_fuel = 10000) {
+		co_await RelEngine<Txn>::query(p_txn, p_predicate, p_argPattern, p_solutions, p_fuel);
+		co_return Unit{};
+	}
 
 	// ---- the FlowRV rv64gc interpreter running the deterministic MuJoCo guest ----------------------
 
-	// Load the guest ELF by resolving its content-addressed asset relation (an ordered-range-fold
-	// query over `asset(name,sha256,chunk_i)->bytes`), then run the rv64gc interpreter over the f64
-	// MuJoCo guest. Carve: FlowRVStore.cpp:212-370 step() + :504-645 _run; flowrvstore_guest.h.
-	// REBASE GATE: the real interpreter carve rebases onto the FENCE/FENCE.I'd main (do NOT copy the
-	// pre-FENCE step() -- it lacks the 0x0f FENCE opcode the MuJoCo guest emits).
-	// auto loadAndStepWorld(Txn& tr) -> /* awaitable<void> */;                          // TODO carve
+	// Load the guest ELF as DATA: the web_body-style ordered fold over the content-addressed asset
+	// relation ("asset", name, sha256, chunk_i) -> bytes, resolved by a RelEngine query. Guest-as-data
+	// in the logical DB -- iterating the guest never recompiles fdbserver or redeploys netphysd.
+	typename Txn::template Result<Unit> loadGuestElf(Txn& p_txn, std::vector<uint8_t>& r_elf) {
+		co_await RelEngine<Txn>::foldChunks(
+		    p_txn, { ByteView("asset"), ByteView(guestName), ByteView(guestSha) }, r_elf);
+		co_return Unit{};
+	}
+
+	// Load the guest ELF (asset fold) then run the carved rv64gc interpreter over it to completion (the
+	// thin-Variant one-shot form: the guest does its mj_steps and writes poses/digest to its stdout
+	// out-buffer, read back from capturedStdout). The interpreter is FlowRV.h -- verbatim decode/execute,
+	// FENCE'd, with the Linux-syscall bridge routing clock_gettime/getrandom through `io` (seam B).
+	typename Txn::template Result<Unit> loadAndStepWorld(Txn& p_txn) {
+		std::vector<uint8_t> elf;
+		co_await loadGuestElf(p_txn, elf);
+		world = std::make_unique<FlowRV>();
+		world->STACK_BYTES = guestArenaBytes;
+		worldLoaded = !elf.empty() && world->loadElf(elf);
+		worldRan = worldLoaded && world->run(io, guestMaxInstrs);
+		lastStdout = world ? world->capturedStdout : std::string();
+		co_return Unit{};
+	}
+
+	// The fixed 64 Hz world tick: step the MuJoCo guest via the carved interpreter, then snapshot the
+	// world's deterministic digest to FDB (seam A) as the authoritative checkpoint. The per-cube
+	// EntityPacket STATE feed goes out through broadcastState()/stepEdge(); authority GRAB/TAKE/RELEASE
+	// route through routeAuthority(). (The resident-guest / per-cube-pose extraction is a later stage;
+	// the one-shot thin-Variant run is the determinism-safe shape the de-risk mandated.)
+	typename Txn::template Result<Unit> tick(Txn& p_txn) {
+		co_await loadAndStepWorld(p_txn);
+		std::optional<uint64_t> digest = digestFromStdout(lastStdout, "NBODY");
+		if (digest.has_value()) {
+			int transient = 0;
+			try {
+				p_txn.set(detail::authKey(WORLD_SNAPSHOT_TAG, worldZone, 0), detail::valueU64(*digest));
+				co_await p_txn.commit();
+				p_txn.reset();
+				co_return Unit{};
+			} catch (TxnError& error) {
+				if (error.code == TXN_OPERATION_CANCELLED)
+					throw;
+				if (error.code == TXN_NOT_COMMITTED) {
+					p_txn.reset();
+					co_return Unit{};
+				}
+				transient = error.code;
+			}
+			co_await p_txn.onError(transient);
+		}
+		co_return Unit{};
+	}
 
 	// ---- seam B: the browser edge, sans-io fz_quic driven through IIoDriver --------------------------
 
-	// One sans-io pump round: udp_poll -> fz_quic_incoming (demux to the (ip,port) Peer) ->
-	// take_datagram -> decode EntityPacket req -> rebacApply/guarded-commit -> on COMMITTED apply to
-	// the MuJoCo world + broadcast STATE via send_datagram -> fz_quic_prepare -> udp_send. Returns the
-	// next wake deadline (min of fz_quic_next_wake over peers and the 64 Hz tick) for the outer loop.
-	// uint64_t stepEdge(uint64_t now);                                                  // TODO fill
+	// One sans-io pump round: udp_poll -> fz_quic_incoming (demux to the (ip,port) Peer), then every
+	// peer's fz_quic_prepare -> udp_send. Loop ownership stays in the driver (epoll in netphysd, the
+	// co_await pump in the gate); this is the one sans-io step they call. Returns the next wake deadline
+	// (min of fz_quic_next_wake over peers, capped at the 64 Hz tick) for the driver to sleep until.
+	uint64_t stepEdge(uint64_t p_now) {
+		uint8_t buffer[FZ_WT_DATAGRAM_MAX + 400];
+		for (int round = 0; round < 64; round++) {
+			uint32_t fromIp = 0;
+			uint16_t fromPort = 0;
+			size_t received = io.udp_poll(&fromIp, &fromPort, buffer, sizeof buffer);
+			if (received == 0)
+				break;
+			std::map<uint64_t, Peer>::iterator peer = peers.find(((uint64_t)fromIp << 16) | fromPort);
+			if (peer != peers.end() && peer->second.quic)
+				fz_quic_incoming(peer->second.quic, buffer, received, fromIp, fromPort, serverIp, serverPort, p_now);
+		}
+		uint64_t wake = p_now + TICK_PERIOD_US;
+		for (std::pair<const uint64_t, Peer>& entry : peers) {
+			fz_quic* quic = entry.second.quic;
+			if (!quic)
+				continue;
+			for (int round = 0; round < 64; round++) {
+				size_t count = 0;
+				uint32_t toIp = 0;
+				uint16_t toPort = 0;
+				fz_quic_prepare(quic, p_now, buffer, sizeof buffer, &count, &toIp, &toPort);
+				if (count == 0)
+					break;
+				io.udp_send(toIp, toPort, buffer, count);
+			}
+			uint64_t peerWake = fz_quic_next_wake(quic, p_now);
+			if (peerWake < wake)
+				wake = peerWake;
+		}
+		return wake;
+	}
 
-	// The fixed 64 Hz world tick: mj_step the guest, snapshot to FDB (seam A), broadcast STATE.
-	// auto tick(Txn& tr) -> /* awaitable<void> */;                                      // TODO fill
+	// Broadcast one cube's EntityPacket (STATE feed) to every connected session. Pure wire + fz; the
+	// driver then pumps it out with stepEdge().
+	void broadcastState(EntityPacket const& p_packet) {
+		uint8_t bytes[ENTITY_PACKET_BYTES];
+		encodeEntityPacket(p_packet, bytes);
+		for (std::pair<const uint64_t, Peer>& entry : peers)
+			if (entry.second.quic)
+				fz_quic_send_datagram(entry.second.quic, bytes, ENTITY_PACKET_BYTES);
+	}
+
+	// ---- results / accessors (the gate reads these to assert the determinism digest) ---------------
+	std::string const& lastWorldStdout() const { return lastStdout; }
+	bool worldFaulted() const { return world && world->faulted; }
+	bool worldExited() const { return worldRan; }
+	// Parse "<label> <16 hex>\n" out of the captured guest stdout (the thin-Variant pose/digest buffer).
+	static std::optional<uint64_t> digestFromStdout(std::string const& p_out, const char* p_label) {
+		std::string key = std::string(p_label) + " ";
+		for (size_t pos = p_out.find(key); pos != std::string::npos; pos = p_out.find(key, pos + 1)) {
+			if (pos != 0 && p_out[pos - 1] != '\n')
+				continue;
+			uint64_t value = 0;
+			bool any = false;
+			for (size_t i = pos + key.size(); i < p_out.size(); i++) {
+				char character = p_out[i];
+				int nibble;
+				if (character >= '0' && character <= '9')
+					nibble = character - '0';
+				else if (character >= 'a' && character <= 'f')
+					nibble = character - 'a' + 10;
+				else
+					break;
+				value = (value << 4) | (uint64_t)nibble;
+				any = true;
+			}
+			if (any)
+				return value;
+		}
+		return std::nullopt;
+	}
 
 private:
+	static constexpr uint8_t WORLD_SNAPSHOT_TAG = 11; // the authority tag the world checkpoint lands on
+
 	Io& io;
 	std::map<uint64_t, Peer> peers; // demux key = (uint64_t(ip) << 16) | port
+	std::vector<std::pair<ByteString, std::optional<ByteString>>> pending; // guarded-commit stage buffer
+
+	uint32_t serverIp = 0;
+	uint16_t serverPort = 0;
+	uint32_t worldZone = 7777;
+
+	ByteString guestName = "mujoco-guest";
+	ByteString guestSha;
+	uint64_t guestArenaBytes = uint64_t(256) * 1024 * 1024;
+	uint64_t guestMaxInstrs = 20000000000ull;
+
+	std::unique_ptr<FlowRV> world;
+	bool worldLoaded = false, worldRan = false;
+	std::string lastStdout;
 	// EntityPacket / rot codecs live in NetphysWire.h (pure functions, no Txn/Io).
 };
 
