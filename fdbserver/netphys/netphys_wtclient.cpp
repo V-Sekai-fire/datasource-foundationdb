@@ -123,7 +123,12 @@ bool handshake(Session& a, Session& b, uint16_t serverPort) {
 }
 
 // Send `req` on session `s`, pump both sessions, return the first 5-byte reply's outcome (or -1).
-int sendAndAwaitReply(Session& s, Session& other, uint16_t serverPort, const uint8_t* req, int reqLen, uint32_t expectGid) {
+int sendAndAwaitReply(Session& s,
+                      Session& other,
+                      uint16_t serverPort,
+                      const uint8_t* req,
+                      int reqLen,
+                      uint32_t expectGid) {
 	fz_quic_send_datagram(s.quic, req, reqLen);
 	for (int round = 0; round < 4000; round++) {
 		uint64_t t = now_us();
@@ -204,10 +209,15 @@ int main(int argc, char** argv) {
 	fz_quic_connect(A.quic, LOOPBACK, serverPort, serverName, t0);
 	fz_quic_connect(B.quic, LOOPBACK, serverPort, serverName, t0);
 	std::printf("== netphysd two-session WebTransport proof ==\n");
-	std::printf("server 127.0.0.1:%u  zone %u  session A port %u  session B port %u\n", serverPort, zone, A.localPort, B.localPort);
+	std::printf("server 127.0.0.1:%u  zone %u  session A port %u  session B port %u\n",
+	            serverPort,
+	            zone,
+	            A.localPort,
+	            B.localPort);
 
 	if (!handshake(A, B, serverPort)) {
-		std::fprintf(stderr, "wtclient: handshake timed out (A=%d B=%d)\n", fz_quic_session(A.quic), fz_quic_session(B.quic));
+		std::fprintf(
+		    stderr, "wtclient: handshake timed out (A=%d B=%d)\n", fz_quic_session(A.quic), fz_quic_session(B.quic));
 		return 1;
 	}
 	std::printf("[handshake] both WebTransport sessions UP (mTLS, server %s)\n", serverName);
@@ -223,19 +233,30 @@ int main(int argc, char** argv) {
 	// 2. B contends for the SAME cube 1 (player 202) -> DENIED (held by 101): single-writer, zero forks
 	buildRequest(req, 0 /*GRAB*/, zone, 1, 202);
 	rc = sendAndAwaitReply(B, A, serverPort, req, 13, 1);
-	std::printf("[B GRAB cube 1 as player 202] -> %s  (contended; authority is single-writer)\n", rc >= 0 ? OUT_NAME[rc & 3] : "TIMEOUT");
+	std::printf("[B GRAB cube 1 as player 202] -> %s  (contended; authority is single-writer)\n",
+	            rc >= 0 ? OUT_NAME[rc & 3] : "TIMEOUT");
 
 	// 3. A pushes cube 1's transform (a throw: move it), server STATE-checks + stores + broadcasts.
 	{
 		uint8_t pk[100];
 		memset(pk, 0, sizeof pk);
-		putBe32(pk + 0, 0);             // gid (LE actually; encodeEntityPacket uses LE) -- set below
-		pk[0] = 1; pk[1] = 0; pk[2] = 0; pk[3] = 0; // gid=1 little-endian
+		putBe32(pk + 0, 0); // gid (LE actually; encodeEntityPacket uses LE) -- set below
+		pk[0] = 1;
+		pk[1] = 0;
+		pk[2] = 0;
+		pk[3] = 0; // gid=1 little-endian
 		int64_t x = 420000, y = 420000, z = 250000; // thrown to (0.42,0.42,0.25) m, micrometres LE
-		for (int i = 0; i < 8; i++) { pk[4 + i] = (uint8_t)((uint64_t)x >> (8 * i)); pk[12 + i] = (uint8_t)((uint64_t)y >> (8 * i)); pk[20 + i] = (uint8_t)((uint64_t)z >> (8 * i)); }
+		for (int i = 0; i < 8; i++) {
+			pk[4 + i] = (uint8_t)((uint64_t)x >> (8 * i));
+			pk[12 + i] = (uint8_t)((uint64_t)y >> (8 * i));
+			pk[20 + i] = (uint8_t)((uint64_t)z >> (8 * i));
+		}
 		// classOwner u32 LE @48 = (CLASS_PROP<<24)|player
 		uint32_t co = ((uint32_t)4 << 24) | 101;
-		pk[48] = (uint8_t)co; pk[49] = (uint8_t)(co >> 8); pk[50] = (uint8_t)(co >> 16); pk[51] = (uint8_t)(co >> 24);
+		pk[48] = (uint8_t)co;
+		pk[49] = (uint8_t)(co >> 8);
+		pk[50] = (uint8_t)(co >> 16);
+		pk[51] = (uint8_t)(co >> 24);
 		fz_quic_send_datagram(A.quic, pk, sizeof pk);
 		std::printf("[A THROW cube 1 -> (0.42,0.42,0.25) m] pushed transform\n");
 	}
@@ -244,7 +265,10 @@ int main(int argc, char** argv) {
 	int64_t posB[3] = { 0, 0, 0 };
 	int feedB = collectState(B, A, serverPort, 1500, posB);
 	std::printf("[B STATE feed] received %d STATE packets; last cube pos = (%.3f, %.3f, %.3f) m\n",
-	            feedB, posB[0] / 1e6, posB[1] / 1e6, posB[2] / 1e6);
+	            feedB,
+	            posB[0] / 1e6,
+	            posB[1] / 1e6,
+	            posB[2] / 1e6);
 
 	// 5. A releases cube 1 -> COMMITTED, then B grabs cube 1 -> now COMMITTED (ownership transferred).
 	buildRequest(req, 3 /*RELEASE*/, zone, 1, 101);
@@ -266,13 +290,17 @@ int main(int argc, char** argv) {
 	// after reset, cube 1 is ungrabbed again: B can grab it.
 	buildRequest(req, 0 /*GRAB*/, zone, 1, 202);
 	rc = sendAndAwaitReply(B, A, serverPort, req, 13, 1);
-	std::printf("[B GRAB cube 1 after RESET] -> %s  (world re-init confirmed)\n", rc >= 0 ? OUT_NAME[rc & 3] : "TIMEOUT");
+	std::printf("[B GRAB cube 1 after RESET] -> %s  (world re-init confirmed)\n",
+	            rc >= 0 ? OUT_NAME[rc & 3] : "TIMEOUT");
 
 	// 8. both sessions keep receiving the periodic STATE feed (shared world, real MuJoCo poses).
 	int64_t posA[3] = { 0, 0, 0 };
 	int feedA = collectState(A, B, serverPort, 800, posA);
 	std::printf("[A STATE feed] received %d STATE packets; a cube pos = (%.3f, %.3f, %.3f) m\n",
-	            feedA, posA[0] / 1e6, posA[1] / 1e6, posA[2] / 1e6);
+	            feedA,
+	            posA[0] / 1e6,
+	            posA[1] / 1e6,
+	            posA[2] / 1e6);
 
 	std::printf("== proof complete: two sessions shared one authoritative world ==\n");
 	fz_quic_free(A.quic);
