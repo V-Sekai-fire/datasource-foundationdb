@@ -47,7 +47,7 @@ jobs:
         run: |
           ar="$(nix path-info --impure '.#lz4-windows')/lib/liblz4.a"
           tc="$(nix path-info --impure '.#llvm-mingw')"
-          "$tc"/bin/llvm-ar p "$ar" lz4.c.obj > /tmp/lz4.obj || "$tc"/bin/llvm-ar x "$ar" lz4.c.obj && mv lz4.c.obj /tmp/lz4.obj
+          member="$("$tc"/bin/llvm-ar t "$ar" | grep -m1 '\.obj$')"; "$tc"/bin/llvm-ar p "$ar" "$member" > /tmp/lz4.obj
           file /tmp/lz4.obj | grep -q 'COFF' || { echo 'cross dep is not COFF'; exit 1; }
 
       # --- Non-blocking: the FDB outputs (blocked on flow's MSVC requirement) -----------------------
