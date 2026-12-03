@@ -24,6 +24,7 @@
 #include "fdbserver/netphys/IIoDriver.h"
 #include "fdbserver/netphys/INetphysTxn.h"
 #include "fdbserver/netphys/NetphysCore.h"
+#include "fdbserver/netphys/NetphysMerge.h" // Stage D: the predictive merge/split broad-phase (pure)
 #include "fdbserver/netphys/NetphysWire.h"
 #include "fdbserver/netphys/Sha256.h"
 extern "C" {
@@ -414,6 +415,34 @@ CTask<netphys::EntityPacket> snapshotCube(FdbCTxn& txn, uint32_t zone, uint32_t 
 	co_return packet;
 }
 
+// Stage D: read a neighbour island's cube positions (committed transforms, TF_TAG) from FDB for the
+// merge broad-phase. Velocity is left 0 (the transform's vel field is unpopulated); the approaching
+// side supplies its finite-differenced velocity, which is what drives the swept-AABB prediction.
+CTask<std::vector<netphys::merge::Body>> readIslandBodies(FdbCTxn& txn, uint32_t zone, uint32_t cubeCount) {
+	std::vector<netphys::merge::Body> bodies;
+	for (uint32_t gid = 1; gid <= cubeCount; gid++) {
+		std::optional<netphys::ByteString> transform = co_await txn.get(netphys::detail::authKey(TF_TAG, zone, gid));
+		if (transform.has_value() && transform->size() >= TF_LEN) {
+			const uint8_t* b = (const uint8_t*)transform->data();
+			netphys::merge::Body body;
+			body.gid = gid;
+			for (int a = 0; a < 3; a++) {
+				body.pos[a] = (double)getI64LE(b + (size_t)a * 8) / 1e6;
+			}
+			bodies.push_back(body);
+		}
+	}
+	co_return bodies;
+}
+
+// Stage D: read an island's durable committed tick (authKey(LEASE_STATE_TAG, zone, 0)), so a node that
+// absorbs an island by a merge-transfer resumes the tick CAS in step (no double-apply).
+CTask<uint64_t> readStateTick(FdbCTxn& txn, uint32_t zone) {
+	std::optional<netphys::ByteString> raw =
+	    co_await txn.get(netphys::keys::authKey(netphys::keys::LEASE_STATE_TAG, zone, 0));
+	co_return raw.has_value() ? netphys::keys::parseU64(*raw) : 0;
+}
+
 // ---- base64url for the serverCertificateHashes pin (SHA-256 is the shared netphys::Sha256) --------
 std::string base64url(const uint8_t* p, size_t n) {
 	static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -617,6 +646,10 @@ struct Island {
 	// takeover, so a survivor resumes the deterministic trajectory bit-identically.
 	uint64_t epoch = 0;
 	uint64_t tick = 0;
+
+	// Stage D: the previous tick's poses, so the merge broad-phase can finite-difference each cube's
+	// velocity for its 12-tick swept AABB (the guest emits pose, not velocity).
+	std::vector<netphys::CubePose> prevPoses;
 };
 
 } // namespace
@@ -664,6 +697,12 @@ int main(int argc, char** argv) {
 		std::fprintf(stderr, "netphysd: NETPHYSD_LEASE=1 requires NETPHYSD_NODE_ID > 0\n");
 		return 1;
 	}
+	// Stage D: predictive merge/split (requires lease mode). When two leased islands' bodies are within
+	// the 12-tick swept-AABB, the lower node id absorbs the neighbour's lease via one epoch-bumping
+	// leaseTransfer (merge BEFORE contact); when a merged-in island separates for NETPHYSD_SPLIT_TICKS
+	// lease passes it is released back for its node to re-claim (split). Default off -> Stage C behavior.
+	const bool mergeMode = leaseMode && atoi(envOr("NETPHYSD_MERGE", "0").c_str()) != 0;
+	const int splitHysteresis = atoi(envOr("NETPHYSD_SPLIT_TICKS", "6").c_str()); // separation passes before release
 	std::string guestSha = envOr("NETPHYSD_GUEST_SHA", "");
 	std::string certDir = envOr("NETPHYSD_CERT_DIR", "/tmp"); // mounted, hot-reloadable
 	std::string seedFile = envOr("NETPHYSD_CA_SEED_FILE", ""); // Bao-sourced CA signing seed (base64)
@@ -923,13 +962,138 @@ int main(int argc, char** argv) {
 		}
 	};
 
+	// Stage D: the merge/split driver. mergedInSepCount tracks, per zone this node absorbed by a merge,
+	// how many consecutive passes it has been separated from the rest (the split hysteresis).
+	std::map<uint32_t, int> mergedInSepCount;
+	auto islandBodies = [](Island& p_island) {
+		std::vector<netphys::merge::Body> out;
+		bool havePrev = p_island.prevPoses.size() == p_island.poses.size();
+		for (size_t i = 0; i < p_island.poses.size(); i++) {
+			netphys::merge::Body body;
+			body.gid = p_island.poses[i].gid;
+			for (int a = 0; a < 3; a++) {
+				body.pos[a] = p_island.poses[i].pos[a];
+				body.vel[a] = havePrev
+				                  ? (p_island.poses[i].pos[a] - p_island.prevPoses[i].pos[a]) / netphys::merge::TICK_DT
+				                  : 0.0;
+			}
+			out.push_back(body);
+		}
+		return out;
+	};
+	auto mergeSplitPass = [&]() {
+		// MERGE: absorb a neighbour island whose bodies are within the 12-tick swept AABB of one of ours.
+		// The lower node id is the merger (deterministic, no ping-pong). The combine is ONE epoch-bumping
+		// serializable leaseTransfer (IslandLease.lean `transfer`), fencing the old owner; we then bring the
+		// island up at the new epoch and inherited durable tick -- stepping both islands on this one node.
+		for (uint32_t z : zones) {
+			if (islands.contains(z)) {
+				continue;
+			}
+			FDBTransaction* tr = freshTxn();
+			FdbCTxn rtx{ tr };
+			CTask<std::optional<netphys::keys::LeaseRecord>> rd = netphys::leaseRead(rtx, z);
+			std::optional<netphys::keys::LeaseRecord> lr =
+			    runToCompletion(loop, epollFd, rd, std::optional<netphys::keys::LeaseRecord>{});
+			fdb_transaction_destroy(tr);
+			if (!lr.has_value() || lr->owner == 0 || lr->owner == nodeId || lr->expiry <= nowMs()) {
+				continue; // free / ours / expired: the ordinary claim pass handles it
+			}
+			if (nodeId > lr->owner) {
+				continue; // only the lower node id initiates the merge; the higher yields its island
+			}
+			FDBTransaction* tb = freshTxn();
+			FdbCTxn btx{ tb };
+			CTask<std::vector<netphys::merge::Body>> rb = readIslandBodies(btx, z, cubeCount);
+			std::vector<netphys::merge::Body> neighbour =
+			    runToCompletion(loop, epollFd, rb, std::vector<netphys::merge::Body>{});
+			fdb_transaction_destroy(tb);
+			bool predicted = false;
+			for (std::pair<const uint32_t, Island>& entry : islands) {
+				if (netphys::merge::predictMerge(islandBodies(entry.second), neighbour)) {
+					predicted = true;
+					break;
+				}
+			}
+			if (!predicted) {
+				continue;
+			}
+			FDBTransaction* tt = freshTxn();
+			FdbCTxn ttx{ tt };
+			CTask<bool> xfer = netphys::leaseTransfer(ttx, z, lr->owner, lr->epoch, nodeId, nowMs(), leaseTtlMs);
+			bool ok = runToCompletion(loop, epollFd, xfer, false);
+			fdb_transaction_destroy(tt);
+			if (!ok) {
+				continue;
+			}
+			FDBTransaction* ts = freshTxn();
+			FdbCTxn stx{ ts };
+			CTask<uint64_t> rtk = readStateTick(stx, z);
+			uint64_t durableTick = runToCompletion(loop, epollFd, rtk, (uint64_t)0);
+			fdb_transaction_destroy(ts);
+			uint64_t mergedEpoch = lr->epoch + 1; // the transfer bumped the epoch, fencing the old owner
+			bringUpIsland(z, mergedEpoch, durableTick);
+			mergedInSepCount[z] = 0;
+			std::fprintf(
+			    stderr,
+			    "netphysd: node %llu MERGED island zone=%u (12-tick swept-AABB) via lease transfer, epoch=%llu\n",
+			    (unsigned long long)nodeId,
+			    z,
+			    (unsigned long long)mergedEpoch);
+		}
+		// SPLIT: a merged-in island that has separated from the rest for splitHysteresis passes is released
+		// (leaseRelease) so its node re-claims it -- the inverse of the merge.
+		std::vector<uint32_t> toRelease;
+		for (std::pair<const uint32_t, int>& entry : mergedInSepCount) {
+			auto it = islands.find(entry.first);
+			if (it == islands.end()) {
+				continue;
+			}
+			std::vector<netphys::merge::Body> mine = islandBodies(it->second);
+			std::vector<netphys::merge::Body> rest;
+			for (std::pair<const uint32_t, Island>& other : islands) {
+				if (other.first == entry.first) {
+					continue;
+				}
+				std::vector<netphys::merge::Body> ob = islandBodies(other.second);
+				rest.insert(rest.end(), ob.begin(), ob.end());
+			}
+			bool separated = !rest.empty() && !netphys::merge::predictMerge(mine, rest) &&
+			                 netphys::merge::minSeparation(mine, rest, netphys::merge::HALF_EXTENT) > 0.5;
+			entry.second = separated ? entry.second + 1 : 0;
+			if (entry.second >= splitHysteresis) {
+				toRelease.push_back(entry.first);
+			}
+		}
+		for (uint32_t z : toRelease) {
+			auto it = islands.find(z);
+			if (it != islands.end()) {
+				FDBTransaction* tr = freshTxn();
+				FdbCTxn rtx{ tr };
+				CTask<bool> rel = netphys::leaseRelease(rtx, z, nodeId, it->second.epoch);
+				runToCompletion(loop, epollFd, rel, false);
+				fdb_transaction_destroy(tr);
+				if (it->second.worldUp) {
+					it->second.core.stopResidentWorld();
+				}
+				islands.erase(it);
+				std::fprintf(stderr,
+				             "netphysd: node %llu SPLIT: released island zone=%u for re-claim (separated)\n",
+				             (unsigned long long)nodeId,
+				             z);
+			}
+			mergedInSepCount.erase(z);
+		}
+	};
+
 	if (leaseMode) {
 		std::fprintf(stderr,
-		             "netphysd: LEASE MODE node=%llu ttl=%llums renew=%llums candidate zones=%zu\n",
+		             "netphysd: LEASE MODE node=%llu ttl=%llums renew=%llums candidate zones=%zu%s\n",
 		             (unsigned long long)nodeId,
 		             (unsigned long long)leaseTtlMs,
 		             (unsigned long long)leaseRenewMs,
-		             zones.size());
+		             zones.size(),
+		             mergeMode ? " MERGE=on" : "");
 		leaseClaimPass();
 	} else {
 		for (uint32_t z : zones) {
@@ -1006,6 +1170,9 @@ int main(int argc, char** argv) {
 		if (leaseMode && nowMs() - lastLeasePassMs >= leaseRenewMs) {
 			leaseRenewPass();
 			leaseClaimPass();
+			if (mergeMode) {
+				mergeSplitPass(); // Stage D: absorb predicted-colliding neighbours; release separated ones
+			}
 			lastLeasePassMs = nowMs();
 		}
 		// Event-driven sleep: block until the next real event -- the next 64 Hz sim tick, or a peer's
@@ -1333,6 +1500,7 @@ int main(int argc, char** argv) {
 			for (netphys::WorldOp const& committed : island.pendingOps)
 				tickOps.push_back(committed);
 			uint64_t digest = 0;
+			island.prevPoses = island.poses; // Stage D: keep last tick's poses for the merge velocity finite-diff
 			int awake = island.core.stepWorldTick(tickOps, island.poses, digest);
 			island.pendingOps.clear();
 			if (awake < 0) {
