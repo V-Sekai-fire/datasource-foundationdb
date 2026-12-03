@@ -272,6 +272,65 @@ typename Txn::template Result<int> leaseCommitTick(
 	}
 }
 
+/*
+ * adoptCheckpoint — Plan I Stage E: a hot ghost that already holds the island's current real-time state
+ * jumps the durable tick STRAIGHT to `p_tick` in ONE fenced txn, with no per-tick CAS replay of the
+ * detection-gap ticks. Port of the PROVEN spike/5027-warm-standby `lease2.py adopt_checkpoint`. Unlike
+ * commit, it does NOT CAS the previous tick (prevTick -> prevTick+1): a ghost's shadow is ahead of the
+ * dead owner's durable tick, so there is no previous tick to match -- it SETS the tick. Soundness rests
+ * on two facts, not on the tick CAS: (1) the epoch fence (owner == me AND epoch == my_epoch, checked in
+ * this same serializable txn) makes us the SOLE writer, so no other node is advancing the tick; and
+ * (2) the sim is deterministic, so the ghost's state at `p_tick` is bit-identical to what the dead
+ * owner's per-tick commit chain would have produced -- the invariant IslandLease.lean `failover_resume`
+ * states as deterministic replay. Only ever called by a ghost that has ALREADY won the fenced claim
+ * (leaseClaim bumped the epoch), so `p_me`/`p_epoch` are the just-claimed fence token. The jump is the
+ * whole point: it collapses the cold standby's gap-tick replay to a single write (the sub-tick handoff).
+ */
+template <class Txn>
+typename Txn::template Result<int> leaseAdoptCheckpoint(
+    Txn& p_txn,
+    uint32_t p_zone,
+    uint64_t p_me,
+    uint64_t p_epoch,
+    uint64_t p_tick,
+    uint64_t p_nowMs,
+    uint64_t p_ttlMs,
+    std::vector<std::pair<ByteString, std::optional<ByteString>>> const& p_stateWrites) {
+	for (;;) {
+		int transient = 0;
+		try {
+			std::optional<ByteString> raw = co_await p_txn.get(keys::authKey(keys::LEASE_TAG, p_zone, 0));
+			std::optional<keys::LeaseRecord> cur = raw.has_value() ? keys::parseLease(*raw) : std::nullopt;
+			if (!cur.has_value() || cur->owner != p_me || cur->epoch != p_epoch) {
+				p_txn.reset();
+				co_return LEASE_FENCED; // the fence rejected us: owner/epoch moved on
+			}
+			for (std::pair<ByteString, std::optional<ByteString>> const& staged : p_stateWrites) {
+				if (staged.second.has_value()) {
+					p_txn.set(staged.first, *staged.second);
+				} else {
+					p_txn.clear(staged.first);
+				}
+			}
+			p_txn.set(keys::authKey(keys::LEASE_STATE_TAG, p_zone, 0), keys::valueU64(p_tick)); // JUMP, not CAS
+			p_txn.set(keys::authKey(keys::LEASE_TAG, p_zone, 0), keys::leaseValue(p_me, p_epoch, p_nowMs + p_ttlMs));
+			co_await p_txn.commit();
+			p_txn.reset();
+			co_return LEASE_COMMITTED;
+		} catch (TxnError& error) {
+			if (error.code == TXN_OPERATION_CANCELLED) {
+				throw;
+			}
+			if (error.code == TXN_NOT_COMMITTED) {
+				p_txn.reset();
+				co_return LEASE_CONFLICT; // 1020: terminal, the observed serializable conflict
+			}
+			transient = error.code;
+		}
+		co_await p_txn.onError(transient);
+	}
+}
+
 } // namespace netphys
 
 #endif // FDBSERVER_NETPHYS_NETPHYSLEASE_H
