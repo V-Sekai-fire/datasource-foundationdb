@@ -65,8 +65,9 @@ set_target_properties(resident_proof PROPERTIES EXCLUDE_FROM_ALL TRUE)
 # ---- lease_differential: the Stage C island-lease differential check (a test driver, NOT deployed) ----
 # Runs the REAL C++ lease transactions (NetphysLease.h) over an in-memory Txn on the exact #guard
 # scenarios of domain/spec/Hidama/IslandLease.lean (PR #74) and asserts they match the Lean `apply`
-# oracle -- including the split-brain crux (a superseded owner's commit fenced out). Header-only deps
-# (NetphysLease.h + NetphysKeys.h + INetphysTxn.h); links nothing. Built explicitly, never in `all`.
+# oracle -- including the split-brain crux (a superseded owner's commit fenced out) and the monotone
+# release. Header-only deps (NetphysLease.h + NetphysKeys.h + INetphysTxn.h + tools/IslandLeaseReference.h,
+# the one oracle it shares with ghost_differential); links nothing. Built explicitly, never in `all`.
 add_executable(lease_differential tools/lease_differential.cpp)
 target_include_directories(lease_differential PRIVATE ${CMAKE_SOURCE_DIR})
 set_target_properties(lease_differential PROPERTIES EXCLUDE_FROM_ALL TRUE)
@@ -88,7 +89,8 @@ set_target_properties(throw_across_proof PROPERTIES EXCLUDE_FROM_ALL TRUE)
 # Runs the REAL C++ failover transactions (leaseClaim / leaseCommitTick / leaseAdoptCheckpoint, NetphysLease.h)
 # over an in-memory Txn on the fence scenarios of IslandLease.lean (slow_owner_fenced, returning_owner_fenced)
 # plus the ghost adopt_checkpoint, and asserts the fence matches the Lean oracle -- no double-write on failover.
-# Header-only deps (NetphysLease.h + NetphysKeys.h + INetphysTxn.h); links nothing. Built explicitly.
+# Header-only deps (NetphysLease.h + NetphysKeys.h + INetphysTxn.h + tools/IslandLeaseReference.h); links
+# nothing. Built explicitly.
 add_executable(ghost_differential tools/ghost_differential.cpp)
 target_include_directories(ghost_differential PRIVATE ${CMAKE_SOURCE_DIR})
 set_target_properties(ghost_differential PROPERTIES EXCLUDE_FROM_ALL TRUE)

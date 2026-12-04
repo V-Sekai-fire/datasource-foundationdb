@@ -2,7 +2,7 @@
 // (NetphysLease.h) against the machine-checked oracle domain/spec/Hidama/IslandLease.lean (PR #74,
 // reconciled with the fork's claim policy and a monotone release in hidama-fdb #123).
 //
-// The Lean `apply`/`writes` state machine is ported here as `refApply` (a few lines, no dependency);
+// The Lean `apply`/`writes` state machine is the shared reference fold in IslandLeaseReference.h;
 // the ACTUAL leaseClaim/leaseRenew/leaseTransfer/leaseCommitTick/leaseRelease run over an in-memory Txn
 // that satisfies the NetphysTxn seam-A concept (serializable single-thread == the Lean's serialized fold).
 // We replay IslandLease.lean's own #guard scenarios (the claim policy, the release and the split-brain
@@ -10,6 +10,7 @@
 // epoch, tick). If they ever diverge, the C++ has drifted from the proof. No FDB, no flow: this is the
 // pure-logic gate, mirroring the Lean's.
 #include "fdbserver/netphys/NetphysLease.h"
+#include "fdbserver/netphys/tools/IslandLeaseReference.h"
 
 #include <coroutine>
 #include <cstdint>
@@ -85,48 +86,6 @@ struct MemTxn {
 	}
 	void reset() { buffered.clear(); }
 };
-
-// ---- the ORACLE: domain/spec/Hidama/IslandLease.lean `apply`, ported verbatim ------------------------
-struct RefRecord {
-	uint64_t owner, epoch, expiry, tick;
-};
-// returns (record', wrote?) exactly as Lean `apply`.
-static std::pair<RefRecord, bool> refClaim(RefRecord r, uint64_t me, uint64_t now, uint64_t ttl) {
-	if (r.owner != me && now < r.expiry)
-		return { r, false }; // another owner's lease is still live: the fork's claim policy
-	return { RefRecord{ me, r.epoch + 1, now + ttl, r.tick }, true }; // epoch += 1, tick untouched
-}
-static std::pair<RefRecord, bool> refRenew(RefRecord r, uint64_t me, uint64_t e, uint64_t now, uint64_t ttl) {
-	if (r.owner == me && r.epoch == e)
-		return { RefRecord{ r.owner, r.epoch, now + ttl, r.tick }, true };
-	return { r, false };
-}
-static std::pair<RefRecord, bool> refTransfer(RefRecord r,
-                                              uint64_t frm,
-                                              uint64_t dst,
-                                              uint64_t e,
-                                              uint64_t now,
-                                              uint64_t ttl) {
-	if (r.owner == frm && r.epoch == e)
-		return { RefRecord{ dst, r.epoch + 1, now + ttl, r.tick }, true };
-	return { r, false };
-}
-static std::pair<RefRecord, bool> refCommit(RefRecord r,
-                                            uint64_t me,
-                                            uint64_t e,
-                                            uint64_t prevTick,
-                                            uint64_t now,
-                                            uint64_t ttl) {
-	if (r.owner == me && r.epoch == e && r.tick == prevTick)
-		return { RefRecord{ r.owner, r.epoch, now + ttl, r.tick + 1 }, true };
-	return { r, false };
-}
-// A release is a transfer to nobody (owner 0, expiry 0) that bumps the epoch, so it never goes backwards.
-static std::pair<RefRecord, bool> refRelease(RefRecord r, uint64_t me, uint64_t e) {
-	if (r.owner == me && r.epoch == e)
-		return { RefRecord{ 0, r.epoch + 1, 0, r.tick }, true };
-	return { r, false };
-}
 
 // ---- the C++ side: run a lease op over MemTxn, read the resulting durable record --------------------
 static const uint32_t ZONE = 0;
