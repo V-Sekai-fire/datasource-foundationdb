@@ -14,7 +14,9 @@ Usage:
 import argparse
 import csv
 import re
+import shutil
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -245,7 +247,12 @@ def check(root, inventory_path):
 
 def run_self_test(fixture_root):
     """A planted unlisted builder must be flagged; a fully listed fixture must pass."""
-    fixture_tree = fixture_root / "tree"
+    # The fixtures carry a .fixture suffix so clang-tidy never compiles them; they get their real names in
+    # a scratch copy, so the scanner's suffix filter is the production one.
+    scratch = tempfile.TemporaryDirectory()
+    fixture_tree = Path(scratch.name)
+    for source in (fixture_root / "tree").iterdir():
+        shutil.copyfile(source, fixture_tree / source.name.removesuffix(".fixture"))
     partial_problems, _ = check(fixture_tree, fixture_root / "inventory_partial.tsv")
     reported = "\n".join(f"{problem.kind} {problem.text}" for problem in partial_problems)
     expected = [
