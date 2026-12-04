@@ -303,7 +303,10 @@ endif()
 # the gate meets libnetphys only via workloads/CMakeLists.txt. After bindings so fdb_c exists; after
 # contrib/fz so fz_ca/fz_quic exist. libnetphys (static) is in the default build; netphysd is
 # EXCLUDE_FROM_ALL so it never perturbs the fdbserver gate.
-add_subdirectory(fdbserver/netphys)
+# The libfdb_c build leaves this directory out of its source (flake.nix), so its absence is not an error.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/fdbserver/netphys")
+  add_subdirectory(fdbserver/netphys)
+endif()
 if(WITH_DOCUMENTATION)
   add_subdirectory(documentation)
   if(BUILD_JAVA_BINDING AND TARGET CopyJavadoc)
