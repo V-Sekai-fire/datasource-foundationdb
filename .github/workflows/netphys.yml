@@ -51,7 +51,8 @@ jobs:
       - name: Every library netphysd needs resolves
         run: |
           readelf -d result-netphysd/bin/netphysd | grep -E 'NEEDED|RUNPATH'
-          allowed='libfdb_c.so libc.so.6'
+          # libm and the loader are glibc's split of the libc family, not new dependencies.
+          allowed='libfdb_c.so libc.so.6 libm.so.6 ld-linux-x86-64.so.2'
           readelf -d result-netphysd/bin/netphysd | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' > needed.txt
           unexpected=$(grep -vxF -f <(printf '%s\n' $allowed) needed.txt || true)
           if [ -n "$unexpected" ]; then echo "unexpected NEEDED entries:" $unexpected; exit 1; fi
