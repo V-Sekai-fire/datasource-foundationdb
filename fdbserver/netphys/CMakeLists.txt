@@ -33,13 +33,30 @@ target_link_libraries(netphys PUBLIC
 # Plain add_executable so no flow/Net2 is dragged in -- the binary links ONLY libnetphys + libfdb_c +
 # fz. This is the deploy artifact; under Nix it becomes the .#netphysd output whose closure excludes
 # fdbserver internals.
+#
+# NETPHYS_LIBFDB_C_PREFIX names an installed libfdb_c (lib/libfdb_c.so, include/foundationdb/). The Nix
+# build sets it so netphysd links the prebuilt library, and a change here does not recompile libfdb_c.
+# Left empty, netphysd links the in-tree fdb_c target.
+set(NETPHYS_LIBFDB_C_PREFIX "" CACHE PATH "Prefix of a prebuilt libfdb_c for netphysd to link")
+if(NETPHYS_LIBFDB_C_PREFIX)
+  add_library(netphys_fdb_c SHARED IMPORTED)
+  set_target_properties(netphys_fdb_c PROPERTIES
+    IMPORTED_LOCATION "${NETPHYS_LIBFDB_C_PREFIX}/lib/libfdb_c.so"
+    IMPORTED_NO_SONAME TRUE            # NEEDED records libfdb_c.so, not a store path
+    INTERFACE_INCLUDE_DIRECTORIES "${NETPHYS_LIBFDB_C_PREFIX}/include")
+  set(netphys_fdb_c_target netphys_fdb_c)
+  set(netphys_fdb_c_include_dirs "")
+else()
+  set(netphys_fdb_c_target fdb_c)
+  set(netphys_fdb_c_include_dirs ${CMAKE_SOURCE_DIR}/bindings/c)  # foundationdb/fdb_c.h
+endif()
 add_executable(netphysd netphysd_main.cpp)
 target_include_directories(netphysd PRIVATE
   ${CMAKE_SOURCE_DIR}
-  ${CMAKE_SOURCE_DIR}/bindings/c)      # foundationdb/fdb_c.h -- the ONLY FDB surface
+  ${netphys_fdb_c_include_dirs})
 target_link_libraries(netphysd PRIVATE
   netphys
-  fdb_c)                               # the official client lib == the sealed seam to FDB
+  ${netphys_fdb_c_target})             # the official client lib == the sealed seam to FDB
 # netphysd is excluded from the default `all`: it is built explicitly (ninja netphysd) / via its Nix
 # output, so it never perturbs the fdbserver gate build.
 set_target_properties(netphysd PROPERTIES EXCLUDE_FROM_ALL TRUE)
