@@ -58,16 +58,23 @@
 
       # Files no build step reads stay out of src, so CI-, flake- and docs-only changes keep every
       # derivation hash (and so its binary-cache entry).
+      fdbFileset = pkgs.lib.fileset.difference ./. (
+        pkgs.lib.fileset.unions [ ./.github ./flake.nix ./flake.lock ./design ./AGENTS.md ./nix-dev.md ]
+      );
       fdbSource = pkgs.lib.fileset.toSource {
         root = ./.;
-        fileset = pkgs.lib.fileset.difference ./. (
-          pkgs.lib.fileset.unions [ ./.github ./flake.nix ./flake.lock ./design ./AGENTS.md ./nix-dev.md ]
-        );
+        fileset = fdbFileset;
       };
+
+      # The library build never reads fdbserver/netphys, so its source leaves it out: a netphys-only edit
+      # keeps libfdb_c's derivation hash and the binary cache serves it. The root CMakeLists guards the
+      # add_subdirectory for the missing directory.
+      libfdbSource = pkgs.lib.fileset.difference fdbFileset ./fdbserver/netphys;
 
       # The default nixos-unstable stdenv is already gcc 16.2.0, which has the -fcoroutines FindCoroutines
       # needs (clang 21 dropped the flag); no stdenv override required.
-      fdb = pkgs.stdenv.mkDerivation {
+      # The whole tree. Every output that builds netphys code or fdbserver derives from this one.
+      fdbTree = pkgs.stdenv.mkDerivation {
         pname = "foundationdb-vsekai";
         version = "8.0.1";
         src = fdbSource;
@@ -130,17 +137,29 @@
           cp lib/libfdb_c.so "$out/lib/"
           cp "$src/bindings/c/foundationdb/fdb_c.h" "$out/include/" 2>/dev/null || true
           cp fdbclient/include/fdbclient/fdb_c_options.g.h "$out/include/" 2>/dev/null || true
+          # The layout netphysd's imported target reads: <foundationdb/fdb_c.h> with the headers it includes.
+          mkdir -p "$out/include/foundationdb"
+          cp "$src/bindings/c/foundationdb/fdb_c.h" "$src/bindings/c/foundationdb/fdb_c_types.h" "$out/include/foundationdb/"
+          cp bindings/c/foundationdb/fdb_c_options.g.h bindings/c/foundationdb/fdb_c_apiversion.g.h "$out/include/foundationdb/"
           runHook postInstall
         '';
 
         dontStrip = false;
       };
 
+      # .#libfdb_c: the same build over the netphys-free source.
+      fdb = fdbTree.overrideAttrs (old: {
+        src = pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = libfdbSource;
+        };
+      });
+
       # The simulation server: the same from-scratch 8.0 derivation, but built to the `fdbserver` binary
       # (which compiles the FlowRVStore/RelEngine/HidamaWt/fz workloads) so the BUGGIFY determinism gate
       # can run `fdbserver -r simulation -b on`. ROCKSDB stays off — simulation uses the memory/ssd
       # engines, not rocksdb — so this avoids the heavy rocksdb ExternalProject.
-      fdbserverDrv = fdb.overrideAttrs (old: {
+      fdbserverDrv = fdbTree.overrideAttrs (old: {
         pname = "foundationdb-vsekai-fdbserver";
         ninjaFlags = [ "fdbserver" ];
         installPhase = ''
@@ -171,7 +190,7 @@
 
       # .#libnetphys — the runtime-neutral layer static archive. buildInputs = contrib/fz (+ the guest
       # ELF data); EXCLUDES fdbclient/flow/fdbserver internals (templated-core). Proof: checks.sealLibnetphys.
-      libnetphysDrv = fdb.overrideAttrs (old: {
+      libnetphysDrv = fdbTree.overrideAttrs (old: {
         pname = "foundationdb-vsekai-libnetphys";
         ninjaFlags = [ "netphys" ]; # the add_library(netphys STATIC ...) target -> libnetphys.a
         installPhase = ''
@@ -184,18 +203,20 @@
 
       # .#netphysd — the sealed sidecar binary. buildInputs = .#libnetphys + .#libfdb_c + fz, NOTHING
       # from fdbserver internals. Plain add_executable (no add_flow_target) so no flow leaks.
-      netphysdDrv = fdb.overrideAttrs (old: {
+      netphysdDrv = fdbTree.overrideAttrs (old: {
         pname = "foundationdb-vsekai-netphysd";
         ninjaFlags = [ "netphysd" ]; # EXCLUDE_FROM_ALL target; built explicitly
-        # Ship the libfdb_c this build linked and point the RUNPATH at it. CMake's build-tree entry must go
-        # here, not in postFixup: the fixup audit that rejects build-directory references runs first.
+        # Link the prebuilt .#libfdb_c instead of compiling another one, so a netphys-only change builds
+        # netphysd alone.
+        cmakeFlags = old.cmakeFlags ++ [ "-DNETPHYS_LIBFDB_C_PREFIX=${fdb}" ];
+        # The RUNPATH names the libfdb_c store path. CMake's build-tree entries must go here, not in
+        # postFixup: the fixup audit that rejects build-directory references runs first.
         installPhase = ''
           runHook preInstall
-          mkdir -p "$out/bin" "$out/lib"
+          mkdir -p "$out/bin"
           cp "$(find . -name netphysd -type f -executable | head -1)" "$out/bin/netphysd"
-          cp lib/libfdb_c.so "$out/lib/"
           storeRunpath=$(patchelf --print-rpath "$out/bin/netphysd" | tr ':' '\n' | { grep "^$NIX_STORE/" || true; } | paste -sd: -)
-          patchelf --set-rpath "$out/lib''${storeRunpath:+:$storeRunpath}" "$out/bin/netphysd"
+          patchelf --set-rpath "${fdb}/lib''${storeRunpath:+:$storeRunpath}" "$out/bin/netphysd"
           runHook postInstall
         '';
       });
@@ -211,7 +232,7 @@
         "ghost_replay_proof"
         "resident_proof"
       ];
-      netphysToolsDrv = fdb.overrideAttrs (old: {
+      netphysToolsDrv = fdbTree.overrideAttrs (old: {
         pname = "foundationdb-vsekai-netphys-tools";
         ninjaFlags = netphysToolTargets;
         installPhase = ''
@@ -412,7 +433,7 @@ EOF
       # lz4 via -D, TLS off, jemalloc off, msgpack boostless), the ninja target and the install.
       mkFdbWindows =
         { pname, ninjaTarget, installCmds }:
-        fdb.overrideAttrs (old: {
+        fdbTree.overrideAttrs (old: {
           inherit pname;
           buildInputs = [ ]; # no Linux openssl/lz4/zlib/jemalloc; Windows deps come in via -D below
           LLVM_MINGW = "${llvmMingw}";

@@ -45,6 +45,23 @@ jobs:
           use-flakehub: false
           diagnostic-endpoint: ""
 
+      - name: libfdb_c does not depend on netphys sources
+        run: |
+          # A PR that touches only netphys code must not rebuild libfdb_c. Edit a netphys file and compare
+          # derivation paths: libfdb_c must stay put, and netphysd must move, or the probe proved nothing.
+          probe=fdbserver/netphys/NetphysLease.h
+          derivation_path() { nix eval --raw ".#$1.drvPath"; }
+          libfdb_c_before=$(derivation_path libfdb_c)
+          netphysd_before=$(derivation_path netphysd)
+          trap 'git checkout -- "$probe"' EXIT
+          echo '// derivation probe' >> "$probe"
+          libfdb_c_after=$(derivation_path libfdb_c)
+          netphysd_after=$(derivation_path netphysd)
+          echo "libfdb_c: $libfdb_c_before -> $libfdb_c_after"
+          echo "netphysd: $netphysd_before -> $netphysd_after"
+          if [ "$libfdb_c_before" != "$libfdb_c_after" ]; then echo "libfdb_c changed with a netphys source edit"; exit 1; fi
+          if [ "$netphysd_before" = "$netphysd_after" ]; then echo "netphysd did not change: the probe touched nothing"; exit 1; fi
+
       - name: Build .#netphysd
         run: nix build --print-build-logs '.#netphysd' -o result-netphysd
 
