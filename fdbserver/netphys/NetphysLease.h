@@ -3,20 +3,22 @@
  *
  * A faithful C++ port of the PROVEN design: hidama `spike/5025-island-lease` (lease.py) + the
  * epoch/heartbeat `spike/5027-warm-standby` (lease2.py), whose invariants are machine-checked in
- * `domain/spec/Hidama/IslandLease.lean` (PR #74). DO NOT redesign — the Lean is the oracle, and
- * `tools/lease_differential.cpp` differential-checks these functions against it on its #guard scenarios.
+ * `domain/spec/Hidama/IslandLease.lean` (PR #74; claim and release reconciled in hidama-fdb #123). DO NOT
+ * redesign — the Lean is the oracle, and `tools/lease_differential.cpp` differential-checks these
+ * functions against it on its #guard scenarios.
  *
  * The one primitive: a lease `authKey(LEASE_TAG, zone, 0) -> (owner, epoch, expiry)` in FDB. claim /
- * renew / transfer / commit are single SERIALIZABLE FDB transactions -- FDB's commit IS the agreement
- * (no Paxos/Raft of our own). The lease is BOTH authority (who may write the island) AND the routing
- * directory (read it to find an island's owner).
+ * renew / transfer / commit / release are single SERIALIZABLE FDB transactions -- FDB's commit IS the
+ * agreement (no Paxos/Raft of our own). The lease is BOTH authority (who may write the island) AND the
+ * routing directory (read it to find an island's owner).
  *
  * THE FENCE (split-brain guard): every owner write checks (owner == me AND epoch == my_epoch) in the
  * SAME serializable txn as the write, so a superseded owner is CAS-rejected -- this IS the Lean
- * `at_most_one_writer` / `stale_epoch_rejected`. `claim`/`transfer` BUMP the epoch; `renew`/`commit`
- * KEEP it. The per-tick commit additionally CASes a durable tick (prevTick -> prevTick+1): the
- * no-double-apply invariant that makes failover bit-identical (`failover_resume`). expiry governs
- * failover LATENCY only (the TTL), never correctness.
+ * `at_most_one_writer` / `stale_epoch_rejected`. `claim`/`transfer`/`release` BUMP the epoch;
+ * `renew`/`commit` KEEP it. A release is a transfer to nobody, so an island's epoch never goes backwards
+ * and a reclaim never reuses an epoch. The per-tick commit additionally CASes a durable tick (prevTick ->
+ * prevTick+1): the no-double-apply invariant that makes failover bit-identical (`failover_resume`).
+ * expiry governs failover LATENCY only (the TTL), never correctness.
  *
  * These are free functions templated over the NetphysTxn concept (seam A), exactly like rebacApply, and
  * they follow doGuardedCommit's serializable read-check-write discipline: a 1020 (not_committed) is the
@@ -53,7 +55,13 @@ enum LeaseCommitOutcome : int {
 	LEASE_CONFLICT = 2 // 1020: a serializable conflict, terminal (retry the whole tick)
 };
 
-// Read the lease (the routing directory + the claim/renew decision input). nullopt == unleased.
+// The owner of a released lease: nobody (owner 0 in IslandLease.lean). No node id is 0: netphysd refuses
+// NETPHYSD_NODE_ID=0 in lease mode and maps a zero machine-id hash to 1. So no node passes the fence of a
+// released record, and every lease reader takes this owner as unowned, the same as a missing key.
+inline constexpr uint64_t LEASE_OWNER_NOBODY = 0;
+
+// Read the lease (the routing directory + the claim/renew decision input). nullopt == never leased; an
+// owner of LEASE_OWNER_NOBODY == released. Both mean the island is unowned.
 template <class Txn>
 typename Txn::template Result<std::optional<keys::LeaseRecord>> leaseRead(Txn& p_txn, uint32_t p_zone) {
 	std::optional<ByteString> raw = co_await p_txn.get(keys::authKey(keys::LEASE_TAG, p_zone, 0));
@@ -65,11 +73,12 @@ typename Txn::template Result<std::optional<keys::LeaseRecord>> leaseRead(Txn& p
 
 /*
  * claim — a takeover. Port of lease2.py `claim_fenced` with 5025's expiry policy: claim iff the island
- * is free, EXPIRED, or already ours (a live other owner blocks us). The claim BUMPS the epoch (the
- * fence that will CAS-reject the old owner) and reads back the durable committed tick (claim PRESERVES
- * it -- the Lean models claim as epoch += 1 with tick untouched). The epoch bump itself is
- * unconditional once we decide to claim; that is exactly why the Lean split-brain proof covers a
- * false-positive claim against an alive-but-slow owner.
+ * is free (never leased, or released with expiry 0), EXPIRED, or already ours (a live other owner blocks
+ * us). The claim BUMPS the epoch (the fence that will CAS-reject the old owner) -- past a released epoch
+ * too, so a reclaim never reuses one -- and reads back the durable committed tick (claim PRESERVES it --
+ * the Lean models claim as epoch += 1 with tick untouched). The epoch bump itself is unconditional once
+ * we decide to claim; that is exactly why the Lean split-brain proof covers a false-positive claim
+ * against an alive-but-slow owner.
  */
 template <class Txn>
 typename Txn::template Result<ClaimResult> leaseClaim(Txn& p_txn,
@@ -182,8 +191,11 @@ typename Txn::template Result<bool> leaseTransfer(Txn& p_txn,
 }
 
 // release — the owner relinquishes an island it holds (the Stage D split hands a separated island back
-// so another node can claim it). FENCED: clears the lease only if we still hold it at our epoch, so a
-// superseded owner's release is a no-op. false == we were already fenced out (nothing to release).
+// so another node can claim it). A transfer to nobody, as IslandLease.lean `release`: the record stays,
+// with owner LEASE_OWNER_NOBODY, the epoch bumped and expiry 0, so the next claim is admitted at once and
+// bumps again. Clearing the key instead would restart the epoch at 1 and let a second owner commit under
+// an epoch the first already used. FENCED: only if we still hold it at our epoch, so a superseded
+// owner's release is a no-op. false == we were already fenced out (nothing to release).
 template <class Txn>
 typename Txn::template Result<bool> leaseRelease(Txn& p_txn, uint32_t p_zone, uint64_t p_me, uint64_t p_epoch) {
 	for (;;) {
@@ -195,7 +207,8 @@ typename Txn::template Result<bool> leaseRelease(Txn& p_txn, uint32_t p_zone, ui
 				p_txn.reset();
 				co_return false; // already fenced out: not ours to release
 			}
-			p_txn.clear(keys::authKey(keys::LEASE_TAG, p_zone, 0));
+			p_txn.set(keys::authKey(keys::LEASE_TAG, p_zone, 0),
+			          keys::leaseValue(LEASE_OWNER_NOBODY, cur->epoch + 1, 0));
 			co_await p_txn.commit();
 			p_txn.reset();
 			co_return true;

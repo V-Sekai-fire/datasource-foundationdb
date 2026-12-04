@@ -6,12 +6,13 @@
 // (IslandLease.lean `slow_owner_fenced`) and a returning SIGKILLed owner (`returning_owner_fenced`).
 //
 // adopt_checkpoint is not an op in the Lean `apply` enum (the Lean models the control plane: claim /
-// renew / transfer / commit). It is a fence-guarded state write that JUMPS the tick rather than CASing
-// it, so its correctness reduces to the SAME fence the Lean proves: a write is admitted iff
+// renew / transfer / commit / release). It is a fence-guarded state write that JUMPS the tick rather than
+// CASing it, so its correctness reduces to the SAME fence the Lean proves: a write is admitted iff
 // (owner == me AND epoch == myEpoch). We model that as `refAdopt` (the fence guard + tick := target) and
 // assert the real leaseAdoptCheckpoint matches it, including the crux -- after a ghost adopts, the dead
 // owner's late commit at its old epoch writes NOTHING (no double-write). No FDB, no flow: pure logic.
 #include "fdbserver/netphys/NetphysLease.h"
+#include "fdbserver/netphys/tools/IslandLeaseReference.h"
 
 #include <coroutine>
 #include <cstdint>
@@ -90,24 +91,7 @@ struct MemTxn {
 	void reset() { buffered.clear(); }
 };
 
-// ---- the ORACLE: IslandLease.lean `apply`, plus the adopt fence (same guard, tick jump) --------------
-struct RefRecord {
-	uint64_t owner, epoch, expiry, tick;
-};
-static std::pair<RefRecord, bool> refClaim(RefRecord r, uint64_t me, uint64_t now, uint64_t ttl) {
-	return { RefRecord{ me, r.epoch + 1, now + ttl, r.tick }, true }; // claim: epoch += 1, tick untouched
-}
-static std::pair<RefRecord, bool> refCommit(RefRecord r,
-                                            uint64_t me,
-                                            uint64_t e,
-                                            uint64_t prevTick,
-                                            uint64_t now,
-                                            uint64_t ttl) {
-	if (r.owner == me && r.epoch == e && r.tick == prevTick) {
-		return { RefRecord{ r.owner, r.epoch, now + ttl, r.tick + 1 }, true };
-	}
-	return { r, false };
-}
+// ---- the ORACLE: IslandLease.lean `apply` from IslandLeaseReference.h, plus the adopt fence below -----
 // adopt: the fence guard (owner == me AND epoch == e), then the tick is SET to `target` (not CAS'd).
 static std::pair<RefRecord, bool> refAdopt(RefRecord r,
                                            uint64_t me,
@@ -185,7 +169,7 @@ int main() {
 		    "adopt(7,e1) stale-epoch: FENCED", readRec(store), ref.first, o == netphys::LEASE_COMMITTED, ref.second);
 	}
 
-	// 3. slow_owner_fenced (IslandLease.lean, lines 227-231). Owner 7 is alive but slow; the ghost
+	// 3. slow_owner_fenced (IslandLease.lean). Owner 7 is alive but slow; the ghost
 	//    (wrongly) claims -> epoch 2; owner 7's later commit at epoch 1 is FENCED, writes nothing. Run the
 	//    whole serialized history on the REAL C++ and compare each step to the oracle.
 	{
