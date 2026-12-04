@@ -187,10 +187,15 @@
       netphysdDrv = fdb.overrideAttrs (old: {
         pname = "foundationdb-vsekai-netphysd";
         ninjaFlags = [ "netphysd" ]; # EXCLUDE_FROM_ALL target; built explicitly
+        # Ship the libfdb_c this build linked and point the RUNPATH at it. CMake's build-tree entry must go
+        # here, not in postFixup: the fixup audit that rejects build-directory references runs first.
         installPhase = ''
           runHook preInstall
-          mkdir -p "$out/bin"
+          mkdir -p "$out/bin" "$out/lib"
           cp "$(find . -name netphysd -type f -executable | head -1)" "$out/bin/netphysd"
+          cp lib/libfdb_c.so "$out/lib/"
+          storeRunpath=$(patchelf --print-rpath "$out/bin/netphysd" | tr ':' '\n' | { grep "^$NIX_STORE/" || true; } | paste -sd: -)
+          patchelf --set-rpath "$out/lib''${storeRunpath:+:$storeRunpath}" "$out/bin/netphysd"
           runHook postInstall
         '';
       });
