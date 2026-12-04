@@ -1,0 +1,123 @@
+name: netphys
+
+# Builds the netphysd sidecar and runs every netphys gate that needs no live FoundationDB, on each PR,
+# merge-queue entry and push to main. magic-nix-cache keeps the store paths built here in the GitHub
+# Actions cache, so a run whose sources match an earlier run on this ref or on main substitutes them.
+
+on:
+  pull_request:
+    branches:
+      - main
+  merge_group:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  netphysd-seal:
+    name: netphysd-seal
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@526118121621777ccd86f79b04685a9319637641 # v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Nix store cache (GitHub Actions cache)
+        uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
+        with:
+          use-flakehub: false
+          diagnostic-endpoint: ""
+
+      - name: Build .#netphysd
+        run: nix build --print-build-logs '.#netphysd' -o result-netphysd
+
+      - name: Every library netphysd needs resolves
+        run: |
+          readelf -d result-netphysd/bin/netphysd | grep -E 'NEEDED|RUNPATH'
+          LD_TRACE_LOADED_OBJECTS=1 result-netphysd/bin/netphysd | tee libraries.txt
+          if grep -q 'not found' libraries.txt; then exit 1; fi
+
+      - name: netphysd starts, serves and exits without a cluster
+        run: |
+          state="$RUNNER_TEMP/netphysd"
+          mkdir -p "$state"
+          head -c 32 /dev/urandom | base64 -w0 > "$state/ca-seed.b64"
+          NETPHYSD_RUN_SECONDS=3 NETPHYSD_CLUSTER_FILE="$state/absent.cluster" \
+            NETPHYSD_CERT_DIR="$state" NETPHYSD_CA_SEED_FILE="$state/ca-seed.b64" \
+            timeout 60 result-netphysd/bin/netphysd 2>&1 | tee netphysd.log
+          grep -q 'serving WebTransport' netphysd.log
+
+  netphys-tools:
+    name: netphys-tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@526118121621777ccd86f79b04685a9319637641 # v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Nix store cache (GitHub Actions cache)
+        uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
+        with:
+          use-flakehub: false
+          diagnostic-endpoint: ""
+
+      - name: Build the netphys tools (.#netphys-tools)
+        run: nix build --print-build-logs '.#netphys-tools' -o result-tools
+
+      - name: lease_differential
+        run: result-tools/bin/lease_differential
+
+      - name: merge_differential
+        run: result-tools/bin/merge_differential
+
+      - name: route_differential
+        run: result-tools/bin/route_differential
+
+      - name: ghost_differential
+        run: result-tools/bin/ghost_differential
+
+      - name: throw_across_proof
+        run: result-tools/bin/throw_across_proof
+
+      - name: ghost_replay_proof
+        run: result-tools/bin/ghost_replay_proof
+
+      - name: Restore the resident MuJoCo guest ELF
+        id: resident-guest
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: resident-guest/mjc_world_guest.elf
+          key: resident-guest-${{ hashFiles('.github/scripts/build-resident-guest.sh', 'fdbserver/workloads/guests/mjc_world_guest.c', 'fdbserver/workloads/guests/mjc_world_guest.build.sh') }}
+
+      - name: Install pixi
+        if: steps.resident-guest.outputs.cache-hit != 'true'
+        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          run-install: false
+
+      - name: Build the resident MuJoCo guest ELF
+        if: steps.resident-guest.outputs.cache-hit != 'true'
+        run: bash .github/scripts/build-resident-guest.sh resident-guest/mjc_world_guest.elf
+
+      - name: resident_proof determinism (double run, bit-identical per-tick digests)
+        timeout-minutes: 10
+        run: result-tools/bin/resident_proof resident-guest/mjc_world_guest.elf determinism
