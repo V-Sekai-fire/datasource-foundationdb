@@ -56,12 +56,21 @@
         "-Dbenchmark_ROOT=${pkgs.gbenchmark}"
       ];
 
+      # Files no build step reads stay out of src, so CI-, flake- and docs-only changes keep every
+      # derivation hash (and so its binary-cache entry).
+      fdbSource = pkgs.lib.fileset.toSource {
+        root = ./.;
+        fileset = pkgs.lib.fileset.difference ./. (
+          pkgs.lib.fileset.unions [ ./.github ./flake.nix ./flake.lock ./design ./AGENTS.md ./nix-dev.md ]
+        );
+      };
+
       # The default nixos-unstable stdenv is already gcc 16.2.0, which has the -fcoroutines FindCoroutines
       # needs (clang 21 dropped the flag); no stdenv override required.
       fdb = pkgs.stdenv.mkDerivation {
         pname = "foundationdb-vsekai";
         version = "8.0.1";
-        src = self;
+        src = fdbSource;
 
         nativeBuildInputs = with pkgs; [
           cmake
@@ -178,10 +187,37 @@
       netphysdDrv = fdb.overrideAttrs (old: {
         pname = "foundationdb-vsekai-netphysd";
         ninjaFlags = [ "netphysd" ]; # EXCLUDE_FROM_ALL target; built explicitly
+        # Ship the libfdb_c this build linked and point the RUNPATH at it. CMake's build-tree entry must go
+        # here, not in postFixup: the fixup audit that rejects build-directory references runs first.
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out/bin" "$out/lib"
+          cp "$(find . -name netphysd -type f -executable | head -1)" "$out/bin/netphysd"
+          cp lib/libfdb_c.so "$out/lib/"
+          storeRunpath=$(patchelf --print-rpath "$out/bin/netphysd" | tr ':' '\n' | { grep "^$NIX_STORE/" || true; } | paste -sd: -)
+          patchelf --set-rpath "$out/lib''${storeRunpath:+:$storeRunpath}" "$out/bin/netphysd"
+          runHook postInstall
+        '';
+      });
+
+      # .#netphys-tools — the header-only netphys gates (differential checks against the Lean oracles and
+      # the determinism proofs). No FDB, no network; built with netphysd's cmake flags; CI runs each per PR.
+      netphysToolTargets = [
+        "lease_differential"
+        "merge_differential"
+        "route_differential"
+        "ghost_differential"
+        "throw_across_proof"
+        "ghost_replay_proof"
+        "resident_proof"
+      ];
+      netphysToolsDrv = fdb.overrideAttrs (old: {
+        pname = "foundationdb-vsekai-netphys-tools";
+        ninjaFlags = netphysToolTargets;
         installPhase = ''
           runHook preInstall
           mkdir -p "$out/bin"
-          cp "$(find . -name netphysd -type f -executable | head -1)" "$out/bin/netphysd"
+          for tool in ${toString netphysToolTargets}; do cp "bin/$tool" "$out/bin/"; done
           runHook postInstall
         '';
       });
@@ -555,6 +591,7 @@ EOF
         mujoco-guest = mujocoGuestDrv;
         libnetphys = libnetphysDrv;
         netphysd = netphysdDrv;
+        netphys-tools = netphysToolsDrv;
         netphys-gate = netphysGateDrv;
 
         # Plan C/D Windows cross outputs (llvm-mingw). The toolchain + its cross deps are exposed too
