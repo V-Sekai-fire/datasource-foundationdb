@@ -183,25 +183,32 @@ inline uint64_t bigEndianU64(ByteView p_value) {
 
 } // namespace detail
 
+// The authority rows a cube's STATE frame carries: the controls of its holder (tag 4, 0 when none) and its
+// clock (tag 5).
+struct CubeAuthority {
+	uint32_t owner = 0;
+	uint64_t clock = 0;
+};
+
 /*
- * rebacApply — the REBAC authority commit, carved VERBATIM from HidamaWt.cpp:104-136 (Authority.lean:
- * holds=9, owner/controls=4, clock=5), made `Txn`-generic. The only edits versus the Flow original are
- * the seam swaps the carve mandates: `Transaction tr(cx)` + `tr.get/set/clear/commit` -> the `Txn&`
- * seam-A methods, `Optional<Value>` -> `std::optional<ByteString>`, and `catch (Error&) e.code()` ->
- * `catch (TxnError&) e.code`. The 1020 (not_committed) branch stays terminal CONFLICT -- never routed
- * through onError -- so the conflict is observable (the zero-forks proof). Logic unchanged.
+ * rebacApply — the REBAC authority commit of Authority.lean (holds=9, owner/controls=4, clock=5), generic
+ * over the seam-A Txn. The 1020 (not_committed) branch stays terminal CONFLICT -- never routed through
+ * onError -- so the conflict is observable (the zero-forks proof). A commit reports the controls and the
+ * clock it wrote through r_committed, so netphysd keeps the rows without reading them back.
  */
 template <class Txn>
 typename Txn::template Result<int> rebacApply(Txn& p_txn,
                                               uint32_t p_zone,
                                               uint32_t p_gid,
                                               uint32_t p_player,
-                                              int p_action) {
+                                              int p_action,
+                                              CubeAuthority* r_committed = nullptr) {
 	try {
 		std::optional<ByteString> holds = co_await p_txn.get(detail::authKey(9, p_zone, p_gid));
 		std::optional<ByteString> owner = co_await p_txn.get(detail::authKey(4, p_zone, p_gid));
 		std::optional<ByteString> clock = co_await p_txn.get(detail::authKey(5, p_zone, p_gid));
 		uint64_t clockValue = clock.has_value() ? detail::bigEndianU64(*clock) : 0;
+		uint32_t controller = owner.has_value() ? detail::bigEndianU32(*owner) : 0;
 		bool blocked = holds.has_value() && detail::bigEndianU32(*holds) != p_player; // held by another
 		if (p_action == ACTION_GRAB || p_action == ACTION_TAKE) {
 			if (blocked) {
@@ -211,8 +218,8 @@ typename Txn::template Result<int> rebacApply(Txn& p_txn,
 				p_txn.set(detail::authKey(9, p_zone, p_gid), detail::valueU32(p_player));
 			}
 			p_txn.set(detail::authKey(4, p_zone, p_gid), detail::valueU32(p_player)); // a grab takes controls too
+			controller = p_player;
 		} else if (p_action == ACTION_STATE) {
-			uint32_t controller = owner.has_value() ? detail::bigEndianU32(*owner) : 0;
 			if (controller != p_player) {
 				co_return OUT_DENIED;
 			}
@@ -225,6 +232,9 @@ typename Txn::template Result<int> rebacApply(Txn& p_txn,
 		}
 		p_txn.set(detail::authKey(5, p_zone, p_gid), detail::valueU64(clockValue + 1));
 		co_await p_txn.commit();
+		if (r_committed != nullptr) {
+			*r_committed = CubeAuthority{ controller, clockValue + 1 };
+		}
 		co_return OUT_COMMITTED;
 	} catch (TxnError& error) {
 		if (error.code == TXN_NOT_COMMITTED) {
@@ -276,8 +286,8 @@ public:
 
 	// ---- seam A: authority, all relational, all through Txn (co_await'd; no flow type named) --------
 
-	// The REBAC authority commit. Free function netphys::rebacApply(Txn&, ...) (carve of HidamaWt.cpp);
-	// this member forwards to it, so a driver can route GRAB/TAKE/STATE/RELEASE through the core.
+	// The REBAC authority commit. Free function netphys::rebacApply(Txn&, ...); this member forwards to it,
+	// so a driver can route GRAB/TAKE/STATE/RELEASE through the core.
 	typename Txn::template Result<int> routeAuthority(Txn& p_txn, uint32_t p_gid, uint32_t p_player, int p_action) {
 		co_return co_await rebacApply(p_txn, worldZone, p_gid, p_player, p_action);
 	}

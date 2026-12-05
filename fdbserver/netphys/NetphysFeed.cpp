@@ -82,6 +82,7 @@ bool SpaceFeed::receive(const uint8_t* p_bytes,
 		fz_quic_set_datagram_receiver(session.quic, &SpaceFeed::collectDatagram, this);
 		found = sessions.emplace(key, session).first;
 		created = true;
+		sessionsCreated++;
 	}
 	receivingKey = key;
 	fz_quic_incoming(found->second.quic, p_bytes, p_count, p_fromIp, p_fromPort, localIp, localPort, p_nowUs);
@@ -100,6 +101,12 @@ size_t SpaceFeed::reapClosed() {
 		}
 	}
 	return freed;
+}
+
+size_t SpaceFeed::takeSessionsUp() {
+	size_t created = sessionsCreated;
+	sessionsCreated = 0;
+	return created;
 }
 
 void SpaceFeed::collectDatagram(void* p_feed, const uint8_t* p_bytes, size_t p_count) {
