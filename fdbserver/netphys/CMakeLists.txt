@@ -147,6 +147,14 @@ add_executable(store_tuple_differential tools/store_tuple_differential.cpp)
 target_include_directories(store_tuple_differential PRIVATE ${CMAKE_SOURCE_DIR})
 set_target_properties(store_tuple_differential PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
+# ---- store_catalog_differential: the store v1 catalog against the Lean spec's rows corpus (a test driver) ----
+# Replays the rows corpus (tools/store-rows-v1.txt, generated from domain/spec/Hidama/StoreRowCases.lean in
+# hidama-fdb) through StoreCatalog.h: each `schema` row joins or is refused and each row decodes or is
+# rejected as the spec answers, and a planted row read before its `schema` row is rejected, then decodes.
+add_executable(store_catalog_differential tools/store_catalog_differential.cpp)
+target_include_directories(store_catalog_differential PRIVATE ${CMAKE_SOURCE_DIR})
+set_target_properties(store_catalog_differential PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
 # ---- space_feed_proof: netphysd's session table over real fz engines (a test driver, NOT deployed) ----
 # An in-memory network and a virtual clock: no FDB, no sockets. Links libnetphys. Built explicitly.
 add_executable(space_feed_proof tools/space_feed_proof.cpp)

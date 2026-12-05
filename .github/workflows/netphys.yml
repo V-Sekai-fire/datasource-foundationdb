@@ -139,6 +139,9 @@ jobs:
       - name: store_tuple_differential (the store v1 tuple codec against the spec's corpus)
         run: result-tools/bin/store_tuple_differential fdbserver/netphys/tools/store-tuple-v1.txt
 
+      - name: store_catalog_differential (the store v1 catalog against the spec's rows corpus)
+        run: result-tools/bin/store_catalog_differential fdbserver/netphys/tools/store-rows-v1.txt
+
       - name: Build the bring-up binaries (.#seed, .#netphys-wtclient) and start each
         run: |
           nix build --print-build-logs '.#seed' -o result-seed
