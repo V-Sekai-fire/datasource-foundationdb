@@ -308,13 +308,13 @@ inline std::optional<StoreInteger> parseIntegerAt(uint8_t p_code, const std::vec
 	const StoreInteger base = (StoreInteger)1 << (8 * width); // 256^width
 	const StoreInteger lead = (StoreInteger)1 << (8 * (width - 1)); // 256^(width-1)
 	if (negative) {
-		StoreInteger complement = (StoreInteger)raw;
+		StoreInteger complement = raw;
 		if (complement + lead >= base) {
 			return std::nullopt;
 		}
 		return -(base - 1 - complement);
 	}
-	StoreInteger magnitude = (StoreInteger)raw;
+	StoreInteger magnitude = raw;
 	if (magnitude < lead) {
 		return std::nullopt;
 	}
