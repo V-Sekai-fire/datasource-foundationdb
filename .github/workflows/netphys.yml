@@ -133,6 +133,9 @@ jobs:
       - name: ghost_replay_proof
         run: result-tools/bin/ghost_replay_proof
 
+      - name: space_feed_proof
+        run: result-tools/bin/space_feed_proof
+
       - name: Build the bring-up binaries (.#seed, .#netphys-wtclient) and start each
         run: |
           nix build --print-build-logs '.#seed' -o result-seed

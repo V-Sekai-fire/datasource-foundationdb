@@ -11,6 +11,7 @@
 # wire codecs (now) and the carved RelEngine evaluator (once FENCE lands + the box frees).
 add_library(netphys STATIC
   NetphysWire.cpp
+  NetphysFeed.cpp
   # The carved COMPUTE layer is header-only, by necessity: the interpreter (FlowRV.h), the relational
   # evaluator (RelEngine.h) and the core (NetphysCore.h: rebacApply / doGuardedCommit / query / the ELF
   # asset fold / the 64 Hz tick / the fz edge pump) are all TEMPLATED over the NetphysTxn concept (seam
@@ -119,6 +120,13 @@ set_target_properties(ghost_differential PROPERTIES EXCLUDE_FROM_ALL TRUE)
 add_executable(ghost_replay_proof tools/ghost_replay_proof.cpp)
 target_include_directories(ghost_replay_proof PRIVATE ${CMAKE_SOURCE_DIR})
 set_target_properties(ghost_replay_proof PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+# ---- space_feed_proof: netphysd's session table over real fz engines (a test driver, NOT deployed) ----
+# An in-memory network and a virtual clock: no FDB, no sockets. Links libnetphys. Built explicitly.
+add_executable(space_feed_proof tools/space_feed_proof.cpp)
+target_include_directories(space_feed_proof PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(space_feed_proof PRIVATE netphys)
+set_target_properties(space_feed_proof PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
 # ---- route_differential: the Stage F Morton-placement + lease-routing gate (a test driver) -----------
 # Runs the REAL Morton encoder (NetphysMorton.h) and the routing reads (NetphysRoute.h) over the same

@@ -24,6 +24,7 @@
 #include "fdbserver/netphys/IIoDriver.h"
 #include "fdbserver/netphys/INetphysTxn.h"
 #include "fdbserver/netphys/NetphysCore.h"
+#include "fdbserver/netphys/NetphysFeed.h"
 #include "fdbserver/netphys/NetphysMerge.h" // Stage D: the predictive merge/split broad-phase (pure)
 #include "fdbserver/netphys/NetphysMorton.h" // Stage F: the Z-order island placement key
 #include "fdbserver/netphys/NetphysRoute.h" // Stage F: node-endpoint + placement directory reads
@@ -380,7 +381,6 @@ T runToCompletion(LoopState& loop, int epollFd, CTask<T>& task, T onTimeout) {
 // vel[3] i16 LE @24 + rot[3] i16 LE @30), plus owner/clock, assembled into the 100-byte EntityPacket.
 constexpr uint8_t TF_TAG = 10;
 constexpr int TF_LEN = 36;
-constexpr uint8_t CLASS_PROP = 4;
 // Stage F: a netphysd-level reply outcome ABOVE the carved OUT_ space (OUT_COMMITTED..OUT_ERR = 0..3).
 // A node that is not the island's owner answers a request with this so the client re-resolves the
 // owner endpoint from discovery and reconnects there -- the forward half of direct-or-forward.
@@ -431,7 +431,7 @@ CTask<netphys::EntityPacket> snapshotCube(FdbCTxn& txn, uint32_t zone, uint32_t 
 	std::optional<netphys::ByteString> clock = co_await txn.get(netphys::detail::authKey(5, zone, gid));
 	std::optional<netphys::ByteString> transform = co_await readTransform(txn, zone, gid);
 	uint32_t own = owner.has_value() ? netphys::detail::bigEndianU32(*owner) : 0;
-	packet.classOwner = ((uint32_t)CLASS_PROP << 24) | (own & 0xffffff);
+	packet.classOwner = ((uint32_t)netphys::CLASS_PROP << 24) | (own & 0xffffff);
 	packet.hlc = clock.has_value() ? netphys::detail::bigEndianU64(*clock) : 0;
 	if (transform.has_value() && transform->size() >= TF_LEN) {
 		const uint8_t* b = (const uint8_t*)transform->data();
@@ -590,7 +590,7 @@ std::string envOr(const char* name, const char* fallback) {
 // at runtime into a mounted cert dir, and SIGHUP / the reload tick re-mints the short-lived leaf from
 // the SAME seeded CA (stable root, new serial) so rotation needs no restart and drops no live session.
 struct CertState {
-	char root[8192] = {}, sCert[8192] = {}, sKey[8192] = {}, cCert[8192] = {}, cKey[8192] = {};
+	netphys::SessionLeaves leaves;
 	std::string hash; // current server-leaf SHA-256 (base64url), served at the discovery endpoint
 	int64_t mintedAt = 0;
 };
@@ -636,27 +636,14 @@ size_t readSeedB64(const std::string& path, unsigned char out[32]) {
 // Mint a fresh server + client leaf from the (stable, seeded) CA into `certDir`, update the live state.
 // The CA root is stable across calls (same seed), so a rotated leaf keeps every client's trust anchor.
 bool mintLeaves(fz_ca* ca, int64_t now, int64_t seconds, const std::string& certDir, CertState& out) {
-	char csr[8192];
-	if (fz_ca_root_pem(ca, out.root, sizeof out.root) < 0)
+	if (!netphys::issueSessionLeaves(ca, now, seconds, out.leaves))
 		return false;
-	fz_key* sk = fz_key_new();
-	fz_key_csr_pem(sk, "server.fdb.fabric.internal", csr, sizeof csr);
-	fz_key_pem(sk, out.sKey, sizeof out.sKey);
-	bool okS = fz_ca_issue(ca, csr, "server.fdb.fabric.internal", now - 60, seconds, out.sCert, sizeof out.sCert) >= 0;
-	fz_key_free(sk);
-	fz_key* ck = fz_key_new();
-	fz_key_csr_pem(ck, "client.fdb.fabric.internal", csr, sizeof csr);
-	fz_key_pem(ck, out.cKey, sizeof out.cKey);
-	bool okC = fz_ca_issue(ca, csr, "client.fdb.fabric.internal", now - 60, seconds, out.cCert, sizeof out.cCert) >= 0;
-	fz_key_free(ck);
-	if (!okS || !okC)
-		return false;
-	writeFile(certDir + "/root.pem", out.root);
-	writeFile(certDir + "/server-cert.pem", out.sCert);
-	writeFile(certDir + "/server-key.pem", out.sKey);
-	writeFile(certDir + "/client-cert.pem", out.cCert);
-	writeFile(certDir + "/client-key.pem", out.cKey);
-	out.hash = certHashB64Url(out.sCert);
+	writeFile(certDir + "/root.pem", out.leaves.root);
+	writeFile(certDir + "/server-cert.pem", out.leaves.serverCertificate);
+	writeFile(certDir + "/server-key.pem", out.leaves.serverKey);
+	writeFile(certDir + "/client-cert.pem", out.leaves.clientCertificate);
+	writeFile(certDir + "/client-key.pem", out.leaves.clientKey);
+	out.hash = certHashB64Url(out.leaves.serverCertificate);
 	out.mintedAt = now;
 	writeFile(certDir + "/server-cert-hash.b64url", out.hash.c_str());
 	return true;
@@ -1295,40 +1282,18 @@ int main(int argc, char** argv) {
 	}
 	uint64_t lastLeasePassMs = nowMs();
 
-	// 6. the server epoll loop: one fz_quic server engine per browser peer (demuxed by source address).
-	struct ServerPeer {
-		fz_quic* quic = nullptr;
-		uint32_t ip = 0;
-		uint16_t port = 0;
-	};
-	std::map<uint64_t, ServerPeer> peers;
-	auto pumpPeer = [&](ServerPeer& p, uint64_t t) {
-		uint8_t buf[2048];
-		for (int round = 0; round < 64; round++) {
-			size_t count = 0;
-			uint32_t toIp = 0;
-			uint16_t toPort = 0;
-			fz_quic_prepare(p.quic, t, buf, sizeof buf, &count, &toIp, &toPort);
-			if (count == 0)
-				break;
-			ioDriver.udp_send(toIp, toPort, buf, count);
-		}
-	};
-	auto broadcast = [&](const netphys::EntityPacket& pkt, uint64_t t) {
-		uint8_t bytes[netphys::ENTITY_PACKET_BYTES];
-		netphys::encodeEntityPacket(pkt, bytes);
-		for (auto& kv : peers)
-			if (fz_quic_session(kv.second.quic) == FZ_WT_UP)
-				fz_quic_send_datagram(kv.second.quic, bytes, netphys::ENTITY_PACKET_BYTES);
-		for (auto& kv : peers)
-			pumpPeer(kv.second, t);
-	};
+	// 6. the server epoll loop. `peers` holds the sessions of the space (NetphysFeed.h): one fz_quic server
+	//    engine per peer address.
+	netphys::SpaceFeed peers(
+	    SERVER_IP, port, [&](uint32_t p_toIp, uint16_t p_toPort, const uint8_t* p_bytes, size_t p_count) {
+		    ioDriver.udp_send(p_toIp, p_toPort, p_bytes, p_count);
+	    });
 
 	// Stage F direct-or-forward: a request reached this node for an island it does NOT host. If the lease
 	// names another owner, answer with an OUT_REDIRECT reply so the client re-resolves that owner's
 	// endpoint from discovery and reconnects there -- this node never serves an island it lacks the lease
 	// for. Returns true when a redirect was sent (an unleased zone is dropped silently, as before).
-	auto sendRedirect = [&](ServerPeer& p, uint32_t zone, uint32_t gid, uint64_t t) -> bool {
+	auto sendRedirect = [&](netphys::SpaceSession& p, uint32_t zone, uint32_t gid, uint64_t t) -> bool {
 		if (!leaseMode) {
 			return false;
 		}
@@ -1343,8 +1308,7 @@ int main(int argc, char** argv) {
 		}
 		uint8_t reply[netphys::WIRE_REPLY_BYTES];
 		netphys::encodeReply(OUT_REDIRECT, gid, reply);
-		fz_quic_send_datagram(p.quic, reply, sizeof reply);
-		pumpPeer(p, t);
+		peers.sendTo(p, reply, sizeof reply, t);
 		std::fprintf(stderr,
 		             "netphysd: node %llu REDIRECT zone=%u -> owner node %llu (not hosted here)\n",
 		             (unsigned long long)nodeId,
@@ -1638,11 +1602,7 @@ int main(int argc, char** argv) {
 			if (islandWait < waitUs)
 				waitUs = islandWait;
 		}
-		for (auto& kv : peers) {
-			uint64_t wake = fz_quic_next_wake(kv.second.quic, nowUs);
-			if (wake > nowUs && wake - nowUs < waitUs)
-				waitUs = wake - nowUs;
-		}
+		waitUs = peers.untilNextWakeUs(nowUs, waitUs);
 		int timeoutMs = (int)((waitUs + 999) / 1000); // round up; 0 only when a tick is due right now
 		if (timeoutMs > 1000)
 			timeoutMs = 1000; // cap so SIGHUP / cert rotation still gets serviced when fully idle
@@ -1760,24 +1720,19 @@ int main(int argc, char** argv) {
 				close(conn);
 			}
 		}
-		// drain inbound UDP: demux to the engine for the sending address (create one on first contact).
+		// drain inbound UDP: demux to the session for the sending address (create one on first contact).
+		netphys::SessionCredentials credentials;
+		credentials.certificatePem = cert.leaves.serverCertificate;
+		credentials.keyPem = cert.leaves.serverKey;
+		credentials.rootPem = cert.leaves.root;
+		credentials.requireClientCertificate = requireClientCert != 0; // false => browsers (no client cert) OK
 		for (int round = 0; round < 256; round++) {
 			uint32_t fromIp = 0;
 			uint16_t fromPort = 0;
 			size_t n = ioDriver.udp_poll(&fromIp, &fromPort, packet, sizeof packet);
 			if (n == 0)
 				break;
-			uint64_t key = ((uint64_t)fromIp << 16) | fromPort;
-			auto it = peers.find(key);
-			if (it == peers.end()) {
-				ServerPeer sp;
-				sp.ip = fromIp;
-				sp.port = fromPort;
-				sp.quic = fz_quic_new(1, cert.sCert, cert.sKey, cert.root, t);
-				if (!sp.quic)
-					continue;
-				fz_quic_set_require_client_cert(sp.quic, requireClientCert); // 0 => browsers (no client cert) OK
-				it = peers.emplace(key, sp).first;
+			if (peers.receive(packet, n, fromIp, fromPort, credentials, t)) {
 				for (std::pair<const uint32_t, Island>& island : islands)
 					island.second.forceBroadcast = true; // send this late joiner every island, even if quiescent
 				std::fprintf(stderr,
@@ -1788,13 +1743,15 @@ int main(int argc, char** argv) {
 				             fromIp & 255,
 				             fromPort);
 			}
-			fz_quic_incoming(it->second.quic, packet, n, fromIp, fromPort, SERVER_IP, port, t);
 		}
-		// pump every peer, then serve any authority request / transform push sitting on its engine.
-		for (auto& kv : peers)
-			pumpPeer(kv.second, t);
+		// pump every session and free the closed ones, then serve any authority request / transform push
+		// sitting on a session.
+		peers.flush(t);
+		size_t freedSessions = peers.reapClosed();
+		if (freedSessions > 0)
+			std::fprintf(stderr, "netphysd: freed %zu closed sessions (%zu live)\n", freedSessions, peers.size());
 		for (auto& kv : peers) {
-			ServerPeer& p = kv.second;
+			netphys::SpaceSession& p = kv.second;
 			if (fz_quic_session(p.quic) != FZ_WT_UP)
 				continue;
 			uint8_t got[2048];
@@ -1889,15 +1846,14 @@ int main(int argc, char** argv) {
 				}
 				uint8_t reply[netphys::WIRE_REPLY_BYTES];
 				netphys::encodeReply((uint8_t)outcome, rgid, reply);
-				fz_quic_send_datagram(p.quic, reply, sizeof reply);
-				pumpPeer(p, t);
+				peers.sendTo(p, reply, sizeof reply, t);
 				if (outcome == netphys::OUT_COMMITTED && rawAction != 4) {
 					FDBTransaction* t3 = freshTxn();
 					FdbCTxn tx{ t3 };
 					CTask<netphys::EntityPacket> snap = snapshotCube(tx, rzone, rgid);
 					netphys::EntityPacket pkt = runToCompletion(loop, epollFd, snap, netphys::EntityPacket{});
 					fdb_transaction_destroy(t3);
-					broadcast(pkt, t);
+					peers.publishPacket(pkt, t);
 					broadcasts++;
 				}
 			} else if (n >= (size_t)netphys::ENTITY_PACKET_BYTES) {
@@ -2118,7 +2074,7 @@ int main(int argc, char** argv) {
 						CTask<netphys::EntityPacket> snap = snapshotCube(tx2, island.zone, pose.gid);
 						netphys::EntityPacket pkt = runToCompletion(loop, epollFd, snap, netphys::EntityPacket{});
 						fdb_transaction_destroy(ts);
-						broadcast(pkt, t);
+						peers.publishPacket(pkt, t);
 						broadcasts++;
 					}
 				}
@@ -2165,8 +2121,6 @@ int main(int argc, char** argv) {
 	             (unsigned long long)served,
 	             (unsigned long long)broadcasts,
 	             peers.size());
-	for (auto& kv : peers)
-		fz_quic_free(kv.second.quic);
 	fz_ca_free(ca);
 	if (hashFd >= 0)
 		close(hashFd);

@@ -26,6 +26,9 @@ namespace netphys {
 
 enum WireOp : uint8_t { OP_GRAB = 0, OP_TAKE = 1, OP_STATE = 2, OP_RELEASE = 3 };
 
+// The class byte of a cube on the STATE feed (EntityPacket.lean `prop`).
+constexpr uint8_t CLASS_PROP = 4;
+
 constexpr int ENTITY_PACKET_BYTES = 100;
 constexpr int WIRE_REQUEST_BYTES = 13;
 constexpr int WIRE_REPLY_BYTES = 5;
