@@ -78,10 +78,25 @@
         fileset = fdbFileset;
       };
 
-      # The library build never reads fdbserver/netphys, so its source leaves it out: a netphys-only edit
-      # keeps libfdb_c's derivation hash and the binary cache serves it. The root CMakeLists guards the
-      # add_subdirectory for the missing directory.
-      libfdbSource = pkgs.lib.fileset.difference fdbFileset ./fdbserver/netphys;
+      # The tree without the hidama code (hidamaPaths, below). No step of the library build reads that code, so
+      # .#libfdb_c, the runtime exports and .#fdbserver-lib build from this source: an edit to hidama code keeps
+      # their derivation hashes, and the binary cache keeps serving them. The root CMakeLists guards the
+      # add_subdirectory of fdbserver/netphys, and withoutHidamaPostPatch removes the two lines that name the rest.
+      hidamaFreeSource = pkgs.lib.fileset.toSource {
+        root = ./.;
+        fileset = pkgs.lib.fileset.difference fdbFileset (pkgs.lib.fileset.unions hidamaPaths);
+      };
+
+      # The two lines of the tree that name the hidama code; after them the build is upstream's. --replace-fail
+      # stops the build if either line changes or moves, so an output built from hidamaFreeSource can never link
+      # hidama code unnoticed.
+      withoutHidamaPostPatch = ''
+        substituteInPlace CMakeLists.txt --replace-fail \
+          'add_subdirectory(contrib/fz)  # spike 5014: fz WebTransport/QUIC libs for the HidamaWt in-sim workload' ""
+        substituteInPlace fdbserver/workloads/CMakeLists.txt --replace-fail \
+          $'  fdbserver_mocks3\n  fz_ca    # spike 5014: HidamaWt in-sim CA + QUIC (headers propagate PUBLIC from these targets)\n  fz_quic\n  netphys) # Plan I Stage 2: the ONE sanctioned place libnetphys meets fdbserver internals (the gate)' \
+          '  fdbserver_mocks3)'
+      '';
 
       # The default nixos-unstable stdenv is already gcc 16.2.0, which has the -fcoroutines FindCoroutines
       # needs (clang 21 dropped the flag); no stdenv override required.
@@ -159,12 +174,10 @@
         dontStrip = false;
       };
 
-      # .#libfdb_c: the same build over the netphys-free source.
+      # .#libfdb_c: the same build over the hidama-free source.
       fdb = fdbTree.overrideAttrs (old: {
-        src = pkgs.lib.fileset.toSource {
-          root = ./.;
-          fileset = libfdbSource;
-        };
+        src = hidamaFreeSource;
+        postPatch = old.postPatch + withoutHidamaPostPatch;
       });
 
       # The simulation server: the same from-scratch 8.0 derivation, but built to the `fdbserver` binary
@@ -186,7 +199,7 @@
       # fdbclient archives with every archive and header they need, and lib/cmake/FdbRuntime, whose IMPORTED
       # target fdb::client carries the flags and defines the archives were compiled with. The build adds
       # packaging/fdb-runtime/export, a main() that links fdbclient, and export_runtime.py copies what
-      # ninja's commands for it name. Same netphys-free source as .#libfdb_c.
+      # ninja's commands for it name. Same hidama-free source as .#libfdb_c.
       fdbRuntimeExport = ./packaging/fdb-runtime/export;
       fdbRuntime = fdb.overrideAttrs (old: {
         pname = "foundationdb-vsekai-fdb-runtime";
@@ -217,7 +230,7 @@
 
       # The hidama code in this tree, named once: fz, netphys, and the workloads, test files and guests of
       # FlowQuicUdp, FlowRVStore, HidamaWt, NetphysCompute, NetphysServer and RelEngine. The cut moves it to
-      # the hidama-* repositories. Until then only .#fdbserver-lib leaves it out.
+      # the hidama-* repositories. Until then the outputs built from hidamaFreeSource leave it out.
       hidamaPaths = [
         ./contrib/fz
         ./fdbserver/netphys
@@ -252,19 +265,8 @@
       fdbServerLibGate = ./packaging/fdbserver-lib/gate;
       fdbServerLib = fdbserverDrv.overrideAttrs (old: {
         pname = "foundationdb-vsekai-fdbserver-lib";
-        src = pkgs.lib.fileset.toSource {
-          root = ./.;
-          fileset = pkgs.lib.fileset.difference fdbFileset (pkgs.lib.fileset.unions hidamaPaths);
-        };
-        # The two lines that name the hidama code; after them the link list is upstream's. --replace-fail stops
-        # the build if either line changes or moves, so this output can never link hidama code unnoticed.
-        postPatch = old.postPatch + ''
-          substituteInPlace CMakeLists.txt --replace-fail \
-            'add_subdirectory(contrib/fz)  # spike 5014: fz WebTransport/QUIC libs for the HidamaWt in-sim workload' ""
-          substituteInPlace fdbserver/workloads/CMakeLists.txt --replace-fail \
-            $'  fdbserver_mocks3\n  fz_ca    # spike 5014: HidamaWt in-sim CA + QUIC (headers propagate PUBLIC from these targets)\n  fz_quic\n  netphys) # Plan I Stage 2: the ONE sanctioned place libnetphys meets fdbserver internals (the gate)' \
-            '  fdbserver_mocks3)'
-        '';
+        src = hidamaFreeSource;
+        postPatch = old.postPatch + withoutHidamaPostPatch;
         # The archives include openssl's headers, and the link names openssl's and jemalloc's libraries.
         propagatedBuildInputs = [ pkgs.openssl pkgs.jemalloc ];
         installPhase = ''
