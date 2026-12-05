@@ -285,6 +285,55 @@ typename Txn::template Result<int> leaseCommitTick(
 	}
 }
 
+// The state writes an owner's world staged when it stepped from the chain's tick, and whether an earlier
+// send of them may have landed.
+struct StagedTick {
+	std::vector<std::pair<ByteString, std::optional<ByteString>>> stateWrites;
+	bool sent = false;
+};
+
+/*
+ * IslandTickChain — one island's tick commits as netphysd's owner loop drives them: the epoch the node
+ * holds, the durable tick it commits from, and the attempt its world staged. Each turn the loop asks
+ * stepsWorld(); when the world steps, the loop stages the turn's writes, sends them with
+ * leaseCommitStaged, and hands the outcome to resolve(). tools/lease_differential.cpp drives this same
+ * struct through hidama-fdb #138's owner-loop schedules.
+ */
+struct IslandTickChain {
+	uint64_t epoch = 0;
+	uint64_t tick = 0;
+	std::optional<StagedTick> staged;
+
+	bool stepsWorld() const { return true; }
+	void stage(std::vector<std::pair<ByteString, std::optional<ByteString>>> p_stateWrites) {
+		staged = StagedTick{ std::move(p_stateWrites), false };
+	}
+	// A commit advances the tick. Any other outcome drops the attempt too, so after a LEASE_CONFLICT the
+	// world steps again and stages new writes from the same tick.
+	void resolve(int p_outcome) {
+		switch (p_outcome) {
+		case LEASE_COMMITTED:
+			tick++;
+			break;
+		default:
+			break;
+		}
+		staged.reset();
+	}
+};
+
+// Send the chain's staged attempt as the fenced per-tick commit from the chain's tick.
+template <class Txn>
+typename Txn::template Result<int> leaseCommitStaged(Txn& p_txn,
+                                                     uint32_t p_zone,
+                                                     uint64_t p_me,
+                                                     IslandTickChain const& p_chain,
+                                                     uint64_t p_nowMs,
+                                                     uint64_t p_ttlMs) {
+	co_return co_await leaseCommitTick(
+	    p_txn, p_zone, p_me, p_chain.epoch, p_chain.tick, p_nowMs, p_ttlMs, p_chain.staged->stateWrites);
+}
+
 /*
  * adoptCheckpoint — Plan I Stage E: a hot ghost that already holds the island's current real-time state
  * jumps the durable tick STRAIGHT to `p_tick` in ONE fenced txn, with no per-tick CAS replay of the

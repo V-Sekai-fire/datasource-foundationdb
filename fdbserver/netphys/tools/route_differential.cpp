@@ -11,6 +11,7 @@
 #include "fdbserver/netphys/NetphysLease.h"
 #include "fdbserver/netphys/NetphysMorton.h"
 #include "fdbserver/netphys/NetphysRoute.h"
+#include "fdbserver/netphys/tools/MemTxn.h"
 
 #include <coroutine>
 #include <cstdint>
@@ -24,68 +25,6 @@ using netphys::ByteString;
 using netphys::ByteView;
 using netphys::TxnError;
 using netphys::Unit;
-
-// ---- the synchronous eager coroutine Result + in-memory Txn, identical to lease_differential.cpp ----
-template <class T>
-struct Sync {
-	struct promise_type {
-		T value{};
-		Sync get_return_object() { return Sync{ std::coroutine_handle<promise_type>::from_promise(*this) }; }
-		std::suspend_never initial_suspend() noexcept { return {}; }
-		std::suspend_always final_suspend() noexcept { return {}; }
-		void return_value(T p_value) { value = std::move(p_value); }
-		void unhandled_exception() { std::terminate(); }
-	};
-	std::coroutine_handle<promise_type> handle;
-	explicit Sync(std::coroutine_handle<promise_type> p_handle) : handle(p_handle) {}
-	Sync(Sync&& p_other) noexcept : handle(p_other.handle) { p_other.handle = nullptr; }
-	Sync(const Sync&) = delete;
-	~Sync() {
-		if (handle) {
-			handle.destroy();
-		}
-	}
-	bool await_ready() const noexcept { return true; }
-	void await_suspend(std::coroutine_handle<>) const noexcept {}
-	T await_resume() { return std::move(handle.promise().value); }
-	T get() { return std::move(handle.promise().value); }
-};
-
-struct MemTxn {
-	std::map<std::string, std::string>* store;
-	std::map<std::string, std::optional<std::string>> buffered;
-
-	template <class T>
-	using Result = Sync<T>;
-
-	Sync<std::optional<ByteString>> get(ByteView p_key) {
-		std::string key(p_key);
-		auto b = buffered.find(key);
-		if (b != buffered.end()) {
-			co_return b->second.has_value() ? std::optional<ByteString>(*b->second) : std::optional<ByteString>{};
-		}
-		auto s = store->find(key);
-		co_return s != store->end() ? std::optional<ByteString>(s->second) : std::optional<ByteString>{};
-	}
-	void set(ByteView p_key, ByteView p_value) { buffered[std::string(p_key)] = std::string(p_value); }
-	void clear(ByteView p_key) { buffered[std::string(p_key)] = std::nullopt; }
-	Sync<Unit> commit() {
-		for (auto const& w : buffered) {
-			if (w.second.has_value()) {
-				(*store)[w.first] = *w.second;
-			} else {
-				store->erase(w.first);
-			}
-		}
-		buffered.clear();
-		co_return Unit{};
-	}
-	Sync<Unit> onError(int) {
-		buffered.clear();
-		co_return Unit{};
-	}
-	void reset() { buffered.clear(); }
-};
 
 static int g_fail = 0;
 static void expect(const char* p_what, bool p_ok) {
