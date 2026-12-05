@@ -133,6 +133,21 @@ jobs:
       - name: ghost_replay_proof
         run: result-tools/bin/ghost_replay_proof
 
+      - name: Build the bring-up binaries (.#seed, .#netphys-wtclient) and start each
+        run: |
+          nix build --print-build-logs '.#seed' -o result-seed
+          nix build --print-build-logs '.#netphys-wtclient' -o result-wtclient
+          # Neither binary has a --help; run each bare. A cluster or server that is absent makes it exit or
+          # time out, which is fine. 126 and 127 mean the binary or one of its libraries does not load.
+          for binary in result-seed/bin/seed result-wtclient/bin/netphys_wtclient; do
+            readelf -d "$binary" | grep -E 'NEEDED|RUNPATH'
+            if LD_TRACE_LOADED_OBJECTS=1 "$binary" | grep -q 'not found'; then exit 1; fi
+            status=0
+            timeout 20 "$binary" </dev/null >/dev/null 2>&1 || status=$?
+            echo "$binary exited with $status"
+            if [ "$status" = 126 ] || [ "$status" = 127 ]; then exit 1; fi
+          done
+
       - name: Restore the resident MuJoCo guest ELF
         id: resident-guest
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
