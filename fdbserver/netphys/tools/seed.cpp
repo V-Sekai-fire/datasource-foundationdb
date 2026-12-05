@@ -61,16 +61,18 @@ static void doTxn(F build) {
 	FDBTransaction* tr = nullptr;
 	check(fdb_database_create_transaction(g_db, &tr), "create_txn");
 	for (;;) {
-		build(tr);
-		FDBFuture* cf = fdb_transaction_commit(tr);
-		check(fdb_future_block_until_ready(cf), "commit_block");
-		fdb_error_t ce = fdb_future_get_error(cf);
-		fdb_future_destroy(cf);
-		if (ce == 0) {
+		fdb_error_t error = build(tr);
+		if (!error) {
+			FDBFuture* cf = fdb_transaction_commit(tr);
+			check(fdb_future_block_until_ready(cf), "commit_block");
+			error = fdb_future_get_error(cf);
+			fdb_future_destroy(cf);
+		}
+		if (!error) {
 			fdb_transaction_destroy(tr);
 			return;
 		}
-		FDBFuture* ef = fdb_transaction_on_error(tr, ce);
+		FDBFuture* ef = fdb_transaction_on_error(tr, error);
 		check(fdb_future_block_until_ready(ef), "onerror_block");
 		fdb_error_t ee = fdb_future_get_error(ef);
 		fdb_future_destroy(ef);
@@ -79,6 +81,18 @@ static void doTxn(F build) {
 }
 static void setKV(FDBTransaction* tr, const std::string& k, const std::string& v) {
 	fdb_transaction_set(tr, (const uint8_t*)k.data(), (int)k.size(), (const uint8_t*)v.data(), (int)v.size());
+}
+
+static fdb_error_t keyPresent(FDBTransaction* tr, const std::string& key, bool& result) {
+	FDBFuture* future = fdb_transaction_get(tr, (const uint8_t*)key.data(), (int)key.size(), 0);
+	check(fdb_future_block_until_ready(future), "get_block");
+	fdb_bool_t present = 0;
+	const uint8_t* value = nullptr;
+	int valueLength = 0;
+	fdb_error_t error = fdb_future_get_value(future, &present, &value, &valueLength);
+	fdb_future_destroy(future);
+	result = present != 0;
+	return error;
 }
 
 int main(int argc, char** argv) {
@@ -118,6 +132,7 @@ int main(int argc, char** argv) {
 				std::string key = encodeTuple({ "asset", "mujoco-guest", shaHex, idxBE });
 				setKV(tr, key, std::string((const char*)&elf[off], cnt));
 			}
+			return fdb_error_t(0);
 		});
 		commits++;
 	}
@@ -175,9 +190,37 @@ int main(int argc, char** argv) {
 		auto oit = origins.find(ZONE);
 		if (oit != origins.end())
 			origin = oit->second;
-		// 2. the initial cube world: 16 cubes, 4x4 grid, TF transform on authority tag 10 (TF_LEN=36). Stage
-		//    F offsets the grid to the island's world centroid so islands occupy distinct regions.
+		const std::string zoneStr = std::to_string(ZONE);
+		const std::string marker = encodeTuple({ "netphys", "seed-v1", zoneStr });
+		const uint32_t code = netphys::morton::centroidCode(origin[0], origin[1], origin[2]);
+		bool initialized = false;
 		doTxn([&](FDBTransaction* tr) {
+			initialized = false;
+			bool present = false;
+			fdb_error_t error = keyPresent(tr, marker, present);
+			if (error || present)
+				return error;
+
+			bool centroidPresent = false;
+			error = keyPresent(tr, authKey(netphys::keys::CENTROID_TAG, ZONE, 0), centroidPresent);
+			if (error)
+				return error;
+			bool legacyTransformsPresent = false;
+			for (uint32_t gid = 1; gid <= CUBES; gid++) {
+				error = keyPresent(tr, authKey(10, ZONE, gid), present);
+				if (error)
+					return error;
+				legacyTransformsPresent = legacyTransformsPresent || present;
+			}
+			if (legacyTransformsPresent && !centroidPresent) {
+				fprintf(stderr, "zone %u has existing transforms but no centroid; manual migration required\n", ZONE);
+				exit(1);
+			}
+			if (centroidPresent) {
+				setKV(tr, marker, "1");
+				return fdb_error_t(0);
+			}
+
 			for (uint32_t gi = 0; gi < CUBES; gi++) {
 				uint32_t gid = gi + 1;
 				uint32_t gx = gi % GRID, gy = gi / GRID;
@@ -193,39 +236,20 @@ int main(int argc, char** argv) {
 				putI16LE(tf + 32, 0);
 				putI16LE(tf + 34, 0); // rot codes (identity)
 				setKV(tr, authKey(10, ZONE, gid), std::string((const char*)tf, sizeof tf));
-				// clock starts at 0 (absent = 0); holds/owner absent = ungrabbed.
 			}
-		});
-		printf("seeded cube world: %u cubes (4x4 grid, z=1.0m) on zone %u\n", CUBES, ZONE);
-
-		// Stage F: the island's Z-order placement code, from its centroid, under CENTROID_TAG. netphysd
-		// reads this to place the island on the node its code maps to (NetphysMorton placementNodeIndex).
-		uint32_t code = netphys::morton::centroidCode(origin[0], origin[1], origin[2]);
-		doTxn([&](FDBTransaction* tr) {
 			setKV(tr, authKey(netphys::keys::CENTROID_TAG, ZONE, 0), netphys::keys::valueU64(code));
-		});
-		printf("seeded placement: zone %u centroid (%lld,%lld,%lld)um -> Morton code %u\n",
-		       ZONE,
-		       (long long)origin[0],
-		       (long long)origin[1],
-		       (long long)origin[2],
-		       code);
-
-		// 3. REBAC relations for grab/throw/reset authority, as EDB facts (rules/facts as data). Two players
-		//    (101, 202) are members of the zone and may grab; stored as the binary EDB relation "member"
-		//    plus its reverse index "edbr", exactly the keyspace RelEngine resolves.
-		doTxn([&](FDBTransaction* tr) {
-			auto zoneStr = std::to_string(ZONE);
 			for (uint32_t player : { 101u, 202u }) {
 				auto ps = std::to_string(player);
 				setKV(tr, encodeTuple({ "edb", "member", ps, zoneStr }), "");
 				setKV(tr, encodeTuple({ "edbr", "member", zoneStr, ps }), "");
-				// may_grab(player, "cube") capability fact
 				setKV(tr, encodeTuple({ "edb", "may_grab", ps, "cube" }), "");
 				setKV(tr, encodeTuple({ "edbr", "may_grab", "cube", ps }), "");
 			}
+			setKV(tr, marker, "1");
+			initialized = true;
+			return fdb_error_t(0);
 		});
-		printf("seeded REBAC: members {101,202} of zone %u, may_grab cube (EDB + reverse index)\n", ZONE);
+		printf("zone %u: %s\n", ZONE, initialized ? "initialized" : "already initialized");
 	}
 
 	fdb_stop_network();

@@ -29,6 +29,7 @@
 #include "fdbserver/netphys/NetphysIncoming.h"
 #include "fdbserver/netphys/NetphysMerge.h" // Stage D: the predictive merge/split broad-phase (pure)
 #include "fdbserver/netphys/NetphysMorton.h" // Stage F: the Z-order island placement key
+#include "fdbserver/netphys/NetphysNodeId.h"
 #include "fdbserver/netphys/NetphysRoute.h" // Stage F: node-endpoint + placement directory reads
 #include "fdbserver/netphys/NetphysSnapshot.h"
 #include "fdbserver/netphys/NetphysWire.h"
@@ -743,18 +744,13 @@ int main(int argc, char** argv) {
 	// Spike 5030: gate the positional (Morton) transform/body keyspace. Off keeps the plain keyspace
 	// byte-identical; the authority decision rows are unaffected either way.
 	g_positionalKeys = atoi(envOr("NETPHYS_POSITIONAL_KEYS", "0").c_str()) != 0;
-	// The owner id is the island-lease owner AND the anti-affinity key: one netphysd == one machine, so a
-	// distinct node id is a distinct machine. NETPHYSD_NODE_ID is authoritative; when it is unset we hash
-	// FLY_MACHINE_ID (FNV-1a) into a stable per-machine id so the Fly deploy never needs to assign one by
-	// hand and two machines never collide -- this is the owner-and-ghost-on-different-machines guarantee.
+	// The owner id is the island-lease owner AND the anti-affinity key. NETPHYSD_NODE_ID is authoritative;
+	// when unset, SHA-256 of FLY_MACHINE_ID supplies a stable per-machine id. The deployment verifies
+	// distinct IDs before rollout because truncating a digest to 64 bits cannot guarantee no collisions.
 	std::string flyMachineId = envOr("FLY_MACHINE_ID", "");
 	uint64_t nodeId = strtoull(envOr("NETPHYSD_NODE_ID", "0").c_str(), nullptr, 10);
 	if (nodeId == 0 && !flyMachineId.empty()) {
-		uint64_t hash = 1469598103934665603ull;
-		for (char character : flyMachineId) {
-			hash = (hash ^ (uint8_t)character) * 1099511628211ull;
-		}
-		nodeId = hash == 0 ? 1 : hash;
+		nodeId = netphys::nodeIdFromMachineId(flyMachineId);
 	}
 	const uint64_t leaseTtlMs = strtoull(envOr("NETPHYSD_LEASE_TTL_MS", "3000").c_str(), nullptr, 10);
 	uint64_t leaseRenewMs = strtoull(envOr("NETPHYSD_LEASE_RENEW_MS", "0").c_str(), nullptr, 10);
@@ -803,8 +799,8 @@ int main(int argc, char** argv) {
 	// NODE_COUNT <= 1 every candidate passes the filter, so a single-node deploy is unchanged.
 	const uint32_t nodeIndex = (uint32_t)strtoul(envOr("NETPHYSD_NODE_INDEX", "0").c_str(), nullptr, 10);
 	const uint32_t nodeCount = (uint32_t)strtoul(envOr("NETPHYSD_NODE_COUNT", "1").c_str(), nullptr, 10);
-	// The reachable host a redirected client dials this node at (Fly: the public app host). The endpoint
-	// published to the routing directory is "host:port:hashPort"; locally the default loopback is right.
+	// The reachable endpoint a redirected client dials. Fly can map external ports to a shared internal
+	// listener, so advertised ports may differ from the ports this process binds.
 	const std::string advertiseHost = envOr("NETPHYSD_ADVERTISE_HOST", "127.0.0.1");
 	std::string guestSha = envOr("NETPHYSD_GUEST_SHA", "");
 	std::string certDir = envOr("NETPHYSD_CERT_DIR", "/tmp"); // mounted, hot-reloadable
@@ -817,6 +813,10 @@ int main(int argc, char** argv) {
 	int debugLog = atoi(envOr("NETPHYSD_DEBUG", "0").c_str()); // 1 == verbose per-tick sim log; off in prod
 	if (hashPort == 0)
 		hashPort = (uint16_t)(port + 1);
+	const uint16_t advertisePort =
+	    (uint16_t)atoi(envOr("NETPHYSD_ADVERTISE_PORT", std::to_string((unsigned)port).c_str()).c_str());
+	const uint16_t advertiseHashPort =
+	    (uint16_t)atoi(envOr("NETPHYSD_ADVERTISE_HASH_PORT", std::to_string((unsigned)hashPort).c_str()).c_str());
 	signal(SIGINT, onSignal);
 	signal(SIGTERM, onSignal);
 	signal(SIGHUP, onSignal);
@@ -1338,6 +1338,24 @@ int main(int argc, char** argv) {
 		}
 	};
 
+	bool endpointPublishPending = false;
+	auto publishNodeEndpoint = [&]() {
+		std::string endpoint = advertiseHost + ":" + std::to_string((unsigned)advertisePort) + ":" +
+		                       std::to_string((unsigned)advertiseHashPort) + ":" + cert.hash;
+		FDBTransaction* pub = freshTxn();
+		FdbCTxn pubTxn{ pub };
+		CTask<bool> publish = netphys::nodeEndpointPublish(pubTxn, nodeId, netphys::ByteView(endpoint));
+		bool ok = runToCompletion(loop, epollFd, publish, false);
+		fdb_transaction_destroy(pub);
+		if (ok) {
+			std::fprintf(stderr,
+			             "netphysd: published routing endpoint node %llu -> %s\n",
+			             (unsigned long long)nodeId,
+			             endpoint.c_str());
+		}
+		return ok;
+	};
+
 	if (leaseMode) {
 		std::fprintf(stderr,
 		             "netphysd: LEASE MODE node=%llu ttl=%llums renew=%llums candidate zones=%zu%s\n",
@@ -1347,20 +1365,15 @@ int main(int argc, char** argv) {
 		             zones.size(),
 		             mergeMode ? " MERGE=on" : "");
 		// Stage F: advertise this node's reachable endpoint so discovery can redirect a client to it. The
-		// entry is "host:port:hashPort" (the WebTransport UDP port and the discovery TCP port a redirected
-		// client re-resolves against). Self-owned, so it is a plain commit, not a fenced write.
-		std::string endpoint =
-		    advertiseHost + ":" + std::to_string((unsigned)port) + ":" + std::to_string((unsigned)hashPort);
-		FDBTransaction* pub = freshTxn();
-		FdbCTxn pubTxn{ pub };
-		CTask<bool> publish = netphys::nodeEndpointPublish(pubTxn, nodeId, netphys::ByteView(endpoint));
-		runToCompletion(loop, epollFd, publish, false);
-		fdb_transaction_destroy(pub);
-		std::fprintf(stderr,
-		             "netphysd: published routing endpoint node %llu -> %s\n",
-		             (unsigned long long)nodeId,
-		             endpoint.c_str());
-		leaseClaimPass();
+		// entry is "host:udpPort:discoveryPort:certHash". The central discovery listener returns the
+		// owner's leaf pin, allowing clients to connect directly even when only node0 exposes HTTPS.
+		// Self-owned, so it is a plain commit, not a fenced write.
+		if (publishNodeEndpoint()) {
+			leaseClaimPass();
+		} else {
+			std::fprintf(stderr, "netphysd: initial routing endpoint publish failed; refusing island claims\n");
+			g_stop = 1;
+		}
 	} else {
 		for (uint32_t z : zones) {
 			bringUpIsland(z, 0, 0);
@@ -1677,9 +1690,16 @@ int main(int argc, char** argv) {
 				             oldHash.c_str(),
 				             cert.hash.c_str(),
 				             peers.size());
+				if (leaseMode && !publishNodeEndpoint()) {
+					endpointPublishPending = true;
+					std::fprintf(stderr, "netphysd: routing endpoint refresh failed; will retry\n");
+				}
 			} else {
 				std::fprintf(stderr, "netphysd: leaf rotation failed (keeping current)\n");
 			}
+		}
+		if (leaseMode && endpointPublishPending && publishNodeEndpoint()) {
+			endpointPublishPending = false;
 		}
 		// discovery endpoint: answer any pending GET with the CURRENT server-leaf hash. Behind Fly's HTTPS
 		// edge (an HTTP/2 -> HTTP/1 bridge) the responder must be well-behaved: the connection is accepted

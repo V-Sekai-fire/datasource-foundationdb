@@ -40,7 +40,7 @@ inline constexpr uint8_t GHOST_OPS_TAG = 15;
 
 // Stage F folds routing into this same authority keyspace -- there is NO separate router service. The
 // lease above already names the island's OWNER node; these two directories resolve the rest of a route:
-//   NODE_TAG     nodeKey(nodeId)            -> "host:port:hashPort"  -- owner node id -> reachable endpoint
+//   NODE_TAG     nodeKey(nodeId)            -> "host:udpPort:discoveryPort:certHash" -- owner endpoint + pin
 //   CENTROID_TAG authKey(CENTROID_TAG,z,0)  -> u64 Morton code       -- island centroid -> placement code
 // NODE_TAG lets discovery turn the lease's owner id into an endpoint; CENTROID_TAG is the Z-order
 // placement key (NetphysMorton.h) a node reads to decide which islands belong to it.

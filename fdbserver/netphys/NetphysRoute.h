@@ -26,7 +26,7 @@
 
 namespace netphys {
 
-// Publish this node's reachable endpoint ("host:port:hashPort") under its registry key. Self-owned, so
+// Publish this node's reachable endpoint ("host:udpPort:discoveryPort:certHash") under its registry key. Self-owned, so
 // it is a plain serializable set+commit with transient-only retry; a conflict just means another write
 // of OUR own entry won, which is fine (the value is idempotent).
 template <class Txn>
