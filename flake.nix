@@ -304,6 +304,7 @@
         "ghost_replay_proof"
         "resident_proof"
         "space_feed_proof"
+        "predict_differential"
       ];
       netphysToolsDrv = fdbTree.overrideAttrs (old: {
         pname = "foundationdb-vsekai-netphys-tools";
