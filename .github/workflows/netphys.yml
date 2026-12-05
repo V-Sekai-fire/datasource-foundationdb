@@ -163,7 +163,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: resident-guest/mjc_world_guest.elf
-          key: resident-guest-${{ hashFiles('.github/scripts/build-resident-guest.sh', 'fdbserver/workloads/guests/mjc_world_guest.c', 'fdbserver/workloads/guests/mjc_world_guest.build.sh') }}
+          key: resident-guest-${{ hashFiles('.github/scripts/build-resident-guest.sh', 'fdbserver/workloads/guests/mjc_world_guest.c', 'fdbserver/workloads/guests/mjc_world_guest.build.sh', 'fdbserver/netphys/netphys_motion_sample.h', 'fdbserver/netphys/netphys_hand_track.h', 'fdbserver/netphys/netphys_rotation_codes.h') }}
 
       - name: Install pixi
         if: steps.resident-guest.outputs.cache-hit != 'true'
@@ -194,6 +194,12 @@ jobs:
       - name: resident_proof throw (a throw leaves the hand at the velocity its pushes carry)
         timeout-minutes: 10
         run: result-tools/bin/resident_proof resident-guest/mjc_world_guest.elf throw
+
+      # Runs even when a step above failed, so one run reports every resident gate.
+      - name: resident_proof holdsample (a thinned hand stream drives the cube along the every-tick path)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: result-tools/bin/resident_proof resident-guest/mjc_world_guest.elf holdsample
 
       # Last, and run even when a step above failed, so one run reports the feed's gate and the resident ones.
       - name: space_feed_proof

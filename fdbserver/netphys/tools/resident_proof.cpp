@@ -9,12 +9,15 @@
 // the compute path. Build with the host toolchain; it needs only FlowRV.h + the guest ELF.
 //
 //   resident_proof <guest.elf> <scenario>
-//   scenarios: collision | toss | grab | scale | wake | determinism | broadcast | holdlease | release | throw
+//   scenarios: collision | toss | grab | scale | wake | determinism | broadcast | holdlease | release | throw |
+//              holdsample
 #include "fdbserver/netphys/FlowRV.h"
 #include "fdbserver/netphys/IIoDriver.h"
 #include "fdbserver/netphys/NetphysHold.h"
 #include "fdbserver/netphys/NetphysSnapshot.h"
+#include "fdbserver/netphys/netphys_hand_track.h"
 #include "fdbserver/netphys/netphys_motion_sample.h"
+#include "fdbserver/netphys/netphys_rotation_codes.h"
 #include "fdbserver/netphys/tools/MemTxn.h"
 
 #include <algorithm>
@@ -24,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -365,12 +369,14 @@ static bool scriptOps(const std::string& scn,
 	return tick < (uint32_t)maxTicks;
 }
 
-// Drive one full scenario run on a fresh VM + seed; collect the per-tick record.
-static bool runScenario(const std::vector<uint8_t>& elf,
-                        const std::string& scn,
-                        uint64_t seed,
-                        int sceneNcube,
-                        std::vector<TickRec>& out) {
+// The committed ops of one tick, given the tick and the poses just read. Returns false to request shutdown.
+using OpScript = std::function<bool(uint32_t, const TickRec&, std::vector<uint8_t>&)>;
+
+// Drive one full run on a fresh VM + seed; collect the per-tick record.
+static bool runScript(const std::vector<uint8_t>& elf,
+                      uint64_t seed,
+                      const OpScript& script,
+                      std::vector<TickRec>& out) {
 	netphys::FlowRV vm;
 	vm.STACK_BYTES = (uint64_t)256 * 1024 * 1024;
 	if (!vm.loadElf(elf)) {
@@ -380,7 +386,6 @@ static bool runScenario(const std::vector<uint8_t>& elf,
 	SeedIo io(seed);
 	vm.begin(io);
 	uint64_t prevInstrs = 0;
-	int maxTicks = 1;
 	for (uint32_t tick = 0;; tick++) {
 		netphys::FlowRV::RunR r = vm.runSlice(io, (uint64_t)8e9);
 		if (r == netphys::FlowRV::R_EXIT)
@@ -418,10 +423,7 @@ static bool runScenario(const std::vector<uint8_t>& elf,
 		}
 		out.push_back(rec);
 		std::vector<uint8_t> in;
-		bool cont = scriptOps(scn, tick, rec, in, maxTicks);
-		// scale scene: force a larger cube count on the reset op (override the placeholder 0).
-		if (scn == "scale" && tick == 0 && sceneNcube > 0)
-			wrF64(&in[IN_HEADER + 8], (double)sceneNcube);
+		bool cont = script(tick, rec, in);
 		if (!cont) {
 			vm.resumeTick(-1);
 			netphys::FlowRV::RunR rr = vm.runSlice(io, (uint64_t)1e8);
@@ -435,6 +437,23 @@ static bool runScenario(const std::vector<uint8_t>& elf,
 		vm.resumeTick((int64_t)in.size());
 	}
 	return true;
+}
+
+// Drive one scripted scenario (scriptOps) on a fresh VM + seed.
+static bool runScenario(const std::vector<uint8_t>& elf,
+                        const std::string& scn,
+                        uint64_t seed,
+                        int sceneNcube,
+                        std::vector<TickRec>& out) {
+	int maxTicks = 1;
+	OpScript script = [&](uint32_t tick, const TickRec& rec, std::vector<uint8_t>& in) {
+		bool cont = scriptOps(scn, tick, rec, in, maxTicks);
+		// scale scene: force a larger cube count on the reset op (override the placeholder 0).
+		if (scn == "scale" && tick == 0 && sceneNcube > 0)
+			wrF64(&in[IN_HEADER + 8], (double)sceneNcube);
+		return cont;
+	};
+	return runScript(elf, seed, script, out);
 }
 
 static double dist3(const double* a, const double* b) {
@@ -847,6 +866,413 @@ int run() {
 
 } // namespace throw_velocity
 
+// A held cube follows a hand that is pushed only when the server's dead reckoning would miss it. The hand
+// lifts the cube, draws a circle, turns a sharp corner, tumbles and tosses it. The page pushes the hand when
+// netphys_hand_track.h predicts it more than POSITION_EPSILON_UM off, or one of its rotation codes more than
+// ROTATION_EPSILON_CODES off, and at least every KEYFRAME_TICKS; the world guest runs the same track between
+// pushes. The checks:
+//   - pushed every tick, the cube is where the hand was a tick before, less gravity's g dt^2, and turned as
+//     it was; so is a cube held by a HOLD op every tick, which shows the tracker turns it in its own frame;
+//   - pushed thinned, the cube takes the every-tick path within epsilon; a planted server that holds the
+//     hand at the last push, as netphysd's per-tick HOLD op does, does not;
+//   - the thinned run, made twice with different seeds, is bit-identical.
+namespace hold_samples {
+
+constexpr uint32_t GID = 1; // the first cube of the two-cube scene
+constexpr uint32_t GRAB_TICK = 20;
+constexpr int64_t POSITION_EPSILON_UM = 1000;
+constexpr int64_t ROTATION_EPSILON_CODES = 52; // 0.29 degrees, about 0.9 mm at a corner of the cube
+constexpr int64_t KEYFRAME_TICKS = 16; // 250 ms
+constexpr double TRACKER_TOLERANCE_UM = 1;
+constexpr double FOLLOW_TOLERANCE_UM = 2; // the hand's position is truncated to whole micrometres
+constexpr double TURN_TOLERANCE_DEGREES = 0.01; // a held cube turns to the hand's orientation in one tick
+constexpr double TICK_SECONDS = 1.0 / (double)netphys::TICK_HZ;
+
+// The hand's phases, in ticks after the grab; the release is the last tick of the toss.
+constexpr uint32_t LIFT_TICKS = 48;
+constexpr uint32_t CIRCLE_TICKS = 160;
+constexpr uint32_t CORNER_TICKS = 80;
+constexpr uint32_t TUMBLE_TICKS = 96;
+constexpr uint32_t TOSS_TICKS = 20;
+constexpr uint32_t CIRCLE_START = LIFT_TICKS;
+constexpr uint32_t CORNER_START = CIRCLE_START + CIRCLE_TICKS;
+constexpr uint32_t TUMBLE_START = CORNER_START + CORNER_TICKS;
+constexpr uint32_t TOSS_START = TUMBLE_START + TUMBLE_TICKS;
+constexpr uint32_t HOLD_TICKS = TOSS_START + TOSS_TICKS;
+constexpr uint32_t RELEASE_TICK = GRAB_TICK + HOLD_TICKS;
+constexpr uint32_t FLIGHT_TICKS = 20; // compared while the tossed cube is in the air
+constexpr uint32_t LAST_TICK = RELEASE_TICK + FLIGHT_TICKS;
+constexpr uint32_t CLEAR_OF_FLOOR_TICKS = 8; // the hand starts at the cube's rest; the floor holds it up at first
+
+enum class Stream { EVERY_TICK, THINNED, PLANTED_HELD_AT_LAST_PUSH, HOLD_OPS_EVERY_TICK };
+
+// The scripted hand in the canonical frame (Y up), starting at the cube's pose at the grab.
+struct HandPath {
+	double start[3] = { 0, 0, 0 };
+	int16_t startRotationCodes[3] = { 0, 0, 0 };
+
+	void position(uint32_t p_ticksAfterGrab, double r_metres[3]) const {
+		const double LIFT_METRES = 0.4, CIRCLE_RADIUS = 0.25, CIRCLE_WOBBLE = 0.06;
+		const double CORNER_SPEED = 0.6, CORNER_ACCELERATION = 2.4; // 0.25 s to full speed
+		const double TOSS_VELOCITY[3] = { 0.8, 1.5, 0.0 };
+		const double SECOND_LEG[3] = { -0.5, 0.0, -0.8660254037844386 }; // a 120 degree turn from +X
+		double lifted[3] = { start[0], start[1] + LIFT_METRES, start[2] };
+		double corner[3] = { lifted[0] + 0.225, lifted[1], lifted[2] };
+		double rested[3];
+		for (int axis = 0; axis < 3; axis++) {
+			rested[axis] = corner[axis] + SECOND_LEG[axis] * 0.375;
+		}
+		double ticks = (double)p_ticksAfterGrab;
+		if (p_ticksAfterGrab < CIRCLE_START) {
+			double share = ticks / LIFT_TICKS;
+			r_metres[0] = start[0];
+			r_metres[1] = start[1] + LIFT_METRES * (1 - std::cos(NETPHYS_PI * share)) / 2;
+			r_metres[2] = start[2];
+		} else if (p_ticksAfterGrab < CORNER_START) {
+			double share = (ticks - CIRCLE_START) / CIRCLE_TICKS;
+			double angle = 2 * NETPHYS_PI * share - std::sin(2 * NETPHYS_PI * share); // at rest at both ends
+			r_metres[0] = lifted[0] - CIRCLE_RADIUS + CIRCLE_RADIUS * std::cos(angle);
+			r_metres[1] = lifted[1] + CIRCLE_WOBBLE * std::sin(2 * angle);
+			r_metres[2] = lifted[2] + CIRCLE_RADIUS * std::sin(angle);
+		} else if (p_ticksAfterGrab < TUMBLE_START) {
+			double seconds = (ticks - CORNER_START) * TICK_SECONDS;
+			if (seconds < 0.5) {
+				double along = seconds < 0.25 ? CORNER_ACCELERATION * seconds * seconds / 2
+				                              : 0.075 + CORNER_SPEED * (seconds - 0.25);
+				r_metres[0] = lifted[0] + along;
+				r_metres[1] = lifted[1];
+				r_metres[2] = lifted[2];
+			} else {
+				double after = seconds - 0.5;
+				double along = after < 0.5 ? CORNER_SPEED * after
+				                           : 0.3 + CORNER_SPEED * (after - 0.5) -
+				                                 CORNER_ACCELERATION * (after - 0.5) * (after - 0.5) / 2;
+				for (int axis = 0; axis < 3; axis++) {
+					r_metres[axis] = corner[axis] + SECOND_LEG[axis] * along;
+				}
+			}
+		} else if (p_ticksAfterGrab < TOSS_START) {
+			std::copy(rested, rested + 3, r_metres);
+		} else {
+			double seconds = (ticks - TOSS_START) * TICK_SECONDS;
+			double tossSeconds = TOSS_TICKS * TICK_SECONDS;
+			for (int axis = 0; axis < 3; axis++) {
+				r_metres[axis] = rested[axis] + TOSS_VELOCITY[axis] * seconds * seconds / (2 * tossSeconds);
+			}
+		}
+	}
+
+	// Still until the tumble; then the swing vector grows, turns twice about +Y and shrinks while the twist
+	// turns a quarter, so the axis of rotation keeps changing.
+	void rotation(uint32_t p_ticksAfterGrab, int16_t r_codes[3]) const {
+		const double SWING_CODES = 4000, TWIST_CODES = 16384;
+		std::copy(startRotationCodes, startRotationCodes + 3, r_codes);
+		if (p_ticksAfterGrab < TUMBLE_START) {
+			return;
+		}
+		double share = p_ticksAfterGrab < TOSS_START ? (double)(p_ticksAfterGrab - TUMBLE_START) / TUMBLE_TICKS : 1;
+		double envelope = (1 - std::cos(2 * NETPHYS_PI * share)) / 2;
+		double turn = 4 * NETPHYS_PI * share;
+		int64_t swingX = startRotationCodes[0] + std::llround(SWING_CODES * envelope * std::cos(turn));
+		int64_t swingZ = startRotationCodes[1] + std::llround(SWING_CODES * envelope * std::sin(turn));
+		int64_t twist = startRotationCodes[2] +
+		                std::llround(TWIST_CODES * (share - std::sin(2 * NETPHYS_PI * share) / (2 * NETPHYS_PI)));
+		r_codes[0] = (int16_t)std::clamp<int64_t>(swingX, -32768, 32767);
+		r_codes[1] = (int16_t)std::clamp<int64_t>(swingZ, -32768, 32767);
+		r_codes[2] = (int16_t)(uint16_t)twist; // the twist wraps
+	}
+
+	// The hand as the page pushes it: micrometres, the velocity over the tick before, rotation codes.
+	NetphysMotionSample sample(uint32_t p_ticksAfterGrab) const {
+		NetphysMotionSample hand;
+		double metres[3], before[3];
+		position(p_ticksAfterGrab, metres);
+		position(p_ticksAfterGrab > 0 ? p_ticksAfterGrab - 1 : 0, before);
+		for (int axis = 0; axis < 3; axis++) {
+			hand.positionMicrometres[axis] = netphys::positionMicrometres(metres[axis]);
+			hand.velocityCodes[axis] = netphys_velocity_code_from_um_per_tick(
+			    hand.positionMicrometres[axis] - netphys::positionMicrometres(before[axis]));
+		}
+		rotation(p_ticksAfterGrab, hand.rotationCodes);
+		return hand;
+	}
+};
+
+double positionMissUm(NetphysMotionSample const& p_hand, NetphysMotionSample const& p_predicted) {
+	double sum = 0;
+	for (int axis = 0; axis < 3; axis++) {
+		double miss = (double)(p_hand.positionMicrometres[axis] - p_predicted.positionMicrometres[axis]);
+		sum += miss * miss;
+	}
+	return std::sqrt(sum);
+}
+
+int64_t rotationMissCodes(NetphysMotionSample const& p_hand, NetphysMotionSample const& p_predicted) {
+	int64_t worst = 0;
+	for (int axis = 0; axis < 3; axis++) {
+		int64_t miss = (int64_t)p_hand.rotationCodes[axis] - p_predicted.rotationCodes[axis];
+		if (axis == 2) {
+			miss = (int16_t)(uint16_t)miss; // the twist wraps
+		}
+		worst = std::max(worst, std::abs(miss));
+	}
+	return worst;
+}
+
+void addHoldSample(std::vector<uint8_t>& r_in, uint32_t p_kind, NetphysMotionSample const& p_sample) {
+	size_t offset = r_in.size();
+	r_in.resize(offset + OP_BYTES, 0);
+	wrU32(&r_in[offset], NETPHYS_WORLD_OP_HOLD_SAMPLE);
+	wrU32(&r_in[offset + 4], GID);
+	netphys_hold_sample_write(&r_in[offset + 8], p_kind, &p_sample);
+	wrU32(&r_in[4], rdU32(&r_in[4]) + 1);
+}
+
+// A HOLD op at a push, as netphysd feeds the guest every tick today.
+void addHoldOp(std::vector<uint8_t>& r_in, NetphysMotionSample const& p_push) {
+	double hold[7];
+	for (int axis = 0; axis < 3; axis++) {
+		hold[axis] = (double)p_push.positionMicrometres[axis] / 1e6;
+	}
+	netphys_rotation_codes_to_quaternion(p_push.rotationCodes, hold + 3);
+	addOp(r_in, OP_HOLD, GID, hold);
+}
+
+// The release: a throw at the last push's velocity codes, as netphysd makes it.
+void addRelease(std::vector<uint8_t>& r_in, NetphysMotionSample const& p_push) {
+	double velocity[7] = { 0, 0, 0, 0, 0, 0, 0 };
+	for (int axis = 0; axis < 3; axis++) {
+		velocity[axis] = p_push.velocityCodes[axis] *
+		                 ((double)NETPHYS_VELOCITY_FULL_SCALE_UM_PER_TICK / NETPHYS_VELOCITY_CODE_FULL_SCALE) /
+		                 TICK_SECONDS / 1e6;
+	}
+	addOp(r_in, OP_THROW, GID, velocity);
+}
+
+struct Run {
+	std::vector<TickRec> record;
+	std::vector<uint32_t> pushTicks; // ticks after the grab
+	double worstMissBetweenPushesUm = 0; // the page's model of the server's hand against the true hand
+};
+
+bool hold(std::vector<uint8_t> const& p_elf, Stream p_stream, uint64_t p_seed, Run& r_run) {
+	HandPath path;
+	NetphysHandTrack server; // the server's hand, as the page models it
+	NetphysMotionSample lastPush{};
+	OpScript script = [&](uint32_t p_tick, TickRec const& p_poses, std::vector<uint8_t>& r_in) {
+		r_in = newIn();
+		if (p_tick == 0) {
+			double scene[7] = { 2, 2, 0, 0, 0, 0, 0 }; // two cubes in a row on the floor
+			addOp(r_in, OP_RESET, 0, scene);
+			return true;
+		}
+		if (p_tick < GRAB_TICK || p_tick > RELEASE_TICK) {
+			return p_tick < LAST_TICK;
+		}
+		uint32_t ticksAfterGrab = p_tick - GRAB_TICK;
+		bool samples = p_stream == Stream::EVERY_TICK || p_stream == Stream::THINNED;
+		bool thinned = p_stream == Stream::THINNED || p_stream == Stream::PLANTED_HELD_AT_LAST_PUSH;
+		bool push = true;
+		if (p_tick == GRAB_TICK) {
+			netphys::CubePose cube = broadcast_frames::cubePose(p_poses.cubes[GID - 1]);
+			NetphysMotionSample grab = netphys::motionSample(cube, cube);
+			std::copy(cube.pos, cube.pos + 3, path.start);
+			std::copy(grab.rotationCodes, grab.rotationCodes + 3, path.startRotationCodes);
+			netphys_hand_track_grab(&server, &grab);
+			if (samples) {
+				addHoldSample(r_in, NETPHYS_HOLD_SAMPLE_GRAB, grab);
+			}
+		} else {
+			netphys_hand_track_tick(&server);
+		}
+		NetphysMotionSample hand = path.sample(ticksAfterGrab);
+		if (thinned && p_tick != GRAB_TICK && p_tick != RELEASE_TICK) {
+			NetphysMotionSample predicted;
+			netphys_hand_track_predict(&server, &predicted);
+			double miss = positionMissUm(hand, predicted);
+			push = miss > POSITION_EPSILON_UM || rotationMissCodes(hand, predicted) > ROTATION_EPSILON_CODES ||
+			       server.ticksSinceCorrection >= KEYFRAME_TICKS;
+			if (!push) {
+				r_run.worstMissBetweenPushesUm = std::max(r_run.worstMissBetweenPushesUm, miss);
+			}
+		}
+		if (push) {
+			netphys_hand_track_correct(&server, &hand);
+			lastPush = hand;
+			r_run.pushTicks.push_back(ticksAfterGrab);
+		}
+		switch (p_stream) {
+		case Stream::EVERY_TICK:
+		case Stream::THINNED:
+			if (push) {
+				addHoldSample(r_in, NETPHYS_HOLD_SAMPLE_PUSH, hand);
+			}
+			break;
+		case Stream::PLANTED_HELD_AT_LAST_PUSH:
+		case Stream::HOLD_OPS_EVERY_TICK:
+			if (p_tick != RELEASE_TICK) { // netphysd drops the hold before a release's tick
+				addHoldOp(r_in, lastPush);
+			}
+			break;
+		}
+		if (p_tick == RELEASE_TICK) {
+			addRelease(r_in, lastPush);
+		}
+		return true;
+	};
+	return runScript(p_elf, p_seed, script, r_run.record);
+}
+
+double degreesApart(const double p_one[4], const double p_other[4]) {
+	double dot =
+	    std::fabs(p_one[0] * p_other[0] + p_one[1] * p_other[1] + p_one[2] * p_other[2] + p_one[3] * p_other[3]);
+	return 2 * std::acos(std::min(1.0, dot)) * 180 / NETPHYS_PI;
+}
+
+struct PathGap {
+	double holdUm = 0;
+	double holdDegrees = 0;
+	double flightUm = 0;
+};
+
+// How far apart the cube's two paths run, after the grab: while held and while flying after the release.
+PathGap gap(Run const& p_one, Run const& p_other) {
+	PathGap result;
+	for (uint32_t tick = GRAB_TICK + 1; tick <= LAST_TICK && tick < p_one.record.size() && tick < p_other.record.size();
+	     tick++) {
+		Pose const& one = p_one.record[tick].cubes[GID - 1];
+		Pose const& other = p_other.record[tick].cubes[GID - 1];
+		double apartUm = dist3(one.pos, other.pos) * 1e6;
+		double degrees = degreesApart(one.quat, other.quat);
+		if (tick <= RELEASE_TICK) {
+			result.holdUm = std::max(result.holdUm, apartUm);
+			result.holdDegrees = std::max(result.holdDegrees, degrees);
+		} else {
+			result.flightUm = std::max(result.flightUm, apartUm);
+		}
+	}
+	return result;
+}
+
+struct Follow {
+	double worstUm = 0;
+	double worstDegrees = 0;
+};
+
+// How far the held cube is from the hand one tick after the guest was handed it, less gravity's g dt^2.
+Follow follow(Run const& p_run) {
+	HandPath path;
+	netphys::CubePose cube = broadcast_frames::cubePose(p_run.record[GRAB_TICK].cubes[GID - 1]);
+	NetphysMotionSample grab = netphys::motionSample(cube, cube);
+	std::copy(cube.pos, cube.pos + 3, path.start);
+	std::copy(grab.rotationCodes, grab.rotationCodes + 3, path.startRotationCodes);
+	double sagMetres = broadcast_frames::GRAVITY * TICK_SECONDS * TICK_SECONDS;
+	Follow result;
+	for (uint32_t tick = GRAB_TICK + CLEAR_OF_FLOOR_TICKS; tick < RELEASE_TICK && tick + 1 < p_run.record.size();
+	     tick++) {
+		NetphysMotionSample hand = path.sample(tick - GRAB_TICK);
+		double handMetres[3], handQuaternion[4];
+		for (int axis = 0; axis < 3; axis++) {
+			handMetres[axis] = (double)hand.positionMicrometres[axis] / 1e6;
+		}
+		handMetres[broadcast_frames::UP_AXIS] -= sagMetres;
+		netphys_rotation_codes_to_quaternion(hand.rotationCodes, handQuaternion);
+		Pose const& held = p_run.record[tick + 1].cubes[GID - 1];
+		result.worstUm = std::max(result.worstUm, dist3(held.pos, handMetres) * 1e6);
+		result.worstDegrees = std::max(result.worstDegrees, degreesApart(held.quat, handQuaternion));
+	}
+	return result;
+}
+
+bool follows(Follow const& p_follow) {
+	return p_follow.worstUm <= FOLLOW_TOLERANCE_UM && p_follow.worstDegrees <= TURN_TOLERANCE_DEGREES;
+}
+
+// Pushes per second over the ticks [p_from, p_to) after the grab.
+double pushRate(Run const& p_run, uint32_t p_from, uint32_t p_to) {
+	size_t pushes = 0;
+	for (uint32_t pushTick : p_run.pushTicks) {
+		pushes += pushTick >= p_from && pushTick < p_to ? 1 : 0;
+	}
+	return (double)pushes / ((p_to - p_from) * TICK_SECONDS);
+}
+
+// The largest angle between two orientations whose codes differ by at most ROTATION_EPSILON_CODES each.
+double rotationEpsilonDegrees() {
+	double swing = std::sqrt(2.0) * ROTATION_EPSILON_CODES / NETPHYS_SWING_CODES_PER_RADIAN;
+	double twist = ROTATION_EPSILON_CODES / NETPHYS_TWIST_CODES_PER_RADIAN;
+	return (swing + twist) * 180 / NETPHYS_PI;
+}
+
+int run(std::vector<uint8_t> const& p_elf) {
+	Run everyTick, holdOps, thinned, thinnedAgain, planted;
+	if (!hold(p_elf, Stream::EVERY_TICK, 0x51, everyTick) || !hold(p_elf, Stream::HOLD_OPS_EVERY_TICK, 0x54, holdOps) ||
+	    !hold(p_elf, Stream::THINNED, 0x52, thinned) || !hold(p_elf, Stream::THINNED, 0xA7, thinnedAgain) ||
+	    !hold(p_elf, Stream::PLANTED_HELD_AT_LAST_PUSH, 0x53, planted)) {
+		return 1;
+	}
+	size_t mismatches = thinned.record.size() == thinnedAgain.record.size() ? 0 : 1;
+	for (size_t tick = 0; tick < std::min(thinned.record.size(), thinnedAgain.record.size()); tick++) {
+		mismatches += thinned.record[tick].digest != thinnedAgain.record[tick].digest ? 1 : 0;
+	}
+	PathGap thinnedGap = gap(everyTick, thinned);
+	PathGap plantedGap = gap(everyTick, planted);
+	double boundUm = POSITION_EPSILON_UM + TRACKER_TOLERANCE_UM;
+	double boundDegrees = rotationEpsilonDegrees();
+	bool together =
+	    thinnedGap.holdUm <= boundUm && thinnedGap.flightUm <= boundUm && thinnedGap.holdDegrees <= boundDegrees;
+	bool plantedCaught = plantedGap.holdUm > boundUm;
+	Follow samplesFollow = follow(everyTick);
+	Follow holdOpsFollow = follow(holdOps);
+	printf("HOLD SAMPLES (a held cube follows a hand pushed only when dead reckoning misses it)\n");
+	printf("  epsilon %lld um, %lld rotation codes (at most %.3f deg); a keyframe every %lld ticks\n",
+	       (long long)POSITION_EPSILON_UM,
+	       (long long)ROTATION_EPSILON_CODES,
+	       boundDegrees,
+	       (long long)KEYFRAME_TICKS);
+	printf("  pushes per second, thinned: lift %.1f, circle %.1f, corner %.1f, tumble %.1f, toss %.1f; whole hold "
+	       "%.1f (%zu pushes in %.2f s; every tick is 64)\n",
+	       pushRate(thinned, 0, CIRCLE_START),
+	       pushRate(thinned, CIRCLE_START, CORNER_START),
+	       pushRate(thinned, CORNER_START, TUMBLE_START),
+	       pushRate(thinned, TUMBLE_START, TOSS_START),
+	       pushRate(thinned, TOSS_START, HOLD_TICKS + 1),
+	       pushRate(thinned, 0, HOLD_TICKS + 1),
+	       thinned.pushTicks.size(),
+	       (HOLD_TICKS + 1) * TICK_SECONDS);
+	printf("  the server's hand off the true hand between pushes: at most %.0f um\n", thinned.worstMissBetweenPushesUm);
+	printf("  a tick after the hand, less g dt^2 (%.0f um): pushed every tick %.1f um and %.4f deg off -> %s; held "
+	       "by a HOLD op every tick %.1f um and %.4f deg off -> %s (tolerance %.0f um, %.2f deg)\n",
+	       broadcast_frames::GRAVITY * TICK_SECONDS * TICK_SECONDS * 1e6,
+	       samplesFollow.worstUm,
+	       samplesFollow.worstDegrees,
+	       follows(samplesFollow) ? "follows" : "LOST",
+	       holdOpsFollow.worstUm,
+	       holdOpsFollow.worstDegrees,
+	       follows(holdOpsFollow) ? "follows" : "LOST",
+	       FOLLOW_TOLERANCE_UM,
+	       TURN_TOLERANCE_DEGREES);
+	printf("  cube, thinned against every tick: held %.0f um and %.3f deg apart, flying %.0f um -> %s (bound %.0f um, "
+	       "%.3f deg)\n",
+	       thinnedGap.holdUm,
+	       thinnedGap.holdDegrees,
+	       thinnedGap.flightUm,
+	       together ? "together" : "APART",
+	       boundUm,
+	       boundDegrees);
+	printf("  planted server holding the last push: held %.0f um apart -> %s\n",
+	       plantedGap.holdUm,
+	       plantedCaught ? "caught" : "NOT CAUGHT");
+	printf("  thinned run twice (seeds 0x52, 0xA7): %zu per-tick digest mismatches -> %s\n",
+	       mismatches,
+	       mismatches == 0 ? "bit-identical" : "DIVERGED");
+	bool pass = follows(samplesFollow) && follows(holdOpsFollow) && together && plantedCaught && mismatches == 0;
+	printf("  RESULT: %s\n", pass ? "a thinned hand stream drives the cube along the every-tick path" : "FAIL");
+	return pass ? 0 : 1;
+}
+
+} // namespace hold_samples
+
 int main(int argc, char** argv) {
 	if (argc < 3) {
 		printf("usage: resident_proof <guest.elf> <scenario>\n");
@@ -867,6 +1293,10 @@ int main(int argc, char** argv) {
 
 	if (scn == "throw") {
 		return throw_velocity::run();
+	}
+
+	if (scn == "holdsample") {
+		return hold_samples::run(elf);
 	}
 
 	if (scn == "determinism") {

@@ -42,6 +42,8 @@
 //   The retired-instruction count the interpreter meters per tick is then ~proportional to the awake set,
 //   which is exactly the scale proof.
 #if defined(__riscv)
+#include "../../netphys/netphys_hand_track.h"
+#include "../../netphys/netphys_rotation_codes.h"
 #include <mujoco/mujoco.h>
 #include <stddef.h>
 #include <string.h>
@@ -103,6 +105,9 @@ static i64 netphys_tick(const void* out, u64 outLen, void* in, u64 inCap) {
 #define OP_THROW 1 // release / throw: set the free-joint linear+angular velocity
 #define OP_RESET 2 // mj_resetData + re-init the layout (p[0] = ncube if > 0, p[1] = layout)
 #define OP_NOP 3
+// hold sample: a grab or a push of the hand (netphys_hand_track.h); the cube follows the hand dead-reckoned
+// between pushes until a HOLD, THROW or RESET ends the hold.
+#define OP_HOLD_SAMPLE NETPHYS_WORLD_OP_HOLD_SAMPLE
 
 #define NCUBE_MAX 256
 #define TICK_DT 0.015625 // 64 Hz fixed step
@@ -257,6 +262,8 @@ static double g_pinQpos[NCUBE_MAX * 7];
 static int g_held[NCUBE_MAX]; // 1 == under hand tracking this tick
 static double g_handPos[NCUBE_MAX * 3];
 static double g_handQuat[NCUBE_MAX * 4];
+static int g_tracked[NCUBE_MAX]; // 1 == held by a hand track (persists across ticks, unlike g_held)
+static NetphysHandTrack g_handTrack[NCUBE_MAX];
 // union-find over cubes (canonical: representative = min index)
 static int g_uf[NCUBE_MAX];
 static int ufFind(int a) {
@@ -306,6 +313,7 @@ static void loadWorld(int ncube, int layout) {
 		g_lowCount[i] = 0;
 		g_asleep[i] = 0;
 		g_held[i] = 0;
+		g_tracked[i] = 0;
 	}
 }
 
@@ -508,9 +516,59 @@ static void applyHold(int i) {
 	vel[5] = w[2];
 }
 
+// Hold cube i at a GODOT-frame hand pose this tick. Convert to MuJoCo (M^T) before touching mjData, and
+// harden every converted value -- a degenerate pose from the wire must never reach mj_step.
+static void setHandTarget(int i, const double* posGodot, const double* quatGodot) {
+	double handPos[3], handQuat[4];
+	vecGodotToMjc(posGodot, handPos);
+	quatGodotToMjc(quatGodot, handQuat);
+	normalizeQuat(handQuat); // zero / non-unit quat -> identity (the usual crash input)
+	// clamp the target to a sane world box; drop the hold for this tick on a non-finite position.
+	if (!finite3(handPos))
+		return;
+	for (int c = 0; c < 3; c++)
+		handPos[c] = handPos[c] < -50.0 ? -50.0 : (handPos[c] > 50.0 ? 50.0 : handPos[c]);
+	g_held[i] = 1;
+	memcpy(g_handPos + (size_t)i * 3, handPos, 3 * sizeof(double));
+	memcpy(g_handQuat + (size_t)i * 4, handQuat, 4 * sizeof(double));
+}
+
+// A grab starts cube i's hand track; a push corrects it (a push without a grab starts one first).
+static void applyHoldSample(int i, const unsigned char* payload) {
+	NetphysMotionSample sample;
+	switch (netphys_hold_sample_read(payload, &sample)) {
+	case NETPHYS_HOLD_SAMPLE_GRAB:
+		netphys_hand_track_grab(&g_handTrack[i], &sample);
+		g_tracked[i] = 1;
+		break;
+	case NETPHYS_HOLD_SAMPLE_PUSH:
+		if (!g_tracked[i]) {
+			netphys_hand_track_grab(&g_handTrack[i], &sample);
+			g_tracked[i] = 1;
+		}
+		netphys_hand_track_correct(&g_handTrack[i], &sample);
+		break;
+	default:
+		break;
+	}
+}
+
+// The hand this tick: where its last push put it.
+static void holdOnTrack(int i) {
+	const NetphysHandTrack* track = &g_handTrack[i];
+	double posGodot[3], quatGodot[4];
+	for (int c = 0; c < 3; c++)
+		posGodot[c] = (double)track->positionMicrometres[c] / 1e6;
+	netphys_rotation_codes_to_quaternion(track->rotationCodes, quatGodot);
+	setHandTarget(i, posGodot, quatGodot);
+}
+
 static void applyOps(const unsigned char* in, int nops) {
-	for (int i = 0; i < g_ncube; i++)
+	for (int i = 0; i < g_ncube; i++) {
 		g_held[i] = 0;
+		if (g_tracked[i])
+			netphys_hand_track_tick(&g_handTrack[i]);
+	}
 	for (int k = 0; k < nops; k++) {
 		const unsigned char* op = in + IN_HEADER + (size_t)k * OP_BYTES;
 		u32 code = getU32(op), gid = getU32(op + 4);
@@ -524,25 +582,18 @@ static void applyOps(const unsigned char* in, int nops) {
 		if (gid < 1 || (int)gid > g_ncube)
 			continue;
 		int i = (int)gid - 1;
-		// incoming grab/throw targets are GODOT-frame; convert to MuJoCo (M^T) before touching mjData, and
-		// harden every converted value -- a degenerate pose from the wire must never reach mj_step.
+		// throw velocities are GODOT-frame like hold targets; convert to MuJoCo (M^T) before touching mjData,
+		// and harden every converted value.
 		switch (code) {
-		case OP_HOLD: {
-			double handPos[3], handQuat[4];
-			vecGodotToMjc(pr, handPos);
-			quatGodotToMjc(pr + 3, handQuat);
-			normalizeQuat(handQuat); // zero / non-unit quat -> identity (the usual crash input)
-			// clamp the target to a sane world box; drop the hold for this tick on a non-finite position.
-			if (!finite3(handPos))
-				break;
-			for (int c = 0; c < 3; c++)
-				handPos[c] = handPos[c] < -50.0 ? -50.0 : (handPos[c] > 50.0 ? 50.0 : handPos[c]);
-			g_held[i] = 1;
-			memcpy(g_handPos + (size_t)i * 3, handPos, 3 * sizeof(double));
-			memcpy(g_handQuat + (size_t)i * 4, handQuat, 4 * sizeof(double));
+		case OP_HOLD:
+			g_tracked[i] = 0;
+			setHandTarget(i, pr, pr + 3);
 			break;
-		}
+		case OP_HOLD_SAMPLE:
+			applyHoldSample(i, op + 8);
+			break;
 		case OP_THROW: {
+			g_tracked[i] = 0;
 			double lin[3], ang[3];
 			vecGodotToMjc(pr, lin); // linear velocity (world vector)
 			vecGodotToMjc(pr + 3, ang); // angular velocity (pure rotation -> same transform, both RH)
@@ -559,9 +610,12 @@ static void applyOps(const unsigned char* in, int nops) {
 			break;
 		}
 	}
-	for (int i = 0; i < g_ncube; i++)
+	for (int i = 0; i < g_ncube; i++) {
+		if (g_tracked[i])
+			holdOnTrack(i);
 		if (g_held[i])
 			applyHold(i);
+	}
 }
 
 static u64 worldDigest(void) {
