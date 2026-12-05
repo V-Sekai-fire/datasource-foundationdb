@@ -9,6 +9,8 @@
  * Wire contract (STATE feed, 100 bytes little-endian):
  *   gid u32@0 | posUm 3xi64@4 (micrometres) | vel 3xi16@28 | accel 3xi16@34 | hlc u64@40 |
  *   classOwner u32@48 | subIndex u32@52 | rot 3xi16@56 (swing-twist codes) | payload@62..100
+ * Prop payload (class 4, contract-entity-packet PropPayload.lean): angVel 3xi16@62 | tick u64@68 |
+ *   reserved@76..98, zero
  * Island heartbeat (STATE feed, 100 bytes little-endian, command type 1; zero where not listed):
  *   zone u32@4 | owner u64@8 | epoch u64@16 | tick u64@24 | durableTick u64@32 |
  *   classOwner 0x80000000@48 | subIndex 0x00240001@52
@@ -55,8 +57,8 @@ struct EntityPacket {
 };
 
 // What a node that steps an island says of it to every session: the lease's owner node and epoch, the
-// island tick of the newest frames sent and the last tick committed. On the wire it is a command packet
-// whose fields fill data run A; every other byte is zero, gid included.
+// island tick T it is sent for, before T's frames, and the last tick committed. On the wire it is a command
+// packet whose fields fill data run A; every other byte is zero, gid included.
 struct IslandHeartbeat {
 	uint32_t zone = 0;
 	uint64_t owner = 0;
@@ -65,6 +67,16 @@ struct IslandHeartbeat {
 	uint64_t durableTick = 0;
 
 	bool operator==(IslandHeartbeat const&) const = default;
+};
+
+// What a prop's payload says: its angular velocity codes, 1024 per rad/s, and a tick. On a STATE frame the
+// tick is the island tick whose committed state the frame's pose is; on a page's push, the page's own tick,
+// 0 when the push is not stamped. The two clocks are never compared.
+struct PropPayload {
+	int16_t angVel[3] = { 0, 0, 0 };
+	uint64_t tick = 0;
+
+	bool operator==(PropPayload const&) const = default;
 };
 
 // An authority request off a WT datagram (13 bytes big-endian).
@@ -87,6 +99,13 @@ bool decodeEntityPacket(const uint8_t in[ENTITY_PACKET_BYTES], EntityPacket& out
 // before sub_index, because a cube frame carries its zone in sub_index.
 void encodeIslandHeartbeat(IslandHeartbeat const& heartbeat, uint8_t out[ENTITY_PACKET_BYTES]);
 bool decodeIslandHeartbeat(const uint8_t* in, size_t count, IslandHeartbeat& out);
+
+// A prop's payload codec, held to contract-entity-packet's prop_payload_golden.csv by island_tick_proof.
+// writePropPayload writes the fields and zeroes the rest of the payload, bytes 62-97, and no other field.
+// readPropPayload is false unless the packet's class byte is prop, because every other class reads its
+// payload its own way; it does not read the reserved bytes, which a later field may use.
+void writePropPayload(PropPayload const& payload, EntityPacket& packet);
+bool readPropPayload(EntityPacket const& packet, PropPayload& out);
 
 // Authority request (13 bytes, big-endian: action u8 | zone be32 | gid be32 | player be32) and reply
 // (5 bytes: outcome u8 | gid be32). The server decodes the request + encodes the reply; a client (the

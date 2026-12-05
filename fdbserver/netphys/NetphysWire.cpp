@@ -79,6 +79,10 @@ enum {
 	HEARTBEAT_OFFSET_DURABLE_TICK = 32,
 	HEARTBEAT_BYTES_USED = 36
 };
+// PropPayload.lean PROP_OFF_*, as offsets into EntityPacket::payload: a prop's payload is bytes 62-97, and
+// the packet's own reserved bytes follow it.
+enum { PROP_PAYLOAD_ANG_VEL = 0, PROP_PAYLOAD_TICK = 6, PROP_PAYLOAD_BYTES = 36 };
+
 // Heartbeat.lean HEARTBEAT_CLASS_OWNER (no owner in the 24 bits) and HEARTBEAT_SUB_INDEX.
 constexpr uint32_t HEARTBEAT_CLASS_OWNER = (uint32_t)CLASS_COMMAND << 24;
 constexpr uint32_t HEARTBEAT_SUB_INDEX = ((uint32_t)HEARTBEAT_BYTES_USED << 16) | COMMAND_ISLAND_HEARTBEAT;
@@ -143,6 +147,14 @@ bool decodeEntityPacket(const uint8_t p_in[ENTITY_PACKET_BYTES], EntityPacket& r
 		r_out.payload[payloadIndex] = p_in[OFFSET_PAYLOAD + payloadIndex];
 	}
 	return isListedClassByte((uint8_t)(r_out.classOwner >> 24));
+}
+
+// ---- a prop's payload (PropPayload.lean propPayloadBytes / readPropPayload) ---------------------------
+
+void writePropPayload(PropPayload const& /*p_payload*/, EntityPacket& /*r_packet*/) {}
+
+bool readPropPayload(EntityPacket const& /*p_packet*/, PropPayload& /*r_payload*/) {
+	return false;
 }
 
 // ---- island heartbeat (Heartbeat.lean encodeHeartbeat / decodeHeartbeat) ----------------------------

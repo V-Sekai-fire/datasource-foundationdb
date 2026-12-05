@@ -110,9 +110,9 @@ using DatagramSender = std::function<void(uint32_t p_toIp, uint16_t p_toPort, co
 // zone in three periods treats the island's authority as gone.
 inline constexpr uint64_t ISLAND_HEARTBEAT_PERIOD_US = 125000;
 
-// What a node says of an island it steps. Under a lease (p_lease) that is the lease's epoch and the
-// chain's committed tick, which carries on across a takeover; without one, epoch 0 and the node's own
-// count of ticks. Frames go out only after their tick commits, so the tick is also the durable tick.
+// What a node says of an island it steps: under a lease (p_lease) the lease's epoch, without one epoch 0,
+// and the island tick its frames carry (islandTick). Frames go out only after their tick commits, so the
+// tick is also the durable tick.
 inline IslandHeartbeat islandHeartbeat(uint32_t p_zone,
                                        uint64_t p_node,
                                        IslandTickChain const* p_lease,
@@ -120,11 +120,8 @@ inline IslandHeartbeat islandHeartbeat(uint32_t p_zone,
 	IslandHeartbeat heartbeat;
 	heartbeat.zone = p_zone;
 	heartbeat.owner = p_node;
-	heartbeat.tick = p_simTicks;
-	if (p_lease != nullptr) {
-		heartbeat.epoch = p_lease->epoch;
-		heartbeat.tick = p_lease->tick;
-	}
+	heartbeat.epoch = p_lease != nullptr ? p_lease->epoch : 0;
+	heartbeat.tick = islandTick(p_lease, p_simTicks);
 	heartbeat.durableTick = heartbeat.tick;
 	return heartbeat;
 }
@@ -160,8 +157,9 @@ public:
 	// A reply, to one session.
 	void sendTo(SpaceSession& p_session, const uint8_t* p_bytes, size_t p_count, uint64_t p_nowUs);
 	// An island's heartbeat, to every session that is up, when one is due: none since the island came up
-	// (r_sentUs 0) or the last ISLAND_HEARTBEAT_PERIOD_US ago. Call it after the frames of each tick the
-	// island commits, so a node that stops stepping it stops beating. True when the heartbeat went.
+	// (r_sentUs 0) or the last ISLAND_HEARTBEAT_PERIOD_US ago. Call it on each tick the island commits, before
+	// the tick's frames, so a node that stops stepping it stops beating and a page hears a new epoch before
+	// the frames of its ticks. True when the heartbeat went.
 	bool beatIsland(IslandHeartbeat const& p_heartbeat, uint64_t& r_sentUs, uint64_t p_nowUs);
 	// Put every datagram the sessions have ready on the wire, timers included.
 	void flush(uint64_t p_nowUs);

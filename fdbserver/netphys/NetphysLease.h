@@ -359,6 +359,19 @@ struct IslandTickChain {
 	}
 };
 
+// The island tick a node's frames and heartbeats carry (contract-entity-packet PropPayload.lean). Under a
+// lease (p_lease) it is the chain's durable tick, which every node that hosts the island after this one
+// continues; without one, the node's own count of the ticks it stepped. One source, so a frame and a
+// heartbeat never disagree.
+inline uint64_t islandTick(IslandTickChain const* p_lease, uint64_t p_simTicks) {
+	return p_lease != nullptr ? p_lease->tick : p_simTicks;
+}
+
+// Whether an island's poses are a committed tick's, so a frame of them may go out.
+inline bool posesCommitted(IslandTickChain const* /*p_lease*/) {
+	return true;
+}
+
 // Send the chain's staged attempt as the fenced per-tick commit from the chain's tick.
 template <class Txn>
 typename Txn::template Result<int> leaseCommitStaged(Txn& p_txn,

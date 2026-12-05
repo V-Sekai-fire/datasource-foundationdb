@@ -147,6 +147,15 @@ add_executable(store_tuple_differential tools/store_tuple_differential.cpp)
 target_include_directories(store_tuple_differential PRIVATE ${CMAKE_SOURCE_DIR})
 set_target_properties(store_tuple_differential PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
+# ---- island_tick_proof: the island tick on STATE frames (a test driver, NOT deployed) ------------------
+# The prop payload codec against contract-entity-packet's vectors, the frame stamp, and the owner loop's
+# frames on each path by which a node starts to host an island. It links libnetphys for the codec and the
+# frame builder (NetphysSnapshot.h includes NetphysCore.h, which names fz). Built explicitly, never in all.
+add_executable(island_tick_proof tools/island_tick_proof.cpp)
+target_include_directories(island_tick_proof PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(island_tick_proof PRIVATE netphys)
+set_target_properties(island_tick_proof PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
 # ---- space_feed_proof: netphysd's session table over real fz engines (a test driver, NOT deployed) ----
 # An in-memory network and a virtual clock: no FDB, no sockets. Links libnetphys. Built explicitly.
 add_executable(space_feed_proof tools/space_feed_proof.cpp)

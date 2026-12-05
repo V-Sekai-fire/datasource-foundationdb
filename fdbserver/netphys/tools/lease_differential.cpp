@@ -13,6 +13,7 @@
 #include "fdbserver/netphys/NetphysLease.h"
 #include "fdbserver/netphys/tools/IslandLeaseReference.h"
 #include "fdbserver/netphys/tools/MemTxn.h"
+#include "fdbserver/netphys/tools/OwnerLoop.h"
 
 #include <coroutine>
 #include <cstdint>
@@ -61,56 +62,20 @@ static void expectRec(const char* what, RefRecord got, RefRecord ref, bool wrote
 }
 
 // ---- 9. the owner loop's tick commit under FDB faults: hidama-fdb #138's owner-loop schedules ----------
-// netphysd drives each island through netphys::IslandTickChain. Each turn, an attempt the chain still
-// holds goes again first; then, if the chain says the world steps, the loop steps it, stages the turn's
-// writes and sends them. Here a world is the list of payloads it stepped, and each attempt writes its
-// payload as the op-log entry of the tick it commits from, so the durable log is GHOST_OPS_TAG[0, tick).
-// The checks are #138's: the owner's world is the log plus at most its one staged attempt
-// (appliedMatchesLog, the strict reading), a fence needs the lease to have moved (noFalseFence), and a
-// commit holds the payload its attempt carried (noUnknownCountedAsSuccess).
-static const uint64_t TTL = 1000;
-
-struct OwnerNode {
-	OwnerNode(uint64_t p_id, char p_name) : id(p_id), name(p_name) {}
-	uint64_t id = 0;
-	char name = 'A';
-	netphys::IslandTickChain chain;
-	std::vector<std::string> world;
-	bool worldUp = false;
-	int turns = 0;
-};
-
-struct OwnerLoopRig {
-	std::map<std::string, std::string> store;
-	MemFaults faults;
-};
-
-static std::string opLogKey(uint64_t p_tick) {
-	return netphys::keys::authKey(netphys::keys::GHOST_OPS_TAG, ZONE, (uint32_t)p_tick);
-}
-static std::optional<std::string> storedValue(OwnerLoopRig const& p_rig, std::string const& p_key) {
-	auto at = p_rig.store.find(p_key);
-	return at != p_rig.store.end() ? std::optional<std::string>(at->second) : std::optional<std::string>{};
-}
-static bool holdsLease(OwnerLoopRig const& p_rig, OwnerNode const& p_node) {
-	std::optional<std::string> raw = storedValue(p_rig, netphys::keys::authKey(netphys::keys::LEASE_TAG, ZONE, 0));
-	std::optional<netphys::keys::LeaseRecord> lease = raw ? netphys::keys::parseLease(*raw) : std::nullopt;
-	return lease.has_value() && lease->owner == p_node.id && lease->epoch == p_node.chain.epoch;
-}
-static std::vector<std::string> durableLog(OwnerLoopRig const& p_rig) {
-	std::optional<std::string> raw =
-	    storedValue(p_rig, netphys::keys::authKey(netphys::keys::LEASE_STATE_TAG, ZONE, 0));
-	uint64_t tick = raw ? netphys::keys::parseU64(*raw) : 0;
-	std::vector<std::string> log;
-	log.reserve(tick);
-	for (uint64_t logged = 0; logged < tick; logged++) {
-		log.push_back(storedValue(p_rig, opLogKey(logged)).value_or("?"));
-	}
-	return log;
-}
-static std::string stagedPayload(netphys::IslandTickChain const& p_chain) {
-	return p_chain.staged.has_value() ? p_chain.staged->stateWrites.front().second.value_or("?") : "-";
-}
+// netphysd drives each island through netphys::IslandTickChain, as tools/OwnerLoop.h runs it. The checks
+// are #138's: the owner's world is the log plus at most its one staged attempt (appliedMatchesLog, the
+// strict reading), a fence needs the lease to have moved (noFalseFence), and a commit holds the payload
+// its attempt carried (noUnknownCountedAsSuccess).
+using OwnerNode = owner_loop::Node;
+using OwnerLoopRig = owner_loop::Rig;
+using owner_loop::claimIsland;
+using owner_loop::durableLog;
+using owner_loop::holdsLease;
+using owner_loop::opLogKey;
+using owner_loop::renewDropsIsland;
+using owner_loop::stagedPayload;
+using owner_loop::storedValue;
+using owner_loop::TTL;
 static std::string joined(std::vector<std::string> const& p_items) {
 	std::string out = "[";
 	for (std::string const& item : p_items) {
@@ -145,70 +110,31 @@ static void checkWorld(OwnerLoopRig const& p_rig, OwnerNode const& p_node, const
 	    p_what, ok, "world=" + joined(p_node.world) + " log=" + joined(log) + " staged=" + stagedPayload(p_node.chain));
 }
 
-// One send of the staged attempt, as netphysd makes it (a failed task reads as LEASE_CONFLICT, the
-// runToCompletion default), and the checks on its verdict.
+// One send of the staged attempt, and the checks on its verdict.
 static int sendStaged(OwnerLoopRig& p_rig, OwnerNode& p_node, uint64_t p_now, const char* p_what) {
 	uint64_t prevTick = p_node.chain.tick;
 	std::string payload = stagedPayload(p_node.chain);
-	MemTxn txn{ &p_rig.store, {}, &p_rig.faults };
-	int outcome = valueOr(netphys::leaseCommitStaged(txn, ZONE, p_node.id, p_node.chain, p_now, TTL),
-	                      (int)netphys::LEASE_CONFLICT);
-	switch (outcome) {
-	case netphys::LEASE_COMMITTED: {
-		std::string logged = storedValue(p_rig, opLogKey(prevTick)).value_or("-");
-		expectLoop(p_what, logged == payload, "COMMITTED " + payload + ", logged " + logged);
-		break;
-	}
-	case netphys::LEASE_FENCED: {
-		bool held = holdsLease(p_rig, p_node);
-		expectLoop(p_what, !held, "FENCED " + payload + (held ? ", lease still mine" : ", lease moved"));
-		p_node.worldUp = false;
-		break;
-	}
-	default:
-		break;
-	}
-	p_node.chain.resolve(outcome);
-	return outcome;
-}
-
-// One owner-loop turn, as netphysd's tick loop runs it.
-static int ownerTurn(OwnerLoopRig& p_rig, OwnerNode& p_node, uint64_t p_now, const char* p_what) {
-	if (!p_node.chain.stepsWorld()) {
-		int outcome = sendStaged(p_rig, p_node, p_now, p_what);
-		if (outcome != netphys::LEASE_COMMITTED) {
-			return outcome;
+	return owner_loop::sendStaged(p_rig, p_node, p_now, [&](int p_outcome) {
+		switch (p_outcome) {
+		case netphys::LEASE_COMMITTED: {
+			std::string logged = storedValue(p_rig, opLogKey(prevTick)).value_or("-");
+			expectLoop(p_what, logged == payload, "COMMITTED " + payload + ", logged " + logged);
+			break;
 		}
-	}
-	p_node.turns++;
-	std::string payload = std::string(1, p_node.name) + std::to_string(p_node.turns);
-	p_node.world.push_back(payload);
-	p_node.chain.stage({ { opLogKey(p_node.chain.tick), payload } });
-	return sendStaged(p_rig, p_node, p_now, p_what);
+		case netphys::LEASE_FENCED: {
+			bool held = holdsLease(p_rig, p_node);
+			expectLoop(p_what, !held, "FENCED " + payload + (held ? ", lease still mine" : ", lease moved"));
+			break;
+		}
+		default:
+			break;
+		}
+	});
 }
 
-// A claim, as netphysd's claim pass makes it. A world this node kept after a fence continues when its
-// chain resumes; otherwise the winner loads its world from the durable log. Returns whether it resumed.
-static bool claimIsland(OwnerLoopRig& p_rig, OwnerNode& p_node, uint64_t p_now) {
-	MemTxn txn{ &p_rig.store, {}, &p_rig.faults };
-	netphys::ClaimResult claim = valueOr(netphys::leaseClaim(txn, ZONE, p_node.id, p_now, TTL), netphys::ClaimResult{});
-	if (!p_node.world.empty() && p_node.chain.resumes(claim)) {
-		p_node.worldUp = true;
-		return true;
-	}
-	if (claim.claimed) {
-		p_node.chain = netphys::IslandTickChain{ claim.epoch, claim.tick, std::nullopt };
-		p_node.world = durableLog(p_rig);
-		p_node.worldUp = true;
-	}
-	return false;
-}
-
-// netphysd's renew pass drops the island when this is true, its runToCompletion default included.
-static bool renewDropsIsland(OwnerLoopRig& p_rig, OwnerNode const& p_node, uint64_t p_now) {
-	MemTxn txn{ &p_rig.store, {}, &p_rig.faults };
-	return valueOr(netphys::leaseRenew(txn, ZONE, p_node.id, p_node.chain.epoch, p_now, TTL),
-	               (int)netphys::LEASE_CONFLICT) == netphys::LEASE_FENCED;
+// One owner-loop turn, with the checks on each send.
+static int ownerTurn(OwnerLoopRig& p_rig, OwnerNode& p_node, uint64_t p_now, const char* p_what) {
+	return owner_loop::ownerTurn(p_node, [&] { return sendStaged(p_rig, p_node, p_now, p_what); });
 }
 
 static void ownerLoopSchedules() {

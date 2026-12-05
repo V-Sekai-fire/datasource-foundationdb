@@ -402,6 +402,7 @@
         "ghost_replay_proof"
         "resident_proof"
         "space_feed_proof"
+        "island_tick_proof"
         "predict_differential"
         "store_tuple_differential"
       ];

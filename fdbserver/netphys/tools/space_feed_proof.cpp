@@ -395,8 +395,9 @@ struct Node {
 		}
 	}
 
-	// The island ticks when one is due, and each tick commits: each awake cube, or every cube when the full
-	// state is due, goes to every session that is up, then the island's heartbeat when one is due.
+	// The island ticks when one is due, and each tick commits: the island's heartbeat when one is due goes
+	// first, as in netphysd, then each awake cube, or every cube when the full state is due, to every session
+	// that is up.
 	void streamIslands(uint64_t p_nowUs) {
 		if (p_nowUs - lastTickUs < ISLAND_TICK_US) {
 			return;
@@ -408,6 +409,10 @@ struct Node {
 			if (island.leased) {
 				island.chain.tick++;
 			}
+			netphys::IslandHeartbeat heartbeat = netphys::islandHeartbeat(
+			    entry.first, NODE_A_ID, island.leased ? &island.chain : nullptr, island.simTicks);
+			built.push_back(HeartbeatArrival{ p_nowUs + ONE_WAY_US, heartbeat });
+			feed.beatIsland(heartbeat, island.heartbeatSentUs, p_nowUs);
 			if (island.awakeTicksLeft > 0 || island.fullStateDue) {
 				island.awakeTicksLeft = island.awakeTicksLeft > 0 ? island.awakeTicksLeft - 1 : 0;
 				island.fullStateDue = false;
@@ -416,10 +421,6 @@ struct Node {
 					lastSent[{ entry.first, gid }] = island.simTicks;
 				}
 			}
-			netphys::IslandHeartbeat heartbeat = netphys::islandHeartbeat(
-			    entry.first, NODE_A_ID, island.leased ? &island.chain : nullptr, island.simTicks);
-			built.push_back(HeartbeatArrival{ p_nowUs + ONE_WAY_US, heartbeat });
-			feed.beatIsland(heartbeat, island.heartbeatSentUs, p_nowUs);
 		}
 	}
 };

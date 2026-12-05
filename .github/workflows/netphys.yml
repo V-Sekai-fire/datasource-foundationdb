@@ -209,6 +209,11 @@ jobs:
         timeout-minutes: 10
         run: result-tools/bin/resident_proof resident-guest/mjc_world_guest.elf holdfeed
 
+      # Runs even when a step above failed.
+      - name: island_tick_proof (each STATE frame carries the island tick it committed)
+        if: ${{ !cancelled() }}
+        run: result-tools/bin/island_tick_proof fdbserver/netphys/tools/prop_payload_golden.csv
+
       # Last, and run even when a step above failed, so one run reports the feed's gate and the resident ones.
       - name: space_feed_proof
         if: ${{ !cancelled() }}
