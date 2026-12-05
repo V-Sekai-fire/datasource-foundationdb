@@ -1024,9 +1024,13 @@ int main(int argc, char** argv) {
 		fdb_transaction_destroy(t);
 		return island;
 	};
+	// The lease an island's ticks commit under, none without lease mode.
+	auto leaseOf = [leaseMode](Island const& p_island) -> netphys::IslandTickChain const* {
+		return leaseMode ? &p_island.chain : nullptr;
+	};
 	// The STATE frame of the island's cube at p_index: its pose, its motion over the last tick (none when the
-	// island has no previous pose for it) and the authority rows netphysd committed.
-	auto cubeFrame = [](Island const& p_island, size_t p_index) {
+	// island has no previous pose for it), the authority rows netphysd committed and the island tick.
+	auto cubeFrame = [&leaseOf](Island const& p_island, size_t p_index) {
 		netphys::CubePose const& pose = p_island.poses[p_index];
 		bool stepped = p_island.prevPoses.size() == p_island.poses.size();
 		netphys::CubePose const& previous = stepped ? p_island.prevPoses[p_index] : pose;
@@ -1034,7 +1038,11 @@ int main(int argc, char** argv) {
 		if (pose.gid >= 1 && pose.gid <= p_island.authority.size()) {
 			authority = p_island.authority[pose.gid - 1];
 		}
-		return netphys::frameOfCube(p_island.zone, pose.gid, netphys::motionSample(previous, pose), authority);
+		return netphys::frameOfCube(p_island.zone,
+		                            pose.gid,
+		                            netphys::motionSample(previous, pose),
+		                            authority,
+		                            netphys::islandTick(leaseOf(p_island), p_island.simTicks));
 	};
 	auto bringUpIsland = [&](uint32_t z, uint64_t epoch, uint64_t tick) {
 		Island& island = islandSlot(z);
@@ -1887,7 +1895,10 @@ int main(int argc, char** argv) {
 				uint8_t reply[netphys::WIRE_REPLY_BYTES];
 				netphys::encodeReply((uint8_t)outcome, rgid, reply);
 				peers.sendTo(p, reply, sizeof reply, t);
-				if (outcome == netphys::OUT_COMMITTED && rawAction != 4 && rgid >= 1 && rgid <= island.poses.size()) {
+				// Only a committed tick's poses go out. While an attempt is staged the cube waits for the next
+				// committed tick, which sends it: the op addresses it, and the guest wakes what an op addresses.
+				if (outcome == netphys::OUT_COMMITTED && rawAction != 4 && rgid >= 1 && rgid <= island.poses.size() &&
+				    netphys::posesCommitted(leaseOf(island))) {
 					peers.publishPacket(cubeFrame(island, rgid - 1), t);
 					broadcasts++;
 				}
@@ -2090,6 +2101,11 @@ int main(int argc, char** argv) {
 					runToCompletion(loop, epollFd, c, netphys::Unit{});
 					fdb_transaction_destroy(t3);
 				}
+				// The heartbeat goes first: after a store wipe its lower epoch must reach a page, which then
+				// forgets the ticks it holds, before the frames whose ticks start again.
+				peers.beatIsland(netphys::islandHeartbeat(island.zone, nodeId, leaseOf(island), island.simTicks),
+				                 island.heartbeatSentUs,
+				                 t);
 				if (!peers.empty()) {
 					for (size_t index = 0; index < island.poses.size(); index++) {
 						if ((island.poses[index].flags & 1u) && !island.forceBroadcast)
@@ -2099,10 +2115,6 @@ int main(int argc, char** argv) {
 					}
 				}
 				island.forceBroadcast = false; // a late joiner's full snapshot has now gone out
-				peers.beatIsland(
-				    netphys::islandHeartbeat(island.zone, nodeId, leaseMode ? &island.chain : nullptr, island.simTicks),
-				    island.heartbeatSentUs,
-				    t);
 				// Prod log hygiene: near-silent when idle. Verbose per-tick only under NETPHYSD_DEBUG;
 				// otherwise log a single line only when the awake-cube count CHANGES (world woke / settled).
 				if (debugLog) {

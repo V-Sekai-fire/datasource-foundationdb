@@ -539,7 +539,7 @@ netphys::EntityPacket memoryFrame(MemTxn& /*p_store*/,
                                   netphys::CubeAuthority const& p_authority) {
 	netphys::CubePose pose = cubePose(p_record[p_tick].cubes[0]);
 	netphys::CubePose previous = p_tick > 0 ? cubePose(p_record[p_tick - 1].cubes[0]) : pose;
-	return netphys::frameOfCube(ZONE, GID, netphys::motionSample(previous, pose), p_authority);
+	return netphys::frameOfCube(ZONE, GID, netphys::motionSample(previous, pose), p_authority, p_tick);
 }
 
 // Planted: the frame read back from the rows the tick committed, as netphysd built it before.
@@ -587,7 +587,7 @@ netphys::EntityPacket stillFrame(MemTxn& /*p_store*/,
                                  uint32_t p_tick,
                                  netphys::CubeAuthority const& p_authority) {
 	netphys::CubePose pose = cubePose(p_record[p_tick].cubes[0]);
-	return netphys::frameOfCube(ZONE, GID, netphys::motionSample(pose, pose), p_authority);
+	return netphys::frameOfCube(ZONE, GID, netphys::motionSample(pose, pose), p_authority, p_tick);
 }
 
 struct Broadcast {
@@ -781,7 +781,7 @@ int run() {
 	int push = broadcast_frames::serveRequest(store, netphys::ACTION_STATE, authority);
 	int release = broadcast_frames::serveRequest(store, netphys::ACTION_RELEASE, authority);
 	netphys::CubePose pose;
-	netphys::EntityPacket frame = netphys::frameOfCube(ZONE, GID, netphys::motionSample(pose, pose), authority);
+	netphys::EntityPacket frame = netphys::frameOfCube(ZONE, GID, netphys::motionSample(pose, pose), authority, 0);
 	uint32_t frameOwner = frame.classOwner & 0xffffff;
 	MemTxn audit(&store);
 	uint32_t storedOwner =

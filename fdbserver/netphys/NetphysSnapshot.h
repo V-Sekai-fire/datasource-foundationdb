@@ -46,12 +46,14 @@ inline void encodeTransform(CubePose const& p_pose, uint8_t r_transform[TF_LEN])
 	netphys_motion_sample_write(r_transform, &sample);
 }
 
-// Cube p_gid's frame. The frame names its island in subIndex, because gids repeat across islands:
-// (subIndex, gid) is the key a client dedupes on.
+// Cube p_gid's frame at island tick p_tick, the tick whose committed state the pose is (NetphysLease.h
+// islandTick). The frame names its island in subIndex, because gids repeat across islands: (subIndex, gid)
+// is the key a client dedupes on.
 inline EntityPacket frameOfCube(uint32_t p_zone,
                                 uint32_t p_gid,
                                 NetphysMotionSample const& p_sample,
-                                CubeAuthority const& p_authority) {
+                                CubeAuthority const& p_authority,
+                                uint64_t p_tick) {
 	EntityPacket packet;
 	packet.gid = p_gid;
 	packet.subIndex = p_zone;
@@ -62,6 +64,9 @@ inline EntityPacket frameOfCube(uint32_t p_zone,
 		packet.vel[axis] = p_sample.velocityCodes[axis];
 		packet.rot[axis] = p_sample.rotationCodes[axis];
 	}
+	PropPayload payload;
+	payload.tick = p_tick; // the angular velocity stays 0: nothing sends it yet
+	writePropPayload(payload, packet);
 	return packet;
 }
 
