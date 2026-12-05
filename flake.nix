@@ -347,11 +347,15 @@
       };
 
       # stage 1a: netphysd on FoundationDB's own runtime, built apart from the fork against the cached exports,
-      # with no recompile of FoundationDB. No export carries the netphys layer headers (.#fdbserver-lib
-      # subtracts the hidama paths), so they come from the source tree through NETPHYS_INCLUDE_ROOT.
+      # with no recompile of FoundationDB. No export carries the netphys layer headers or the shared Flow
+      # adapter (.#fdbserver-lib subtracts the hidama paths), so they come from the source tree through
+      # NETPHYS_INCLUDE_ROOT.
       netphysFlowHeaders = pkgs.lib.fileset.toSource {
         root = ./.;
-        fileset = ./fdbserver/netphys;
+        fileset = pkgs.lib.fileset.unions [
+          ./fdbserver/netphys
+          ./fdbserver/workloads/NetphysFlowTxn.h
+        ];
       };
 
       netphysFlowFz = pkgs.lib.fileset.toSource {
@@ -390,10 +394,7 @@
         version = "8.0.1";
         src = pkgs.lib.fileset.toSource {
           root = ./packaging/netphys-flow;
-          fileset = pkgs.lib.fileset.unions [
-            ./packaging/netphys-flow/sim
-            ./packaging/netphys-flow/NetphysFlowTxn.h
-          ];
+          fileset = ./packaging/netphys-flow/sim;
         };
         cmakeDir = "../sim";
         nativeBuildInputs = [ pkgs.cmake pkgs.ninja ];

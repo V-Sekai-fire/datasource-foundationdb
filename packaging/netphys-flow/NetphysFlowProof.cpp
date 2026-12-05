@@ -29,7 +29,7 @@
 
 #include "fmt/format.h"
 
-#include "NetphysFlowTxn.h"
+#include "fdbserver/workloads/NetphysFlowTxn.h"
 #include "fdbserver/netphys/NetphysKeys.h"
 #include "fdbserver/netphys/NetphysLease.h"
 
@@ -109,14 +109,14 @@ void recordLateFailure(Future<T> const& p_future, int p_expectedCode, CaseResult
 // reference: the case drops or finishes those coroutines before its own frame ends.
 Future<Void> claimGivenUp(Database p_database, CaseResult* r_result) {
 	Transaction transaction(p_database);
-	netphys::FlowTxnAdapter adapter{ &transaction };
+	netphys::gate::FlowTxnAdapter adapter{ &transaction };
 	recordGiveUp(co_await timeout(netphys::leaseClaim(adapter, ZONE, NODE_ID, nowMs(), LEASE_TTL_MS), GIVE_UP_SECONDS),
 	             r_result);
 }
 
 Future<Void> renewGivenUp(Database p_database, CaseResult* r_result) {
 	Transaction transaction(p_database);
-	netphys::FlowTxnAdapter adapter{ &transaction };
+	netphys::gate::FlowTxnAdapter adapter{ &transaction };
 	recordGiveUp(
 	    co_await timeout(netphys::leaseRenew(adapter, ZONE, NODE_ID, 1, nowMs(), LEASE_TTL_MS), GIVE_UP_SECONDS),
 	    r_result);
@@ -124,7 +124,7 @@ Future<Void> renewGivenUp(Database p_database, CaseResult* r_result) {
 
 Future<Void> tickCommitGivenUp(Database p_database, CaseResult* r_result) {
 	Transaction transaction(p_database);
-	netphys::FlowTxnAdapter adapter{ &transaction };
+	netphys::gate::FlowTxnAdapter adapter{ &transaction };
 	netphys::IslandTickChain chain = stagedChain();
 	recordGiveUp(co_await timeout(netphys::leaseCommitStaged(adapter, ZONE, NODE_ID, chain, nowMs(), LEASE_TTL_MS),
 	                              GIVE_UP_SECONDS),
@@ -133,7 +133,7 @@ Future<Void> tickCommitGivenUp(Database p_database, CaseResult* r_result) {
 
 Future<Void> readGivenUp(Database p_database, CaseResult* r_result) {
 	Transaction transaction(p_database);
-	netphys::FlowTxnAdapter adapter{ &transaction };
+	netphys::gate::FlowTxnAdapter adapter{ &transaction };
 	try {
 		co_await timeoutError(adapter.get(operationsKey()), GIVE_UP_SECONDS);
 		r_result->observed = "returned";
@@ -145,7 +145,7 @@ Future<Void> readGivenUp(Database p_database, CaseResult* r_result) {
 
 Future<Void> tickCommitFailsAfterItsWaiter(Database p_database, CaseResult* r_result) {
 	Transaction transaction(p_database);
-	netphys::FlowTxnAdapter adapter{ &transaction };
+	netphys::gate::FlowTxnAdapter adapter{ &transaction };
 	netphys::IslandTickChain chain = stagedChain();
 	Future<int> commit = timeoutError(netphys::leaseCommitStaged(adapter, ZONE, NODE_ID, chain, nowMs(), LEASE_TTL_MS),
 	                                  LATE_FAILURE_SECONDS);
@@ -158,7 +158,7 @@ Future<Void> tickCommitFailsAfterItsWaiter(Database p_database, CaseResult* r_re
 
 Future<Void> blindCommitCancelledAfterItsWaiter(Database p_database, CaseResult* r_result) {
 	Transaction transaction(p_database);
-	netphys::FlowTxnAdapter adapter{ &transaction };
+	netphys::gate::FlowTxnAdapter adapter{ &transaction };
 	adapter.set(operationsKey(), "proof");
 	Future<netphys::Unit> commit = adapter.commit();
 	Future<Void> waiter = waitFor(commit);
@@ -233,7 +233,7 @@ OwnTask waitThroughOwnCallback(Future<T> p_future) {
 
 Future<Void> plantResumeAfterFree(Database p_database) {
 	Transaction transaction(p_database);
-	netphys::FlowTxnAdapter adapter{ &transaction };
+	netphys::gate::FlowTxnAdapter adapter{ &transaction };
 	adapter.set(operationsKey(), "planted");
 	Future<netphys::Unit> commit = timeoutError(adapter.commit(), LATE_FAILURE_SECONDS);
 	OwnTask task = waitThroughOwnCallback(commit);

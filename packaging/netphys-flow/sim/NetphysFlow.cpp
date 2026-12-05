@@ -2,7 +2,7 @@
  * NetphysFlow.cpp — stage 1a: netphysd's owner loop, lease and commit path on FoundationDB's own runtime
  * (NativeAPI, Net2, Flow coroutine actors), driven under the simulator as the NetphysFlow workload. It
  * composes the flow-free lease and tick-chain templates (NetphysLease.h) over the Flow FlowTxnAdapter
- * (NetphysFlowTxn.h); it does not reimplement them.
+ * (fdbserver/workloads/NetphysFlowTxn.h, the one Flow adapter); it does not reimplement them.
  *
  * The owner loop claims the island's lease, then steps ticks. The load-bearing change over the libfdb_c
  * netphysd is the commit: the per-tick commit's Future is kept in flight while the island steps the next
@@ -15,7 +15,7 @@
 #include "fdbserver/core/TesterInterface.h"
 #include "fdbserver/tester/workloads.h"
 
-#include "NetphysFlowTxn.h"
+#include "fdbserver/workloads/NetphysFlowTxn.h"
 #include "fdbserver/netphys/NetphysKeys.h"
 #include "fdbserver/netphys/NetphysLease.h"
 
@@ -80,7 +80,7 @@ struct NetphysFlowWorkload : TestWorkload {
 		netphys::ClaimResult claim;
 		{
 			Transaction claimTxn(p_database);
-			netphys::FlowTxnAdapter adapter{ &claimTxn };
+			netphys::gate::FlowTxnAdapter adapter{ &claimTxn };
 			claim = co_await netphys::leaseClaim(adapter, p_self->zone, p_self->nodeId, nowMs(), p_self->ttlMs);
 		}
 		if (!claim.claimed) {
@@ -95,7 +95,7 @@ struct NetphysFlowWorkload : TestWorkload {
 		for (int attempt = 0; attempt < p_self->ticks && chain.staged.has_value(); attempt++) {
 			// Launch the per-tick commit and keep its Future in flight.
 			Transaction commitTxn(p_database);
-			netphys::FlowTxnAdapter adapter{ &commitTxn };
+			netphys::gate::FlowTxnAdapter adapter{ &commitTxn };
 			Future<int> commit =
 			    netphys::leaseCommitStaged(adapter, p_self->zone, p_self->nodeId, chain, nowMs(), p_self->ttlMs);
 
@@ -117,7 +117,7 @@ struct NetphysFlowWorkload : TestWorkload {
 
 		{
 			Transaction renewTxn(p_database);
-			netphys::FlowTxnAdapter adapter{ &renewTxn };
+			netphys::gate::FlowTxnAdapter adapter{ &renewTxn };
 			co_await netphys::leaseRenew(adapter, p_self->zone, p_self->nodeId, chain.epoch, nowMs(), p_self->ttlMs);
 		}
 		co_return;
