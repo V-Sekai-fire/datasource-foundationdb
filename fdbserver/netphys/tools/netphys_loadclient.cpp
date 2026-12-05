@@ -473,7 +473,9 @@ void handleBotDatagram(LoadRun& r_run, BotSession& r_bot, const uint8_t* p_bytes
 	}
 	case netphys::ENTITY_PACKET_BYTES: {
 		netphys::EntityPacket packet;
-		if (!netphys::decodeEntityPacket(p_bytes, packet) || !insideMeasureWindow(r_run, p_now)) {
+		// A cube frame. An island heartbeat is 100 bytes too, and is not one.
+		if (!netphys::decodeEntityPacket(p_bytes, packet) || (packet.classOwner >> 24) != CLASS_PROP ||
+		    !insideMeasureWindow(r_run, p_now)) {
 			break;
 		}
 		r_bot.feedDatagrams++;

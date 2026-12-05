@@ -27,6 +27,15 @@
  * pushes, a RELEASE and six more pushes. netphysd must serve the GRAB, the last push before the RELEASE,
  * the RELEASE and the last push after it, in that order. A planted FIFO that serves every datagram must
  * fail the same check.
+ *
+ * Island heartbeat (contract-entity-packet command type 1): the codec first, against the contract's
+ * heartbeat_golden.csv (the path is the argument). Then node A steps two islands at rest under a lease.
+ * Each must beat to the client every ISLAND_HEARTBEAT_PERIOD_US, never sooner and at most a tick later,
+ * with A's id, the lease's epoch and the committed tick. A planted sender that beats on every tick must
+ * fail the same check. Every 100-byte datagram must be a cube frame or a heartbeat. A drops the second
+ * island, as a fenced node does, and its heartbeat must stop. A takes the island back at a new epoch from
+ * a tick another node committed. Its first tick must beat, at that epoch and from that tick, although the
+ * node's own count of ticks starts again.
  */
 #include "fdbserver/netphys/NetphysFeed.h"
 #include "fdbserver/netphys/NetphysIncoming.h"
@@ -36,9 +45,11 @@
 
 #include <malloc.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <fstream>
 #include <map>
 #include <set>
 #include <string>
@@ -85,6 +96,19 @@ constexpr uint64_t FULL_STATE_END_US = START_US + 200 * MILLISECOND_US;
 
 // Push runs: six pushes on each side of the RELEASE.
 constexpr int PUSHES_PER_RUN = 6;
+
+// Island heartbeat: A's node id (all 64 bits used), the lease A holds, and when A drops the second island
+// and takes it back from a tick another node committed meanwhile.
+constexpr uint64_t NODE_A_ID = 0x0123456789abcdefULL;
+constexpr uint64_t HEARTBEAT_EPOCH = 1;
+constexpr uint64_t HEARTBEAT_FIRST_TICK = 1000;
+constexpr uint64_t HEARTBEAT_DROP_US = START_US + SECOND_US;
+constexpr uint64_t HEARTBEAT_TAKE_BACK_US = HEARTBEAT_DROP_US + 500 * MILLISECOND_US;
+constexpr uint64_t HEARTBEAT_TAKE_BACK_EPOCH = 2;
+constexpr uint64_t HEARTBEAT_TICKS_COMMITTED_ELSEWHERE = 5;
+constexpr uint64_t HEARTBEAT_END_US = HEARTBEAT_TAKE_BACK_US + 500 * MILLISECOND_US;
+// A heartbeat is due once its period has passed, and goes with the next island tick.
+constexpr uint64_t HEARTBEAT_GAP_LIMIT_US = netphys::ISLAND_HEARTBEAT_PERIOD_US + ISLAND_TICK_US + MILLISECOND_US;
 
 uint64_t g_entropyState = 0x5eedf00dULL;
 
@@ -170,6 +194,11 @@ struct Arrival {
 	uint32_t gid = 0;
 };
 
+struct HeartbeatArrival {
+	uint64_t atUs = 0;
+	netphys::IslandHeartbeat heartbeat;
+};
+
 // A browser-like client session. It keeps fz's defaults, so only the node can bound its lifetime.
 struct Client {
 	uint16_t localPort = 0;
@@ -179,6 +208,8 @@ struct Client {
 	uint64_t upUs = 0;
 	uint64_t lastHandPoseUs = 0;
 	std::vector<Arrival> arrivals; // every cube frame it took
+	std::vector<HeartbeatArrival> heartbeats; // every island heartbeat it took
+	size_t unrouted = 0; // 100-byte datagrams that were neither
 
 	bool connect(netphys::SessionLeaves const& p_leaves, uint64_t p_nowUs) {
 		quic = fz_quic_new(0, p_leaves.clientCertificate, p_leaves.clientKey, p_leaves.root, p_nowUs);
@@ -218,10 +249,19 @@ struct Client {
 		                 localPort,
 		                 p_nowUs);
 		uint8_t bytes[FZ_WT_DATAGRAM_MAX];
+		size_t count = fz_quic_take_datagram(quic, bytes, sizeof bytes);
+		if (count != (size_t)netphys::ENTITY_PACKET_BYTES) {
+			return;
+		}
+		// Routed as the page routes: the class byte first, so a heartbeat is never taken for a cube.
+		netphys::IslandHeartbeat heartbeat;
 		netphys::EntityPacket packet;
-		if (fz_quic_take_datagram(quic, bytes, sizeof bytes) == netphys::ENTITY_PACKET_BYTES &&
-		    netphys::decodeEntityPacket(bytes, packet) && (packet.classOwner >> 24) == netphys::CLASS_PROP) {
+		if (netphys::decodeIslandHeartbeat(bytes, count, heartbeat)) {
+			heartbeats.push_back(HeartbeatArrival{ p_nowUs, heartbeat });
+		} else if (netphys::decodeEntityPacket(bytes, packet) && (packet.classOwner >> 24) == netphys::CLASS_PROP) {
 			arrivals.push_back(Arrival{ p_nowUs, packet.subIndex, packet.gid });
+		} else {
+			unrouted++;
 		}
 	}
 
@@ -261,6 +301,10 @@ struct Served {
 struct HostedIsland {
 	int awakeTicksLeft = 0; // every cube is awake for this many ticks
 	bool fullStateDue = false; // the next tick sends every cube, at rest or not (netphysd's forceBroadcast)
+	bool leased = false; // stepped under a lease, whose epoch and committed tick the chain holds
+	netphys::IslandTickChain chain;
+	uint64_t simTicks = 0; // the ticks this node stepped since the island came up
+	uint64_t heartbeatSentUs = 0; // netphysd's Island::heartbeatSentUs
 };
 
 // Node A: its feed and islands, and the part of netphysd's loop turn after the UDP drain.
@@ -277,6 +321,7 @@ struct Node {
 	uint64_t lastTickUs = START_US;
 	std::vector<Served> arrived; // every datagram the sessions took, as a FIFO that serves them all would
 	std::vector<Served> served; // the datagrams netphysd serves
+	std::vector<HeartbeatArrival> built; // every tick's heartbeat, as a sender that beats on every tick sends
 
 	// The datagrams the sessions took since the last turn, and those netphysd serves of them.
 	void serve(uint64_t p_nowUs) {
@@ -299,8 +344,8 @@ struct Node {
 		}
 	}
 
-	// The island ticks when one is due: each awake cube, or every cube when the full state is due, goes to
-	// every session that is up.
+	// The island ticks when one is due, and each tick commits: each awake cube, or every cube when the full
+	// state is due, goes to every session that is up, then the island's heartbeat when one is due.
 	void streamIslands(uint64_t p_nowUs) {
 		if (p_nowUs - lastTickUs < ISLAND_TICK_US) {
 			return;
@@ -308,14 +353,21 @@ struct Node {
 		lastTickUs = p_nowUs;
 		for (std::pair<const uint32_t, HostedIsland>& entry : islands) {
 			HostedIsland& island = entry.second;
-			if (island.awakeTicksLeft == 0 && !island.fullStateDue) {
-				continue;
+			island.simTicks++;
+			if (island.leased) {
+				island.chain.tick++;
 			}
-			island.awakeTicksLeft = island.awakeTicksLeft > 0 ? island.awakeTicksLeft - 1 : 0;
-			island.fullStateDue = false;
-			for (uint32_t gid = 1; gid <= CUBES; gid++) {
-				feed.publishPacket(cubeFrame(entry.first, gid), p_nowUs);
+			if (island.awakeTicksLeft > 0 || island.fullStateDue) {
+				island.awakeTicksLeft = island.awakeTicksLeft > 0 ? island.awakeTicksLeft - 1 : 0;
+				island.fullStateDue = false;
+				for (uint32_t gid = 1; gid <= CUBES; gid++) {
+					feed.publishPacket(cubeFrame(entry.first, gid), p_nowUs);
+				}
 			}
+			netphys::IslandHeartbeat heartbeat = netphys::islandHeartbeat(
+			    entry.first, NODE_A_ID, island.leased ? &island.chain : nullptr, island.simTicks);
+			built.push_back(HeartbeatArrival{ p_nowUs + ONE_WAY_US, heartbeat });
+			feed.beatIsland(heartbeat, island.heartbeatSentUs, p_nowUs);
 		}
 	}
 };
@@ -734,9 +786,260 @@ void provePushRuns(netphys::SessionCredentials const& p_credentials, netphys::Se
 	report(!fifoMeetsRule, "a planted FIFO that serves every datagram fails the rule", detail);
 }
 
+// The bytes as lowercase hex.
+std::string hexOf(const uint8_t* p_bytes, size_t p_count) {
+	static const char digits[] = "0123456789abcdef";
+	std::string text;
+	for (size_t index = 0; index < p_count; index++) {
+		text.push_back(digits[p_bytes[index] >> 4]);
+		text.push_back(digits[p_bytes[index] & 15]);
+	}
+	return text;
+}
+
+// One row of heartbeat_golden.csv: the fields encode to the hex and the hex decodes to the fields, and the
+// same bytes as a prop, as another command type or one byte short are refused.
+bool heartbeatRowAgrees(std::string const& p_hex, netphys::IslandHeartbeat const& p_fields) {
+	constexpr size_t CLASS_BYTE = 51; // the top byte of classOwner, a little-endian u32 at 48
+	constexpr size_t TYPE_BYTE = 52; // the low byte of subIndex: the command type
+	uint8_t wire[netphys::ENTITY_PACKET_BYTES];
+	netphys::encodeIslandHeartbeat(p_fields, wire);
+	netphys::IslandHeartbeat decoded;
+	if (hexOf(wire, sizeof wire) != p_hex || !netphys::decodeIslandHeartbeat(wire, sizeof wire, decoded) ||
+	    decoded != p_fields || netphys::decodeIslandHeartbeat(wire, sizeof wire - 1, decoded)) {
+		return false;
+	}
+	wire[CLASS_BYTE] = netphys::CLASS_PROP;
+	bool propRefused = !netphys::decodeIslandHeartbeat(wire, sizeof wire, decoded);
+	wire[CLASS_BYTE] = netphys::CLASS_COMMAND;
+	wire[TYPE_BYTE] = netphys::COMMAND_ISLAND_HEARTBEAT + 1;
+	bool otherTypeRefused = !netphys::decodeIslandHeartbeat(wire, sizeof wire, decoded);
+	return propRefused && otherTypeRefused;
+}
+
+void proveHeartbeatCodec(const char* p_goldenPath) {
+	std::printf("space_feed_proof: the island heartbeat codec against contract-entity-packet's vectors\n");
+	std::ifstream vectors(p_goldenPath);
+	std::string line;
+	char detail[512];
+	if (!std::getline(vectors, line) || line != "hex,zone,owner,epoch,tick,durable_tick") {
+		std::snprintf(detail, sizeof detail, "%s is not the contract's heartbeat_golden.csv", p_goldenPath);
+		report(false, "the heartbeat codec is the contract's", detail);
+		return;
+	}
+	size_t rows = 0;
+	size_t agreeing = 0;
+	while (std::getline(vectors, line)) {
+		rows++;
+		char hex[2 * netphys::ENTITY_PACKET_BYTES + 1] = {};
+		netphys::IslandHeartbeat fields;
+		unsigned long long owner = 0;
+		unsigned long long epoch = 0;
+		unsigned long long tick = 0;
+		unsigned long long durableTick = 0;
+		if (std::sscanf(line.c_str(),
+		                "%200[0-9a-f],%u,%llu,%llu,%llu,%llu",
+		                hex,
+		                &fields.zone,
+		                &owner,
+		                &epoch,
+		                &tick,
+		                &durableTick) != 6) {
+			continue;
+		}
+		fields.owner = owner;
+		fields.epoch = epoch;
+		fields.tick = tick;
+		fields.durableTick = durableTick;
+		agreeing += heartbeatRowAgrees(hex, fields) ? 1 : 0;
+	}
+	std::snprintf(detail, sizeof detail, "%zu of %zu rows of %s agree", agreeing, rows, p_goldenPath);
+	report(rows > 0 && agreeing == rows, "the heartbeat codec is the contract's", detail);
+}
+
+// The heartbeats of p_zone from p_fromUs through p_toUs, in arrival order.
+std::vector<HeartbeatArrival> heartbeatsOf(std::vector<HeartbeatArrival> const& p_heartbeats,
+                                           uint32_t p_zone,
+                                           uint64_t p_fromUs,
+                                           uint64_t p_toUs) {
+	std::vector<HeartbeatArrival> found;
+	for (HeartbeatArrival const& arrival : p_heartbeats) {
+		if (arrival.heartbeat.zone == p_zone && arrival.atUs >= p_fromUs && arrival.atUs <= p_toUs) {
+			found.push_back(arrival);
+		}
+	}
+	return found;
+}
+
+// The narrowest and widest gaps between consecutive heartbeats; both 0 when there are fewer than two.
+struct HeartbeatGaps {
+	uint64_t narrowestUs = 0;
+	uint64_t widestUs = 0;
+};
+
+HeartbeatGaps gapsOf(std::vector<HeartbeatArrival> const& p_heartbeats) {
+	HeartbeatGaps gaps;
+	for (size_t index = 1; index < p_heartbeats.size(); index++) {
+		uint64_t gapUs = p_heartbeats[index].atUs - p_heartbeats[index - 1].atUs;
+		gaps.narrowestUs = index == 1 ? gapUs : std::min(gaps.narrowestUs, gapUs);
+		gaps.widestUs = std::max(gaps.widestUs, gapUs);
+	}
+	return gaps;
+}
+
+// "N, the first T after, gaps A to B ms" for a detail line.
+std::string describeBeats(std::vector<HeartbeatArrival> const& p_heartbeats, uint64_t p_sinceUs) {
+	char first[32];
+	char text[128];
+	HeartbeatGaps gaps = gapsOf(p_heartbeats);
+	std::snprintf(text,
+	              sizeof text,
+	              "%zu, the first %s after, gaps %llu to %llu ms",
+	              p_heartbeats.size(),
+	              millisecondsAfter(p_heartbeats.empty() ? 0 : p_heartbeats.front().atUs, p_sinceUs, first),
+	              (unsigned long long)(gaps.narrowestUs / MILLISECOND_US),
+	              (unsigned long long)(gaps.widestUs / MILLISECOND_US));
+	return text;
+}
+
+// The heartbeats that do not name A and p_epoch, whose tick is not their durable tick, or whose tick does
+// not go up.
+size_t misstatedHeartbeats(std::vector<HeartbeatArrival> const& p_heartbeats, uint64_t p_epoch) {
+	size_t misstated = 0;
+	uint64_t previousTick = 0;
+	for (HeartbeatArrival const& arrival : p_heartbeats) {
+		netphys::IslandHeartbeat const& heartbeat = arrival.heartbeat;
+		bool stated = heartbeat.owner == NODE_A_ID && heartbeat.epoch == p_epoch &&
+		              heartbeat.tick == heartbeat.durableTick && heartbeat.tick > previousTick;
+		misstated += stated ? 0 : 1;
+		previousTick = heartbeat.tick;
+	}
+	return misstated;
+}
+
+// Steady beats of one zone over a window: some, the first soon after p_sinceUs, and each gap a period or
+// at most a tick more.
+bool beatsSteadily(std::vector<HeartbeatArrival> const& p_heartbeats, uint64_t p_sinceUs, uint64_t p_firstLimitUs) {
+	HeartbeatGaps gaps = gapsOf(p_heartbeats);
+	return p_heartbeats.size() >= 2 && p_heartbeats.front().atUs - p_sinceUs <= p_firstLimitUs &&
+	       gaps.narrowestUs >= netphys::ISLAND_HEARTBEAT_PERIOD_US && gaps.widestUs <= HEARTBEAT_GAP_LIMIT_US;
+}
+
+void proveIslandHeartbeat(netphys::SessionCredentials const& p_credentials, netphys::SessionLeaves const& p_leaves) {
+	std::printf("space_feed_proof: island heartbeat: two islands at rest, one dropped and taken back\n");
+	Network network;
+	Node node(network);
+	HostedIsland leased;
+	leased.leased = true;
+	leased.chain.epoch = HEARTBEAT_EPOCH;
+	leased.chain.tick = HEARTBEAT_FIRST_TICK;
+	node.islands[FIRST_ZONE] = leased;
+	node.islands[SECOND_ZONE] = leased;
+	std::vector<Client> clients(1);
+	clients[0].localPort = 50051;
+	if (!clients[0].connect(p_leaves, START_US)) {
+		report(false, "clients connect", "an fz client could not connect");
+		freeClients(clients);
+		return;
+	}
+	uint64_t durableAtDrop = 0;
+	for (uint64_t nowUs = START_US; nowUs <= HEARTBEAT_END_US; nowUs += STEP_US) {
+		network.nowUs = nowUs;
+		feedEntropy();
+		deliver(network, node, clients, p_credentials, nowUs);
+		node.feed.flush(nowUs);
+		node.feed.reapClosed();
+		node.armFullState();
+		node.serve(nowUs);
+		if (nowUs == HEARTBEAT_DROP_US) {
+			durableAtDrop = node.islands[SECOND_ZONE].chain.tick;
+			node.islands.erase(SECOND_ZONE); // fenced out: netphysd stops stepping the island and erases it
+		}
+		if (nowUs == HEARTBEAT_TAKE_BACK_US) {
+			HostedIsland takenBack; // as islandSlot makes it: no heartbeat yet and no ticks of its own
+			takenBack.leased = true;
+			takenBack.chain.epoch = HEARTBEAT_TAKE_BACK_EPOCH;
+			takenBack.chain.tick = durableAtDrop + HEARTBEAT_TICKS_COMMITTED_ELSEWHERE;
+			node.islands[SECOND_ZONE] = takenBack;
+		}
+		node.streamIslands(nowUs);
+		sendFromClients(network, clients, nowUs);
+	}
+	Client const& client = clients[0];
+	uint64_t upUs = client.upUs;
+	uint64_t droppedUs = HEARTBEAT_DROP_US + ONE_WAY_US + MILLISECOND_US; // none in flight from here
+	std::vector<HeartbeatArrival> first = heartbeatsOf(client.heartbeats, FIRST_ZONE, upUs, HEARTBEAT_END_US);
+	std::vector<HeartbeatArrival> secondBefore = heartbeatsOf(client.heartbeats, SECOND_ZONE, upUs, HEARTBEAT_DROP_US);
+	std::vector<HeartbeatArrival> secondDropped =
+	    heartbeatsOf(client.heartbeats, SECOND_ZONE, droppedUs, HEARTBEAT_TAKE_BACK_US);
+	std::vector<HeartbeatArrival> secondBack =
+	    heartbeatsOf(client.heartbeats, SECOND_ZONE, HEARTBEAT_TAKE_BACK_US, HEARTBEAT_END_US);
+	char detail[512];
+	char firstAfter[32];
+
+	std::snprintf(detail,
+	              sizeof detail,
+	              "after the session came up, zone 1: %s; zone 2 before the drop: %s",
+	              describeBeats(first, upUs).c_str(),
+	              describeBeats(secondBefore, upUs).c_str());
+	report(upUs != 0 && beatsSteadily(first, upUs, HEARTBEAT_GAP_LIMIT_US + ONE_WAY_US) &&
+	           beatsSteadily(secondBefore, upUs, HEARTBEAT_GAP_LIMIT_US + ONE_WAY_US),
+	       "each island at rest beats every 125 ms",
+	       detail);
+	std::vector<HeartbeatArrival> plantFirst = heartbeatsOf(node.built, FIRST_ZONE, upUs, HEARTBEAT_END_US);
+	std::snprintf(detail, sizeof detail, "zone 1: %s", describeBeats(plantFirst, upUs).c_str());
+	report(!beatsSteadily(plantFirst, upUs, HEARTBEAT_GAP_LIMIT_US + ONE_WAY_US),
+	       "a planted sender that beats on every tick fails the rule",
+	       detail);
+
+	size_t misstated = misstatedHeartbeats(first, HEARTBEAT_EPOCH) +
+	                   misstatedHeartbeats(secondBefore, HEARTBEAT_EPOCH) +
+	                   misstatedHeartbeats(secondBack, HEARTBEAT_TAKE_BACK_EPOCH);
+	size_t stated = first.size() + secondBefore.size() + secondBack.size();
+	std::snprintf(detail, sizeof detail, "%zu of %zu heartbeats misstated", misstated, stated);
+	report(
+	    stated > 0 && misstated == 0, "a heartbeat names the node, the lease's epoch and the committed tick", detail);
+
+	std::snprintf(detail,
+	              sizeof detail,
+	              "%zu cube frames, %zu heartbeats, %zu 100-byte datagrams that were neither",
+	              client.arrivals.size(),
+	              client.heartbeats.size(),
+	              client.unrouted);
+	report(!client.arrivals.empty() && !client.heartbeats.empty() && client.unrouted == 0,
+	       "every 100-byte datagram is a cube frame or a heartbeat",
+	       detail);
+
+	std::snprintf(detail,
+	              sizeof detail,
+	              "%zu zone 2 heartbeats before the drop, %zu from %llu ms after it until it was taken back",
+	              secondBefore.size(),
+	              secondDropped.size(),
+	              (unsigned long long)((droppedUs - HEARTBEAT_DROP_US) / MILLISECOND_US));
+	report(!secondBefore.empty() && secondDropped.empty(), "an island the node stops stepping stops beating", detail);
+
+	uint64_t takenBackTick = durableAtDrop + HEARTBEAT_TICKS_COMMITTED_ELSEWHERE;
+	bool backAtOnce = !secondBack.empty() &&
+	                  secondBack.front().atUs - HEARTBEAT_TAKE_BACK_US <= ISLAND_TICK_US + ONE_WAY_US + MILLISECOND_US;
+	bool backFromLease = !secondBack.empty() && secondBack.front().heartbeat.epoch == HEARTBEAT_TAKE_BACK_EPOCH &&
+	                     secondBack.front().heartbeat.tick == takenBackTick + 1;
+	std::snprintf(
+	    detail,
+	    sizeof detail,
+	    "first %s after it was taken back, epoch %llu, tick %llu (the lease's tick was %llu)",
+	    millisecondsAfter(secondBack.empty() ? 0 : secondBack.front().atUs, HEARTBEAT_TAKE_BACK_US, firstAfter),
+	    (unsigned long long)(secondBack.empty() ? 0 : secondBack.front().heartbeat.epoch),
+	    (unsigned long long)(secondBack.empty() ? 0 : secondBack.front().heartbeat.tick),
+	    (unsigned long long)takenBackTick);
+	report(backAtOnce && backFromLease,
+	       "an island the node takes back beats on its first tick, at the new epoch, from the lease's tick",
+	       detail);
+	freeClients(clients);
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
 	mallopt(M_PERTURB, 0xa5);
 	fz_set_fixed_time(GATE_WALL_SECONDS);
 	fz_entropy_force_host(1);
@@ -762,10 +1065,12 @@ int main() {
 	credentials.rootPem = leaves.root;
 	credentials.requireClientCertificate = false; // the browser posture
 
+	proveHeartbeatCodec(argc > 1 ? argv[1] : "fdbserver/netphys/tools/heartbeat_golden.csv");
 	proveLabCrash(credentials, leaves);
 	proveFullStateWhenUp(credentials, leaves);
 	proveDatagramsTogether(credentials, leaves);
 	provePushRuns(credentials, leaves);
+	proveIslandHeartbeat(credentials, leaves);
 
 	fz_ca_free(ca);
 	std::printf("space_feed_proof: %s (%d failed)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);

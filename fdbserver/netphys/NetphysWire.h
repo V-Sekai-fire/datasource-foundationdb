@@ -9,6 +9,9 @@
  * Wire contract (STATE feed, 100 bytes little-endian):
  *   gid u32@0 | posUm 3xi64@4 (micrometres) | vel 3xi16@28 | accel 3xi16@34 | hlc u64@40 |
  *   classOwner u32@48 | subIndex u32@52 | rot 3xi16@56 (swing-twist codes) | payload@62..100
+ * Island heartbeat (STATE feed, 100 bytes little-endian, command type 1; zero where not listed):
+ *   zone u32@4 | owner u64@8 | epoch u64@16 | tick u64@24 | durableTick u64@32 |
+ *   classOwner 0x80000000@48 | subIndex 0x00240001@52
  * Request (up, 13 bytes big-endian):  action u8 | zone be32 | gid be32 | player be32
  * Reply   (down, 5 bytes):            outcome u8 | gid be32
  * Opcodes: GRAB=0 TAKE=1 STATE=2 RELEASE=3.  Outcomes: COMMITTED=0 DENIED=1 CONFLICT=2 ERR=3.
@@ -20,6 +23,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 
 namespace netphys {
@@ -28,6 +32,10 @@ enum WireOp : uint8_t { OP_GRAB = 0, OP_TAKE = 1, OP_STATE = 2, OP_RELEASE = 3 }
 
 // The class byte of a cube on the STATE feed (EntityPacket.lean `prop`).
 constexpr uint8_t CLASS_PROP = 4;
+// The class byte of a command (EntityPacket.lean `command`): sub_index is (bytes used << 16) | type.
+constexpr uint8_t CLASS_COMMAND = 128;
+// Command type 1 (contract-entity-packet EntityPacket/Heartbeat.lean).
+constexpr uint32_t COMMAND_ISLAND_HEARTBEAT = 1;
 
 constexpr int ENTITY_PACKET_BYTES = 100;
 constexpr int WIRE_REQUEST_BYTES = 13;
@@ -46,6 +54,19 @@ struct EntityPacket {
 	std::array<uint8_t, ENTITY_PACKET_BYTES - 62> payload = {};
 };
 
+// What a node that steps an island says of it to every session: the lease's owner node and epoch, the
+// island tick of the newest frames sent and the last tick committed. On the wire it is a command packet
+// whose fields fill data run A; every other byte is zero, gid included.
+struct IslandHeartbeat {
+	uint32_t zone = 0;
+	uint64_t owner = 0;
+	uint64_t epoch = 0;
+	uint64_t tick = 0;
+	uint64_t durableTick = 0;
+
+	bool operator==(IslandHeartbeat const&) const = default;
+};
+
 // An authority request off a WT datagram (13 bytes big-endian).
 struct WireRequest {
 	uint8_t action = 0;
@@ -60,6 +81,12 @@ struct WireRequest {
 // class (Lean splitClassOwner -> none, "drop the packet").
 void encodeEntityPacket(EntityPacket const& packet, uint8_t out[ENTITY_PACKET_BYTES]);
 bool decodeEntityPacket(const uint8_t in[ENTITY_PACKET_BYTES], EntityPacket& out);
+
+// The island heartbeat codec, held to contract-entity-packet's heartbeat_golden.csv by space_feed_proof.
+// decodeIslandHeartbeat is false unless the count bytes are exactly a heartbeat. It reads the class byte
+// before sub_index, because a cube frame carries its zone in sub_index.
+void encodeIslandHeartbeat(IslandHeartbeat const& heartbeat, uint8_t out[ENTITY_PACKET_BYTES]);
+bool decodeIslandHeartbeat(const uint8_t* in, size_t count, IslandHeartbeat& out);
 
 // Authority request (13 bytes, big-endian: action u8 | zone be32 | gid be32 | player be32) and reply
 // (5 bytes: outcome u8 | gid be32). The server decodes the request + encodes the reply; a client (the

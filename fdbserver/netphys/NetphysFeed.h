@@ -2,13 +2,15 @@
  * NetphysFeed.h — the WebTransport sessions of the space on one node.
  *
  * netphysd holds one fz server engine per peer address and streams every island it hosts to every
- * session that is up. The table is sans-io like fz: the host passes datagrams and time in, and a sender
- * puts outgoing datagrams on its wire (a UDP socket in netphysd, an in-memory network in the gate).
+ * session that is up, with each island's heartbeat. The table is sans-io like fz: the host passes
+ * datagrams and time in, and a sender puts outgoing datagrams on its wire (a UDP socket in netphysd, an
+ * in-memory network in the gate).
  */
 #ifndef FDBSERVER_NETPHYS_NETPHYSFEED_H
 #define FDBSERVER_NETPHYS_NETPHYSFEED_H
 #pragma once
 
+#include "fdbserver/netphys/NetphysLease.h"
 #include "fdbserver/netphys/NetphysWire.h"
 
 #include "fz_ca.h"
@@ -60,6 +62,29 @@ struct SessionDatagram {
 
 using DatagramSender = std::function<void(uint32_t p_toIp, uint16_t p_toPort, const uint8_t* p_bytes, size_t p_count)>;
 
+// How often a node tells every session that it still steps an island. A client that hears none for a
+// zone in three periods treats the island's authority as gone.
+inline constexpr uint64_t ISLAND_HEARTBEAT_PERIOD_US = 125000;
+
+// What a node says of an island it steps. Under a lease (p_lease) that is the lease's epoch and the
+// chain's committed tick, which carries on across a takeover; without one, epoch 0 and the node's own
+// count of ticks. Frames go out only after their tick commits, so the tick is also the durable tick.
+inline IslandHeartbeat islandHeartbeat(uint32_t p_zone,
+                                       uint64_t p_node,
+                                       IslandTickChain const* p_lease,
+                                       uint64_t p_simTicks) {
+	IslandHeartbeat heartbeat;
+	heartbeat.zone = p_zone;
+	heartbeat.owner = p_node;
+	heartbeat.tick = p_simTicks;
+	if (p_lease != nullptr) {
+		heartbeat.epoch = p_lease->epoch;
+		heartbeat.tick = p_lease->tick;
+	}
+	heartbeat.durableTick = heartbeat.tick;
+	return heartbeat;
+}
+
 class SpaceFeed {
 public:
 	SpaceFeed(uint32_t p_localIp, uint16_t p_localPort, DatagramSender p_send);
@@ -90,6 +115,10 @@ public:
 	void publish(const uint8_t* p_bytes, size_t p_count, uint64_t p_nowUs);
 	void publishPacket(EntityPacket const& p_packet, uint64_t p_nowUs);
 	void sendTo(SpaceSession& p_session, const uint8_t* p_bytes, size_t p_count, uint64_t p_nowUs);
+	// An island's heartbeat, to every session that is up, when one is due: none since the island came up
+	// (r_sentUs 0) or the last ISLAND_HEARTBEAT_PERIOD_US ago. Call it after the frames of each tick the
+	// island commits, so a node that stops stepping it stops beating. True when the heartbeat went.
+	bool beatIsland(IslandHeartbeat const& p_heartbeat, uint64_t& r_sentUs, uint64_t p_nowUs);
 	// Put every datagram the sessions have ready on the wire, timers included.
 	void flush(uint64_t p_nowUs);
 

@@ -139,7 +139,8 @@ int collectState(Session& s, Session& other, uint16_t serverPort, int rounds, in
 		uint8_t dg[2048];
 		size_t n = fz_quic_take_datagram(s.quic, dg, sizeof dg);
 		netphys::EntityPacket pkt;
-		if (n >= (size_t)netphys::ENTITY_PACKET_BYTES && netphys::decodeEntityPacket(dg, pkt)) {
+		if (n >= (size_t)netphys::ENTITY_PACKET_BYTES && netphys::decodeEntityPacket(dg, pkt) &&
+		    (pkt.classOwner >> 24) == netphys::CLASS_PROP) { // a cube frame, not an island heartbeat
 			count++;
 			for (int i = 0; i < 3; i++)
 				lastPosUm[i] = pkt.posUm[i];
