@@ -1,0 +1,10 @@
+# The planted control: a resume-after-free AddressSanitizer must catch.
+#   netphys_flow_proof -r simulation -s <seed> -b off -f NetphysFlowProofPlanted.toml
+[[test]]
+testTitle = 'NetphysFlowProofPlanted'
+
+    [[test.workload]]
+    testName = 'NetphysFlowProof'
+    zone = 7777
+    nodeId = 1
+    planted = true
