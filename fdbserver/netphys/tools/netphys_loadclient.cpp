@@ -50,6 +50,7 @@ namespace {
 constexpr uint32_t LOOPBACK_ADDRESS = 0x7f000001;
 constexpr uint8_t ACTION_RESET = 4; // netphysd's RESET, an opcode above the carved wire
 constexpr uint8_t CLASS_PROP = 4; // the EntityPacket class byte of a cube
+constexpr long FIRST_FLIGHT_PAUSE_NANOSECONDS = 20000000;
 
 volatile sig_atomic_t g_stopRequested = 0;
 
@@ -1022,7 +1023,15 @@ int runStubServer(std::string const& p_certificateDirectory, uint32_t p_zone, do
 				handleStubDatagram(peer, stubSocket, datagram, length, now);
 			}
 			peer.link.packetsIn++;
+			uint64_t packetsOutBefore = peer.link.packetsOut;
 			peer.nextWakeMicroseconds = flushEngine(peer.quic, stubSocket, now, peer.link);
+			if (packetsOutBefore == 0 && peer.link.packetsOut > 0) {
+				// Act as a server descheduled right after its first flight, as CI runners are at random: the
+				// client's reply is then queued before the stub reads again.
+				struct timespec pause{};
+				pause.tv_nsec = FIRST_FLIGHT_PAUSE_NANOSECONDS;
+				nanosleep(&pause, nullptr);
+			}
 		}
 		if (now >= nextTick) {
 			nextTick = std::max(nextTick + netphys::TICK_PERIOD_US, now);
