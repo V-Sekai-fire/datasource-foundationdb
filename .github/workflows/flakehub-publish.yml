@@ -1,0 +1,40 @@
+name: Publish the flake to FlakeHub
+
+# Publishes on every push to main with a Go-style pseudo-version:
+#   v0.0.0-<UTC commit time, yyyymmddhhmmss>-<12-char commit hash>
+# This is the shape Go derives for an untagged commit — a UTC timestamp and the short
+# commit hash in the SemVer prerelease — so versions sort chronologically with no manual
+# SemVer tags. It is NOT FlakeHub's native "rolling" scheme (0.1.<commit-count>+rev-<sha>);
+# we pass the version explicitly to flakehub-push instead of using rolling.
+# Auth is GitHub OIDC (id-token), so no secret is needed for a public flake.
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch: {}
+
+concurrency:
+  group: flakehub-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  flakehub-publish:
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write # authenticate to FlakeHub via OIDC
+      contents: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+      - name: Compute the Go-style pseudo-version
+        id: ver
+        run: |
+          timestamp="$(TZ=UTC git show -s --date=format-local:%Y%m%d%H%M%S --format=%cd HEAD)"
+          echo "tag=v0.0.0-${timestamp}-$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
+      - run: git tag "${{ steps.ver.outputs.tag }}"
+      - uses: DeterminateSystems/determinate-nix-action@d807decd753207f0fad037e6bef17ded35c92b04 # v3.24.5
+      - uses: DeterminateSystems/flakehub-push@e001ee821cdb763ef120c01f1048bfb2f938bb9c # v7
+        with:
+          tag: ${{ steps.ver.outputs.tag }}
+          rev: ${{ github.sha }}
+          visibility: public
