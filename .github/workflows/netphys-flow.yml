@@ -4,6 +4,9 @@ name: netphys-flow
 # coroutine actors), built apart from the fork against the cached exports, with no recompile of FoundationDB.
 # This workflow is the gate for that port.
 #
+#   - netphysd-flow builds .#netphysd-flow against .#fdb-runtime and runs netphysd_flow, the server's first cut:
+#     the space's WebTransport edge (fz and libnetphys) on Net2 sockets, with no cluster and no CA seed file. It
+#     must serve, take a datagram and stop, with no SevError in its trace files.
 #   - netphysd-flow-sim builds .#netphysd-flow-sim against .#fdbserver-lib and runs the owner loop's simulation
 #     twin under `-r simulation`: the netphys lease and tick-chain templates over FlowTxnAdapter claim the
 #     island and commit fenced ticks.
@@ -35,6 +38,47 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  netphysd-flow:
+    name: netphysd-flow
+    runs-on: ubuntu-24.04
+    # As fdb-runtime.yml's fdb-runtime job: if the cache misses, .#fdb-runtime builds here.
+    timeout-minutes: 150
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@526118121621777ccd86f79b04685a9319637641 # v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Nix store cache (GitHub Actions cache)
+        uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
+        with:
+          use-flakehub: false
+          diagnostic-endpoint: ""
+
+      - name: Build the server against .#fdb-runtime (.#netphysd-flow)
+        run: nix build --print-build-logs '.#netphysd-flow' -o result-netphysd-flow
+
+      - name: netphysd_flow serves WebTransport with no cluster and no CA seed file, then stops
+        run: |
+          state="$RUNNER_TEMP/netphysd-flow"
+          mkdir -p "$state" && cd "$state"
+          smoke="$GITHUB_WORKSPACE/.github/scripts/netphysd_flow_smoke.py"
+          # No NETPHYSD_CA_SEED_FILE: the CA seeds itself from the OS, and this run keeps that path tested.
+          NETPHYSD_RUN_SECONDS=5 NETPHYSD_PORT=7443 NETPHYSD_BIND=127.0.0.1 NETPHYSD_TRACE_DIR="$state" \
+            NETPHYSD_CLUSTER_FILE="$state/absent.cluster" \
+            timeout 60 "$GITHUB_WORKSPACE/result-netphysd-flow/bin/netphysd_flow" &
+          server=$!
+          poked=0; python3 "$smoke" poke 127.0.0.1 7443 7444 || poked=$?
+          exited=0; wait "$server" || exited=$?
+          echo "netphysd_flow exit status: $exited"
+          # It logs as FoundationDB's programs do, to JSON trace files, so the check reads its events there.
+          python3 "$smoke" check "$state"
+          if [ "$poked" -ne 0 ] || [ "$exited" -ne 0 ]; then exit 1; fi
+
   netphysd-flow-sim:
     name: netphysd-flow-sim
     runs-on: ubuntu-24.04
