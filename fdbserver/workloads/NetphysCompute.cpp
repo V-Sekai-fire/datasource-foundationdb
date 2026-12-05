@@ -33,6 +33,7 @@
 // IIoDriver (an injected deterministic clock + a seeded entropy stream), and drives the carved layer.
 #include "fdbserver/netphys/IIoDriver.h"
 #include "fdbserver/netphys/INetphysTxn.h"
+#include "NetphysFlowTxn.h"
 #include "fdbserver/netphys/NetphysCore.h"
 #include "fdbserver/netphys/RelEngine.h"
 #include "fdbserver/netphys/Sha256.h"
@@ -44,90 +45,7 @@ namespace {
 // The carved interpreter must reproduce it bit-for-bit, seed-independently.
 const uint64_t MJC_GOLDEN = 0x3d1cb7abfcbe0740ULL;
 
-// ── seam A (gate): a Flow `Transaction` wrapped as the NetphysTxn concept (same shape as NetphysServer
-// FlowTxnAdapter; it names Transaction/Future/Error so it STAYS OUT of libnetphys). ────────────────
-StringRef toStringRef(netphys::ByteView bytes) {
-	return StringRef((const uint8_t*)bytes.data(), bytes.size());
-}
-netphys::ByteString toByteString(StringRef s) {
-	return netphys::ByteString((const char*)s.begin(), s.size());
-}
-
-struct FlowTxnAdapter {
-	Transaction* transaction = nullptr;
-
-	template <class T>
-	using Result = Future<T>;
-
-	Future<std::optional<netphys::ByteString>> get(netphys::ByteView key) {
-		Key copied = Key(toStringRef(key));
-		try {
-			Optional<Value> value = co_await transaction->get(copied);
-			if (value.present()) {
-				co_return std::optional<netphys::ByteString>(toByteString(value.get()));
-			}
-			co_return std::optional<netphys::ByteString>();
-		} catch (Error& error) {
-			if (error.code() == error_code_actor_cancelled) {
-				throw;
-			}
-			throw netphys::TxnError{ error.code() };
-		}
-	}
-
-	Future<netphys::RangeResult> getRange(netphys::ByteView beginKey, netphys::ByteView endKey, int limit) {
-		Key beginCopied = Key(toStringRef(beginKey));
-		Key endCopied = Key(toStringRef(endKey));
-		try {
-			RangeResult rows = co_await transaction->getRange(KeyRangeRef(beginCopied, endCopied), limit);
-			netphys::RangeResult out;
-			out.reserve(rows.size());
-			for (KeyValueRef const& row : rows) {
-				out.push_back(netphys::KeyValue{ toByteString(row.key), toByteString(row.value) });
-			}
-			co_return out;
-		} catch (Error& error) {
-			// Re-raise the Flow Error unchanged (a transient like transaction_too_old from a fold over a
-			// shard the distributor is relocating). getRange feeds only RelEngine's key-ordered read fold,
-			// never the authority commit path, so it need not carry the layer's portable TxnError -- and a
-			// TxnError, being a non-Error exception, is flattened to unknown_error (4000) at the foldChunks
-			// coroutine boundary, which flow/Error.cpp logs as a SevError and fails the sim. The raw Error
-			// keeps its code across the boundary, so the caller's onError retries it cleanly.
-			throw;
-		}
-	}
-
-	void set(netphys::ByteView key, netphys::ByteView value) {
-		transaction->set(Key(toStringRef(key)), Value(toStringRef(value)));
-	}
-	void clear(netphys::ByteView key) { transaction->clear(Key(toStringRef(key))); }
-
-	Future<netphys::Unit> commit() {
-		try {
-			co_await transaction->commit();
-			co_return netphys::Unit{};
-		} catch (Error& error) {
-			if (error.code() == error_code_actor_cancelled) {
-				throw;
-			}
-			throw netphys::TxnError{ error.code() };
-		}
-	}
-
-	Future<netphys::Unit> onError(int code) {
-		try {
-			co_await transaction->onError(Error::fromCode(code));
-			co_return netphys::Unit{};
-		} catch (Error& error) {
-			if (error.code() == error_code_actor_cancelled) {
-				throw;
-			}
-			throw netphys::TxnError{ error.code() };
-		}
-	}
-
-	void reset() { transaction->reset(); }
-};
+using netphys::gate::FlowTxnAdapter;
 
 // ── seam B (gate): the sim IIoDriver -- an INJECTED deterministic clock + a seeded entropy stream. ──
 // The two double-run passes construct a fresh driver from the SAME captured seed, so the clock and
