@@ -3,8 +3,11 @@
  *
  * A committed GRAB or TAKE starts a hold at the cube's pose. Each accepted hand-pose push moves the hand,
  * and every island tick drives each held cube toward its hand with a HOLD op. A committed RELEASE throws
- * the cube with the hand's last velocity. Plain functions over the island's held map, with no I/O, so a
- * tool drives them against the real guest.
+ * the cube with the hand's last velocity. A push moves only a hand that holds its cube, so a push that
+ * arrives after the RELEASE leaves the cube free. A hold with no accepted push and no GRAB for
+ * HOLD_LEASE_TICKS lapses: the node clears it in FDB and lets the cube drop, so a client that goes silent
+ * does not hold a cube forever. Plain functions over the island's held map, with no I/O, so a tool drives
+ * them against the real guest, and one transaction that clears a lapsed hold.
  */
 #ifndef FDBSERVER_NETPHYS_NETPHYSHOLD_H
 #define FDBSERVER_NETPHYS_NETPHYSHOLD_H
@@ -53,7 +56,8 @@ inline void beginHold(HeldHands& r_held,
 	r_held[p_gid] = hand;
 }
 
-// An accepted hand-pose push from p_player for cube p_gid.
+// An accepted hand-pose push from p_player for cube p_gid: it moves the hand and renews the hold. The push
+// passed the controls check, so p_player also names the holder of a hold a promote rebuilt without one.
 inline void moveHand(HeldHands& r_held,
                      uint32_t p_gid,
                      uint32_t p_player,
@@ -61,10 +65,10 @@ inline void moveHand(HeldHands& r_held,
                      double const (&p_quat)[4]) {
 	auto found = r_held.find(p_gid);
 	if (found == r_held.end()) {
-		found = r_held.emplace(p_gid, HeldHand{}).first;
-		found->second.player = p_player;
+		return;
 	}
 	HeldHand& hand = found->second;
+	hand.player = p_player;
 	for (int axis = 0; axis < 3; axis++) {
 		hand.prevPos[axis] = hand.pos[axis];
 		hand.pos[axis] = p_pos[axis];
@@ -93,24 +97,49 @@ inline WorldOp releaseHold(HeldHands& r_held, uint32_t p_gid) {
 
 // The cubes whose hold has lapsed.
 inline std::vector<uint32_t> lapsedHolds(HeldHands const& p_held) {
-	(void)p_held;
-	return {};
+	std::vector<uint32_t> lapsed;
+	for (std::pair<const uint32_t, HeldHand> const& entry : p_held) {
+		if (entry.second.ticksSinceRenewed >= HOLD_LEASE_TICKS) {
+			lapsed.push_back(entry.first);
+		}
+	}
+	return lapsed;
 }
 
-// Clear the lapsed hold of p_player on cube p_gid in one transaction. A commit reports the controls and clock
-// it wrote through r_committed, as rebacApply does.
+// Clear the lapsed hold of p_player on cube p_gid in one transaction: its hold (tag 9) and controls (tag 4)
+// go, and its clock (tag 5) advances as on every authority write. DENIED when the hold row no longer names
+// p_player; player 0, a hold a promote rebuilt before any push named its holder, matches any holder. A commit
+// reports the controls and clock it wrote through r_committed, as rebacApply does.
 template <class Txn>
 typename Txn::template Result<int> releaseLapsedHold(Txn& p_txn,
                                                      uint32_t p_zone,
                                                      uint32_t p_gid,
                                                      uint32_t p_player,
                                                      CubeAuthority* r_committed = nullptr) {
-	(void)p_txn;
-	(void)p_zone;
-	(void)p_gid;
-	(void)p_player;
-	(void)r_committed;
-	co_return OUT_DENIED;
+	try {
+		std::optional<ByteString> holds = co_await p_txn.get(detail::authKey(9, p_zone, p_gid));
+		std::optional<ByteString> clock = co_await p_txn.get(detail::authKey(5, p_zone, p_gid));
+		if (!holds.has_value() || (p_player != 0 && detail::bigEndianU32(*holds) != p_player)) {
+			co_return OUT_DENIED;
+		}
+		uint64_t clockValue = clock.has_value() ? detail::bigEndianU64(*clock) : 0;
+		p_txn.clear(detail::authKey(9, p_zone, p_gid));
+		p_txn.clear(detail::authKey(4, p_zone, p_gid));
+		p_txn.set(detail::authKey(5, p_zone, p_gid), detail::valueU64(clockValue + 1));
+		co_await p_txn.commit();
+		if (r_committed != nullptr) {
+			*r_committed = CubeAuthority{ 0, clockValue + 1 };
+		}
+		co_return OUT_COMMITTED;
+	} catch (TxnError& error) {
+		if (error.code == TXN_OPERATION_CANCELLED) {
+			throw;
+		}
+		if (error.code == TXN_NOT_COMMITTED) {
+			co_return OUT_CONFLICT;
+		}
+		co_return OUT_ERR;
+	}
 }
 
 // A lapsed hold the node let go of: the cube drops from where it is.

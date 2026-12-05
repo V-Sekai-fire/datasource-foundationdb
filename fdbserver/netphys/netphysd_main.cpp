@@ -1988,6 +1988,30 @@ int main(int argc, char** argv) {
 			// driven to the drag position EVERY tick (not only on push ticks). These go FIRST; the committed
 			// grab/throw/release/reset ops follow in commit order (a RELEASE already erased its cube from
 			// `held`, so a throw is never overwritten by a stale hold).
+			// A hold with no accepted push and no GRAB for HOLD_LEASE_TICKS lapses: the node clears it and drops
+			// the cube. After a conflict or an error the hold stays, and the next tick tries again.
+			for (uint32_t gid : netphys::lapsedHolds(island.held)) {
+				FDBTransaction* lapseTransaction = freshTxn();
+				FdbCTxn lapseTxn{ lapseTransaction };
+				netphys::CubeAuthority committed;
+				CTask<int> release =
+				    netphys::releaseLapsedHold(lapseTxn, island.zone, gid, island.held.at(gid).player, &committed);
+				int outcome = runToCompletion(loop, epollFd, release, (int)netphys::OUT_ERR);
+				fdb_transaction_destroy(lapseTransaction);
+				switch (outcome) {
+				case netphys::OUT_COMMITTED:
+					if (gid >= 1 && gid <= island.authority.size()) {
+						island.authority[gid - 1] = committed;
+					}
+					island.pendingOps.push_back(netphys::dropHold(island.held, gid));
+					break;
+				case netphys::OUT_DENIED: // the hold row has moved on, so there is nothing to clear
+					island.pendingOps.push_back(netphys::dropHold(island.held, gid));
+					break;
+				default:
+					break;
+				}
+			}
 			std::vector<netphys::WorldOp> tickOps;
 			tickOps.reserve(island.held.size() + island.pendingOps.size());
 			netphys::appendHoldOps(island.held, tickOps);
