@@ -105,6 +105,8 @@ struct SessionDatagram {
 };
 
 using DatagramSender = std::function<void(uint32_t p_toIp, uint16_t p_toPort, const uint8_t* p_bytes, size_t p_count)>;
+// Pull mode: a session has a packet to send, which the host takes with SpaceFeed::prepare.
+using DatagramsReady = std::function<void()>;
 
 // How often a node tells every session that it still steps an island. A client that hears none for a
 // zone in three periods treats the island's authority as gone.
@@ -132,6 +134,9 @@ inline IslandHeartbeat islandHeartbeat(uint32_t p_zone,
 class SpaceFeed {
 public:
 	SpaceFeed(uint32_t p_localIp, uint16_t p_localPort, DatagramSender p_send);
+	// Pull mode: nothing is sealed into a packet before the host's socket can take it, so a state waits in its
+	// session's outbox, where a newer one replaces it, and a reply is dropped there once it is too old.
+	SpaceFeed(uint32_t p_localIp, uint16_t p_localPort, DatagramsReady p_ready);
 	~SpaceFeed();
 	SpaceFeed(const SpaceFeed&) = delete;
 	SpaceFeed& operator=(const SpaceFeed&) = delete;
@@ -163,8 +168,10 @@ public:
 	// (r_sentUs 0) or the last ISLAND_HEARTBEAT_PERIOD_US ago. Call it after the frames of each tick the
 	// island commits, so a node that stops stepping it stops beating. True when the heartbeat went.
 	bool beatIsland(IslandHeartbeat const& p_heartbeat, uint64_t& r_sentUs, uint64_t p_nowUs);
-	// Put every datagram the sessions have ready on the wire, timers included.
+	// Put every datagram the sessions have ready on the wire, timers included. In pull mode, tell the host.
 	void flush(uint64_t p_nowUs);
+	// Pull mode: the next packet of the sessions, taken in turn, into r_out: its length, or 0 when none has one.
+	size_t prepare(uint64_t p_nowUs, uint8_t* r_out, size_t p_capacity, uint32_t* r_toIp, uint16_t* r_toPort);
 
 	// Microseconds until the earliest session timer, at most p_capUs.
 	uint64_t untilNextWakeUs(uint64_t p_nowUs, uint64_t p_capUs);
@@ -193,6 +200,8 @@ private:
 	uint32_t localIp = 0;
 	uint16_t localPort = 0;
 	DatagramSender send;
+	DatagramsReady ready;
+	uint64_t preparedKey = 0; // the session prepare took a packet from last
 	std::map<uint64_t, SpaceSession> sessions; // keyed by the peer's ip:port
 	std::vector<Arrival> arrivals;
 	std::set<uint64_t> sessionsUp; // the sessions takeSessionsUp has counted
