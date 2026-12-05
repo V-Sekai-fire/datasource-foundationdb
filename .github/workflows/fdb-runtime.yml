@@ -23,6 +23,8 @@ on:
       - 'flow/**'
       - 'fdbclient/**'
       - 'fdbrpc/**'
+      # The store tuple codec is netphys code, but the fdbclient match below compiles it.
+      - 'fdbserver/netphys/StoreTuple.h'
       - 'flake.nix'
       - 'flake.lock'
       - '.github/workflows/fdb-runtime.yml'
@@ -68,6 +70,12 @@ jobs:
 
       - name: The probe runs Net2 and a NativeAPI read
         run: timeout 60 result-probe/bin/fdb_runtime_probe "$RUNNER_TEMP"
+
+      - name: Build the store tuple match against .#fdb-runtime (.#store-tuple-fdbclient-match)
+        run: nix build --print-build-logs '.#store-tuple-fdbclient-match' -o result-tuple-match
+
+      - name: The store tuple codec packs as fdbclient's Tuple does
+        run: result-tuple-match/bin/store_tuple_fdbclient_match
 
   fdb-runtime-asan:
     name: fdb-runtime-asan
