@@ -1,13 +1,27 @@
 name: clang-format
 
 on:
+  # The job reformats the whole tree, so run it when a C/C++ file or a .clang-format rule file
+  # changes; a PR touching neither cannot fail it and is skipped.
   pull_request:
     branches:
       - main
       - release-8.0
+    paths:
+      - '**/*.c'
+      - '**/*.cpp'
+      - '**/*.h'
+      - '**/*.hpp'
+      - '.clang-format'
+      - '**/.clang-format'
+      - '.github/workflows/format.yml'
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   clang-format:

@@ -6,13 +6,25 @@ name: clang-tidy
 # ... but > 95% of source files should pass.
 
 on:
+  # Only C/C++ changes can fail clang-tidy, so skip the whole job -- including its cmake/ninja
+  # configure -- on a PR that touches none.
   pull_request:
     branches:
       - main
       - release-8.0
+    paths:
+      - '**/*.c'
+      - '**/*.cpp'
+      - '**/*.h'
+      - '**/*.hpp'
+      - '.github/workflows/tidy.yml'
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   clang-tidy:
