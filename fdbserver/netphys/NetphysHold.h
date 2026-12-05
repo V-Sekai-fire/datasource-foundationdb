@@ -15,6 +15,7 @@
 
 #include "fdbserver/netphys/INetphysTxn.h"
 #include "fdbserver/netphys/NetphysCore.h"
+#include "fdbserver/netphys/NetphysWire.h"
 
 #include <cstdint>
 #include <map>
@@ -78,6 +79,18 @@ inline void moveHand(HeldHands& r_held,
 	}
 	hand.havePrev = true;
 	hand.ticksSinceRenewed = 0;
+}
+
+// An accepted hand-pose push: the hand of the push's player moves to the push's pose. A push carries its
+// pose in micrometres and swing-twist codes, as the STATE feed does.
+inline void moveHandToPush(HeldHands& r_held, EntityPacket const& p_push) {
+	double pos[3];
+	for (int axis = 0; axis < 3; axis++) {
+		pos[axis] = (double)p_push.posUm[axis] / 1e6;
+	}
+	double quat[4];
+	decodeRotSwingTwist(p_push.rot, quat);
+	moveHand(r_held, p_push.gid, p_push.classOwner & 0xffffff, pos, quat);
 }
 
 // A committed RELEASE: the cube leaves the hand with the velocity of the hand's last move.

@@ -181,6 +181,10 @@ jobs:
         timeout-minutes: 10
         run: result-tools/bin/resident_proof resident-guest/mjc_world_guest.elf release
 
+      - name: resident_proof throw (a throw leaves the hand at the velocity its pushes carry)
+        timeout-minutes: 10
+        run: result-tools/bin/resident_proof resident-guest/mjc_world_guest.elf throw
+
       # Last, and run even when a step above failed, so one run reports the feed's gate and the resident ones.
       - name: space_feed_proof
         if: ${{ !cancelled() }}
