@@ -98,12 +98,21 @@ public:
 	std::map<uint64_t, SpaceSession>::iterator end() { return sessions.end(); }
 
 private:
+	struct Arrival {
+		uint64_t sessionKey = 0;
+		std::vector<uint8_t> bytes;
+	};
+
+	// fz's receiver: every datagram the session in receive() takes, appended in arrival order.
+	static void collectDatagram(void* p_feed, const uint8_t* p_bytes, size_t p_count);
 	void flushSession(SpaceSession& p_session, uint64_t p_nowUs);
 
 	uint32_t localIp = 0;
 	uint16_t localPort = 0;
 	DatagramSender send;
 	std::map<uint64_t, SpaceSession> sessions; // keyed by the peer's ip:port
+	std::vector<Arrival> arrivals;
+	uint64_t receivingKey = 0; // the session fz_quic_incoming is feeding
 };
 
 } // namespace netphys

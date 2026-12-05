@@ -79,9 +79,11 @@ bool SpaceFeed::receive(const uint8_t* p_bytes,
 			return false;
 		}
 		fz_quic_set_require_client_cert(session.quic, p_credentials.requireClientCertificate ? 1 : 0);
+		fz_quic_set_datagram_receiver(session.quic, &SpaceFeed::collectDatagram, this);
 		found = sessions.emplace(key, session).first;
 		created = true;
 	}
+	receivingKey = key;
 	fz_quic_incoming(found->second.quic, p_bytes, p_count, p_fromIp, p_fromPort, localIp, localPort, p_nowUs);
 	return created;
 }
@@ -100,18 +102,21 @@ size_t SpaceFeed::reapClosed() {
 	return freed;
 }
 
+void SpaceFeed::collectDatagram(void* p_feed, const uint8_t* p_bytes, size_t p_count) {
+	SpaceFeed* feed = static_cast<SpaceFeed*>(p_feed);
+	feed->arrivals.push_back(Arrival{ feed->receivingKey, std::vector<uint8_t>(p_bytes, p_bytes + p_count) });
+}
+
 std::vector<SessionDatagram> SpaceFeed::takeDatagrams() {
 	std::vector<SessionDatagram> datagrams;
-	for (std::pair<const uint64_t, SpaceSession>& entry : sessions) {
-		if (fz_quic_session(entry.second.quic) != FZ_WT_UP) {
-			continue;
-		}
-		uint8_t bytes[FZ_WT_DATAGRAM_MAX];
-		size_t count = fz_quic_take_datagram(entry.second.quic, bytes, sizeof bytes);
-		if (count > 0) {
-			datagrams.push_back(SessionDatagram{ &entry.second, std::vector<uint8_t>(bytes, bytes + count) });
+	datagrams.reserve(arrivals.size());
+	for (Arrival& arrival : arrivals) {
+		auto found = sessions.find(arrival.sessionKey);
+		if (found != sessions.end() && fz_quic_session(found->second.quic) == FZ_WT_UP) {
+			datagrams.push_back(SessionDatagram{ &found->second, std::move(arrival.bytes) });
 		}
 	}
+	arrivals.clear();
 	return datagrams;
 }
 
