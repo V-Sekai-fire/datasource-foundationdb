@@ -7,9 +7,23 @@ name: fdb-runtime
 # compiled with AddressSanitizer, and checks that a planted read of freed memory is caught.
 
 on:
+  # Not a required check. On a pull request the ~10-19 min cold build runs only when a path that can
+  # change the .#fdb-runtime / probe derivation is touched; a PR outside this list (docs, CI, a
+  # netphys-only change -- netphys is excluded from the runtime's source) is still covered by the
+  # unconditional merge_group run before it merges. push to main stays unfiltered on purpose: it is
+  # what keeps main's nix cache warm for every PR, and this path list is not a complete superset of
+  # the derivation inputs (e.g. cmake/, fdbserver non-netphys, bindings/ also change the hash).
   pull_request:
     branches:
       - main
+    paths:
+      - 'packaging/fdb-runtime/**'
+      - 'flow/**'
+      - 'fdbclient/**'
+      - 'fdbrpc/**'
+      - 'flake.nix'
+      - 'flake.lock'
+      - '.github/workflows/fdb-runtime.yml'
   merge_group:
   push:
     branches:
