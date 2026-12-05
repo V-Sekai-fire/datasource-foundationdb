@@ -11,7 +11,10 @@ name: netphys-flow
 #     state, the newest, and a reply held past the client's reply timeout must not go (no bufferbloat).
 #   - netphysd-flow-sim builds .#netphysd-flow-sim against .#fdbserver-lib and runs the owner loop's simulation
 #     twin under `-r simulation`: the netphys lease and tick-chain templates over FlowTxnAdapter claim the
-#     island and commit fenced ticks.
+#     island and commit fenced ticks. Then the contention twin: three owner loops on three simulated tester
+#     machines race for one lease each round; one claim per epoch, every loser's 1020 ends as claimed=0, every
+#     superseded winner is fenced, and every node runs every round. Two runs with one seed print one Unseed, and
+#     an adapter that throws TxnError inside its own Flow coroutine must fail the run.
 #   - netphysd-flow-asan builds .#netphysd-flow-asan against .#fdb-runtime-asan and runs the Flow twin of the
 #     bug-A gate (fdbserver/netphys/bug-a-fdb-stall-uaf.md), a NativeAPI and Net2 program with a closed-port
 #     coordinator: the lease templates over FlowTxnAdapter stall, are given up, and fail late after their
@@ -117,6 +120,32 @@ jobs:
           timeout 900 "$twin/bin/netphys_flow_sim" -r simulation -s 1 -b off \
             -f "$twin/share/netphys-flow/NetphysFlow.toml" | tee simulation.log
           grep -F '1 tests passed; 0 tests failed.' simulation.log
+
+      - name: Three owner loops contend for one lease, twice with one seed, and the planted adapter is caught
+        run: |
+          twin="$GITHUB_WORKSPACE/result-netphysd-flow-sim"
+          share="$twin/share/netphys-flow"
+          failed=0
+          for pass in 1 2; do
+            mkdir -p "$RUNNER_TEMP/contend-$pass" && cd "$RUNNER_TEMP/contend-$pass"
+            timeout 900 "$twin/bin/netphys_flow_sim" -r simulation -s 1 -b off -f "$share/NetphysFlowContend.toml" \
+              > contend.log 2>&1 || true
+            grep -E '^netphys_flow_contend:|tests passed|^Unseed' contend.log || true
+            grep -qF '1 tests passed; 0 tests failed.' contend.log || failed=1
+          done
+          unseed1=$(grep '^Unseed' "$RUNNER_TEMP/contend-1/contend.log" || true)
+          unseed2=$(grep '^Unseed' "$RUNNER_TEMP/contend-2/contend.log" || true)
+          if [ -z "$unseed1" ] || [ "$unseed1" != "$unseed2" ]; then
+            echo "the two runs differ: '$unseed1' and '$unseed2'"; failed=1
+          fi
+          mkdir -p "$RUNNER_TEMP/contend-planted" && cd "$RUNNER_TEMP/contend-planted"
+          timeout 900 "$twin/bin/netphys_flow_sim" -r simulation -s 1 -b off \
+            -f "$share/NetphysFlowContendPlanted.toml" > planted.log 2>&1 || true
+          grep -E '^netphys_flow_contend:|tests passed' planted.log || true
+          if grep -qF '1 tests passed; 0 tests failed.' planted.log; then
+            echo "the planted adapter was not caught"; failed=1
+          fi
+          exit "$failed"
 
   netphysd-flow-asan:
     name: netphysd-flow-asan
