@@ -1001,6 +1001,9 @@ int runStubServer(std::string const& p_certificateDirectory, uint32_t p_zone, do
 			if (received <= 0) {
 				break;
 			}
+			// Stamp each packet with the time it is read. A reply read with the time of the send it answers
+			// gives picoquic a first RTT of 0, and its pacer then never sends on that connection again.
+			now = monotonicMicroseconds();
 			uint32_t sourceAddress = ntohl(source.sin_addr.s_addr);
 			uint16_t sourcePort = ntohs(source.sin_port);
 			uint64_t key = ((uint64_t)sourceAddress << 16) | sourcePort;
