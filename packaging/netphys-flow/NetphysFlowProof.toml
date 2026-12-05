@@ -1,0 +1,9 @@
+# The Flow twin of the bug-A gate, clean path (run under AddressSanitizer):
+#   netphys_flow_proof -r simulation -s <seed> -b off -f NetphysFlowProof.toml
+[[test]]
+testTitle = 'NetphysFlowProof'
+
+    [[test.workload]]
+    testName = 'NetphysFlowProof'
+    zone = 7777
+    nodeId = 1

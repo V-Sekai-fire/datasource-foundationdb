@@ -73,7 +73,9 @@ jobs:
   netphysd-flow-asan:
     name: netphysd-flow-asan
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    # .#fdbserver-lib-asan is a full native fdbserver build (ASan), so the same OOM cap as the fdbserver-lib
+    # job applies, and a cold build takes hours.
+    timeout-minutes: 240
     steps:
       - name: Checkout code
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
@@ -83,6 +85,10 @@ jobs:
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
+            # Several fdbserver translation units each need several GB; four at once exhaust the 16 GB
+            # runner. Hold ninja to two compilers and one derivation at a time (as the fdbserver-lib job).
+            cores = 2
+            max-jobs = 1
 
       - name: Nix store cache (GitHub Actions cache)
         uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
