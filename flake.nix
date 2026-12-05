@@ -1,6 +1,8 @@
 {
-  description =
-    "V-Sekai-fire/datasource-foundationdb — FoundationDB 8.0 fork (FlowRVStore/HidamaWt coroutine workloads + contrib/fz). Built from scratch: nixpkgs has no foundationdb_8, and 8.0 dropped the mono actor compiler (Flow actors are C++20 coroutines), so this is a plain gcc-16 derivation, not an overrideAttrs of nixpkgs' 7.3 foundationdb.";
+  # Built from source, not an overrideAttrs of nixpkgs' foundationdb: nixpkgs has no foundationdb_8, and
+  # 8.0 dropped the mono actor compiler (Flow actors are C++20 coroutines), so this is a plain gcc-16
+  # derivation. A one-line description is what `nix flake show` and FlakeHub display.
+  description = "V-Sekai-fire's from-source FoundationDB 8.0 fork: the libfdb_c client, the fdbserver, the Flow runtime and fdbserver as reusable C++ libraries, and the netphysd authority server and its tools";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
