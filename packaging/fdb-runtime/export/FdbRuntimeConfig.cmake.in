@@ -1,0 +1,23 @@
+# FdbRuntimeConfig.cmake — written by export_runtime.py from ninja's commands for fdb_runtime_contract, a main()
+# that links fdbclient in the fork's own build. fdb::client carries the include directories, defines and flags
+# those commands compiled with and the archives and libraries they linked. Link fdb::client and do not add
+# flags or defines that change them.
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "@COMPILER_ID@" OR NOT CMAKE_CXX_COMPILER_VERSION VERSION_EQUAL "@COMPILER_VERSION@")
+  set(FdbRuntime_FOUND FALSE)
+  set(FdbRuntime_NOT_FOUND_MESSAGE
+      "the FDB runtime was compiled by @COMPILER_ID@ @COMPILER_VERSION@ and this project compiles with ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}; use the compiler of the fork's nixpkgs")
+  return()
+endif()
+
+get_filename_component(_fdb_runtime_prefix "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+if(NOT TARGET fdb::client)
+  add_library(fdb::client INTERFACE IMPORTED)
+  set_target_properties(fdb::client PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "@INCLUDE_DIRECTORIES@"
+    INTERFACE_COMPILE_DEFINITIONS "@COMPILE_DEFINITIONS@"
+    INTERFACE_COMPILE_OPTIONS "@COMPILE_OPTIONS@"
+    INTERFACE_LINK_LIBRARIES "@LINK_LIBRARIES@"
+    INTERFACE_LINK_OPTIONS "@LINK_OPTIONS@")
+endif()
+set(FdbRuntime_VERSION "@VERSION@")
+unset(_fdb_runtime_prefix)

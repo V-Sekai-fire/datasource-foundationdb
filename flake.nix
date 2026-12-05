@@ -179,6 +179,28 @@
         '';
       });
 
+      # .#fdb-runtime — the Flow runtime for C++ programs built outside this tree: the flow, fdbrpc and
+      # fdbclient archives with every archive and header they need, and lib/cmake/FdbRuntime, whose IMPORTED
+      # target fdb::client carries the flags and defines the archives were compiled with. The build adds
+      # packaging/fdb-runtime/export, a main() that links fdbclient, and export_runtime.py copies what
+      # ninja's commands for it name. Same netphys-free source as .#libfdb_c.
+      fdbRuntimeExport = ./packaging/fdb-runtime/export;
+      fdbRuntime = fdb.overrideAttrs (old: {
+        pname = "foundationdb-vsekai-fdb-runtime";
+        postPatch = old.postPatch + ''
+          echo 'add_subdirectory(${fdbRuntimeExport} fdb-runtime-export)' >> CMakeLists.txt
+        '';
+        ninjaFlags = [ "fdb_runtime_contract" ];
+        # The archives include openssl's headers and link its libraries.
+        propagatedBuildInputs = [ pkgs.openssl ];
+        installPhase = ''
+          runHook preInstall
+          python3 ${fdbRuntimeExport}/export_runtime.py --prefix "$out" --target fdb_runtime_contract \
+            --template ${fdbRuntimeExport}/FdbRuntimeConfig.cmake.in
+          runHook postInstall
+        '';
+      });
+
       # .#fdb-runtime-probe — a NativeAPI and Net2 program built apart from the tree, the way another
       # repository builds against .#fdb-runtime: its own CMake project, find_package(FdbRuntime CONFIG)
       # and fdb::client. CI runs it; it needs no cluster.
@@ -641,6 +663,7 @@ EOF
         foundationdb = fdb;
         libfdb_c = fdb;
         fdbserver = fdbserverDrv;
+        fdb-runtime = fdbRuntime;
         fdb-runtime-probe = fdbRuntimeProbe;
         # Plan I layer outputs (sketch; see the derivations in the let block).
         mujoco-guest = mujocoGuestDrv;
