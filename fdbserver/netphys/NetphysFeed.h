@@ -49,6 +49,7 @@ struct SpaceSession {
 	fz_quic* quic = nullptr;
 	uint32_t ip = 0;
 	uint16_t port = 0;
+	uint64_t upSequence = 0; // 1 for the first session the feed saw come up; 0 while not up
 };
 
 using DatagramSender = std::function<void(uint32_t p_toIp, uint16_t p_toPort, const uint8_t* p_bytes, size_t p_count)>;
@@ -98,14 +99,21 @@ public:
 	                      bool p_fullState,
 	                      FrameOf&& p_frameOf,
 	                      uint64_t p_nowUs) {
-		if (sessions.empty()) {
-			return;
-		}
-		for (auto const& pose : p_poses) {
-			if ((pose.flags & 1u) && !p_fullState) {
-				continue; // at rest: its pose has not changed
+		auto found = islandStreams.find(p_zone);
+		IslandStream* stream = found == islandStreams.end() ? nullptr : &found->second;
+		bool restingOwed = p_fullState && stream != nullptr && anySessionOwed(*stream);
+		if (!sessions.empty()) {
+			for (auto const& pose : p_poses) {
+				if ((pose.flags & 1u) == 0) {
+					publishPacket(p_frameOf(pose), p_nowUs);
+				} else if (restingOwed) {
+					sendToOwed(*stream, p_frameOf(pose), p_nowUs);
+				}
 			}
-			publishPacket(p_frameOf(pose), p_nowUs);
+		}
+		if (p_fullState && stream != nullptr) {
+			stream->everyoneOwed = false;
+			stream->fullStateThrough = sessionsCameUp;
 		}
 	}
 
@@ -118,9 +126,13 @@ private:
 	struct IslandStream {
 		uint64_t epoch = 0;
 		uint64_t fullStateThrough = 0; // the sessions that came up through this count have the full state
+		bool everyoneOwed = false;
 	};
 
 	void flushSession(SpaceSession& p_session, uint64_t p_nowUs);
+	bool owes(IslandStream const& p_stream, SpaceSession const& p_session) const;
+	bool anySessionOwed(IslandStream const& p_stream) const;
+	void sendToOwed(IslandStream const& p_stream, EntityPacket const& p_packet, uint64_t p_nowUs);
 
 	uint32_t localIp = 0;
 	uint16_t localPort = 0;

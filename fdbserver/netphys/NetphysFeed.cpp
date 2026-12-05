@@ -81,9 +81,13 @@ bool SpaceFeed::receive(const uint8_t* p_bytes,
 		fz_quic_set_require_client_cert(session.quic, p_credentials.requireClientCertificate ? 1 : 0);
 		found = sessions.emplace(key, session).first;
 		created = true;
-		sessionsCameUp++;
 	}
-	fz_quic_incoming(found->second.quic, p_bytes, p_count, p_fromIp, p_fromPort, localIp, localPort, p_nowUs);
+	SpaceSession& session = found->second;
+	fz_quic_incoming(session.quic, p_bytes, p_count, p_fromIp, p_fromPort, localIp, localPort, p_nowUs);
+	// A server session comes up while it takes the CONNECT, so only here.
+	if (session.upSequence == 0 && fz_quic_session(session.quic) == FZ_WT_UP) {
+		session.upSequence = ++sessionsCameUp;
+	}
 	return created;
 }
 
@@ -142,12 +146,38 @@ void SpaceFeed::flushSession(SpaceSession& p_session, uint64_t p_nowUs) {
 }
 
 bool SpaceFeed::fullStateOwed(uint32_t p_zone, uint64_t p_epoch) {
-	auto [found, hostedNow] = islandStreams.try_emplace(p_zone, IslandStream{ p_epoch, sessionsCameUp });
+	auto [found, hostedNow] = islandStreams.try_emplace(p_zone);
 	IslandStream& stream = found->second;
-	bool owed = !hostedNow && stream.fullStateThrough != sessionsCameUp;
-	stream.epoch = p_epoch;
-	stream.fullStateThrough = sessionsCameUp;
-	return owed;
+	if (hostedNow || stream.epoch != p_epoch) {
+		stream.epoch = p_epoch;
+		stream.everyoneOwed = true;
+	}
+	return stream.everyoneOwed || sessionsCameUp > stream.fullStateThrough;
+}
+
+bool SpaceFeed::owes(IslandStream const& p_stream, SpaceSession const& p_session) const {
+	return fz_quic_session(p_session.quic) == FZ_WT_UP &&
+	       (p_stream.everyoneOwed || p_session.upSequence > p_stream.fullStateThrough);
+}
+
+bool SpaceFeed::anySessionOwed(IslandStream const& p_stream) const {
+	for (std::pair<const uint64_t, SpaceSession> const& entry : sessions) {
+		if (owes(p_stream, entry.second)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void SpaceFeed::sendToOwed(IslandStream const& p_stream, EntityPacket const& p_packet, uint64_t p_nowUs) {
+	uint8_t bytes[ENTITY_PACKET_BYTES];
+	encodeEntityPacket(p_packet, bytes);
+	for (std::pair<const uint64_t, SpaceSession>& entry : sessions) {
+		if (owes(p_stream, entry.second)) {
+			fz_quic_send_datagram(entry.second.quic, bytes, sizeof bytes);
+			flushSession(entry.second, p_nowUs);
+		}
+	}
 }
 
 uint64_t SpaceFeed::untilNextWakeUs(uint64_t p_nowUs, uint64_t p_capUs) {
