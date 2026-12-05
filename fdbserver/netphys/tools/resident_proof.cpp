@@ -10,7 +10,7 @@
 //
 //   resident_proof <guest.elf> <scenario>
 //   scenarios: collision | toss | grab | scale | wake | determinism | broadcast | holdlease | release | throw |
-//              holdsample | holdfeed
+//              holdsample | holdfeed | heldframes
 #include "fdbserver/netphys/FlowRV.h"
 #include "fdbserver/netphys/IIoDriver.h"
 #include "fdbserver/netphys/NetphysHold.h"
@@ -21,6 +21,7 @@
 #include "fdbserver/netphys/tools/MemTxn.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -138,7 +139,7 @@ constexpr uint32_t SILENT_GID = 2;
 constexpr double RELEASED_HAND[3] = { -0.6, 1.0, 0.0 };
 constexpr double SILENT_HAND[3] = { 0.6, 1.0, 0.0 };
 constexpr double IDENTITY[4] = { 1, 0, 0, 0 };
-constexpr double STILL[3] = { 0, 0, 0 }; // the hands do not move
+constexpr int16_t STILL[3] = { 0, 0, 0 }; // the hands do not move: their velocity codes
 constexpr uint32_t KEYFRAME_PERIOD_TICKS = 16; // a still hand's keyframe push, as a send-on-divergence client
 
 struct Script {
@@ -1342,6 +1343,7 @@ enum class Ghost { NONE, REPLAYS, DOUBLES_ONLY_CODEC, LAST_TICK_FED_AGAIN, TAKEO
 struct Run {
 	std::vector<TickRec> record;
 	std::vector<std::vector<netphys::WorldOp>> ops; // per tick, as the guest was fed them
+	std::vector<netphys::HeldHands> held; // per tick, the node's holds once the tick's ops are made
 	std::vector<uint32_t> pushTicks;
 };
 
@@ -1468,6 +1470,7 @@ bool runIsland(std::vector<uint8_t> const& p_elf,
 			addWorldOp(r_in, op);
 		}
 		r_run.ops.push_back(ops);
+		r_run.held.push_back(island.held);
 		return p_tick < LAST_TICK;
 	};
 	return runScript(p_elf, 0x5A, script, r_run.record);
@@ -1480,6 +1483,16 @@ size_t digestMismatches(Run const& p_one, Run const& p_other, uint32_t p_from, u
 		mismatches += p_one.record[tick].digest != p_other.record[tick].digest ? 1 : 0;
 	}
 	return mismatches;
+}
+
+// The tick the owner dies on: the tick after its first push at or after FAILURE_AFTER.
+uint32_t failureTick(Run const& p_owner) {
+	for (uint32_t pushTick : p_owner.pushTicks) {
+		if (pushTick >= FAILURE_AFTER) {
+			return pushTick + 1;
+		}
+	}
+	return FAILURE_AFTER;
 }
 
 // The cube's two paths as hold_samples measures them.
@@ -1496,13 +1509,7 @@ int run(std::vector<uint8_t> const& p_elf) {
 	    !runIsland(p_elf, true, 0, 0, Ghost::NONE, nullptr, owner)) {
 		return 1;
 	}
-	uint32_t failure = FAILURE_AFTER;
-	for (uint32_t pushTick : owner.pushTicks) {
-		if (pushTick >= FAILURE_AFTER) {
-			failure = pushTick + 1;
-			break;
-		}
-	}
+	uint32_t failure = failureTick(owner);
 	uint32_t takeover = failure + GAP_TICKS;
 	Run lostPushes, ghost, doublesOnly, fedAgain, withoutHolds;
 	if (!runIsland(p_elf, true, failure, takeover, Ghost::NONE, nullptr, lostPushes) ||
@@ -1570,6 +1577,249 @@ int run(std::vector<uint8_t> const& p_elf) {
 
 } // namespace hold_feed
 
+// A held cube's STATE frames, built as netphysd builds them, on hold_feed's runs: an owner that takes every
+// push, an owner that loses the pushes of a GAP_TICKS gap mid-circle, and a replica that takes the island
+// over across that gap. A push re-bases the hand, so the cube jumps on the tick it lands: by up to epsilon
+// for a push a thinned page sends, and by centimetres for the first push after the gap. The checks:
+//   - while a hand holds the cube, each frame carries the velocity codes of the hand track that the guest
+//     runs on its hold samples (netphys_hand_track.h); before the grab and after the release, the cube's
+//     motion over the tick;
+//   - no held frame carries a speed above the fastest push of the hand, so a viewer never extrapolates a jump;
+//   - planted: a frame with the cube's motion over the tick, as netphysd built it before, is off the hand
+//     track, and after the gap it carries the jump as a speed the hand never had; a frame that keeps the
+//     hand's codes after the release is off the cube's motion.
+namespace held_frames {
+
+using hold_feed::Run;
+using hold_samples::GID;
+constexpr uint32_t ZONE = 3;
+
+// The motion sample of the frame of tick p_tick, given the cube's poses of the tick before and this one.
+using Builder = NetphysMotionSample (*)(Run const&, uint32_t, netphys::CubePose const&, netphys::CubePose const&);
+
+// netphysd's: a tick's frames read the holds as the tick before left them.
+NetphysMotionSample nodeSample(Run const& p_run,
+                               uint32_t p_tick,
+                               netphys::CubePose const& p_previous,
+                               netphys::CubePose const& p_current) {
+	return netphys::frameSampleOfCube(p_run.held[p_tick - 1], p_previous, p_current);
+}
+
+// Planted: the cube's motion over the tick, held or not.
+NetphysMotionSample tickMotion(Run const& /*p_run*/,
+                               uint32_t /*p_tick*/,
+                               netphys::CubePose const& p_previous,
+                               netphys::CubePose const& p_current) {
+	return netphys::motionSample(p_previous, p_current);
+}
+
+// Planted: the codes of the newest hand that held the cube, kept after its hold ends.
+NetphysMotionSample stickyHand(Run const& p_run,
+                               uint32_t p_tick,
+                               netphys::CubePose const& p_previous,
+                               netphys::CubePose const& p_current) {
+	NetphysMotionSample sample = netphys::motionSample(p_previous, p_current);
+	for (uint32_t tick = p_tick; tick > 0; tick--) {
+		auto found = p_run.held[tick - 1].find(GID);
+		if (found != p_run.held[tick - 1].end()) {
+			std::copy(found->second.velocityCodes, found->second.velocityCodes + 3, sample.velocityCodes);
+			break;
+		}
+	}
+	return sample;
+}
+
+// The cube's frame of each tick; tick 0 has no tick before, so its frame stays empty.
+std::vector<netphys::EntityPacket> framesOf(Run const& p_run, Builder p_builder) {
+	std::vector<netphys::EntityPacket> frames(p_run.record.size());
+	for (uint32_t tick = 1; tick < p_run.record.size() && tick <= p_run.held.size(); tick++) {
+		netphys::CubePose previous = broadcast_frames::cubePose(p_run.record[tick - 1].cubes[GID - 1]);
+		netphys::CubePose current = broadcast_frames::cubePose(p_run.record[tick].cubes[GID - 1]);
+		frames[tick] =
+		    netphys::frameOfCube(ZONE, GID, p_builder(p_run, tick, previous, current), netphys::CubeAuthority{});
+	}
+	return frames;
+}
+
+using HandCodes = std::optional<std::array<int16_t, 3>>;
+
+// The guest's hand track at each tick's frame, run on the hold samples the guest was fed: the hand's velocity
+// codes while it holds the cube, none before the grab and after the release.
+std::vector<HandCodes> handCodes(Run const& p_run) {
+	std::vector<HandCodes> codes(p_run.record.size());
+	NetphysHandTrack track = {};
+	bool holding = false;
+	for (uint32_t tick = 1; tick < p_run.record.size() && tick <= p_run.ops.size(); tick++) {
+		if (holding) {
+			netphys_hand_track_tick(&track);
+		}
+		for (netphys::WorldOp const& op : p_run.ops[tick - 1]) {
+			if (op.gid != GID && op.opcode != netphys::WORLD_RESET) {
+				continue;
+			}
+			switch (op.opcode) {
+			case netphys::WORLD_HOLD_SAMPLE:
+				if (op.sampleKind == NETPHYS_HOLD_SAMPLE_GRAB || !holding) {
+					netphys_hand_track_grab(&track, &op.sample);
+					holding = true;
+				}
+				if (op.sampleKind == NETPHYS_HOLD_SAMPLE_PUSH) {
+					netphys_hand_track_correct(&track, &op.sample);
+				}
+				break;
+			case netphys::WORLD_THROW:
+			case netphys::WORLD_RESET:
+				holding = false;
+				break;
+			default:
+				break;
+			}
+		}
+		if (holding) {
+			NetphysMotionSample hand;
+			netphys_hand_track_predict(&track, &hand);
+			codes[tick] = std::array<int16_t, 3>{ hand.velocityCodes[0], hand.velocityCodes[1], hand.velocityCodes[2] };
+		}
+	}
+	return codes;
+}
+
+// A velocity's speed, in velocity codes.
+double speedCodes(int16_t const (&p_codes)[3]) {
+	return std::sqrt((double)p_codes[0] * p_codes[0] + (double)p_codes[1] * p_codes[1] +
+	                 (double)p_codes[2] * p_codes[2]);
+}
+
+// The fastest push of the hand that the guest was fed, in velocity codes.
+double fastestPushCodes(Run const& p_run) {
+	double fastest = 0;
+	for (std::vector<netphys::WorldOp> const& tickOps : p_run.ops) {
+		for (netphys::WorldOp const& op : tickOps) {
+			if (op.gid == GID && op.opcode == netphys::WORLD_HOLD_SAMPLE && op.sampleKind == NETPHYS_HOLD_SAMPLE_PUSH) {
+				fastest = std::max(fastest, speedCodes(op.sample.velocityCodes));
+			}
+		}
+	}
+	return fastest;
+}
+
+struct Verdict {
+	size_t heldFrames = 0;
+	size_t heldOff = 0; // held, and not the hand track's codes
+	size_t freeFrames = 0;
+	size_t freeOff = 0; // free, and not the motion over the tick
+	double fastestPush = 0; // codes
+	double fastestHeld = 0; // codes: the fastest held frame
+	uint32_t fastestHeldTick = 0;
+};
+
+Verdict verdictOf(Run const& p_run, Builder p_builder) {
+	std::vector<netphys::EntityPacket> frames = framesOf(p_run, p_builder);
+	std::vector<HandCodes> codes = handCodes(p_run);
+	Verdict result;
+	result.fastestPush = fastestPushCodes(p_run);
+	for (uint32_t tick = 1; tick < frames.size() && tick <= p_run.held.size(); tick++) {
+		netphys::CubePose previous = broadcast_frames::cubePose(p_run.record[tick - 1].cubes[GID - 1]);
+		netphys::CubePose current = broadcast_frames::cubePose(p_run.record[tick].cubes[GID - 1]);
+		NetphysMotionSample motion = netphys::motionSample(previous, current);
+		int16_t const* expected = codes[tick].has_value() ? codes[tick]->data() : motion.velocityCodes;
+		bool off = !std::equal(expected, expected + 3, frames[tick].vel);
+		if (!codes[tick].has_value()) {
+			result.freeFrames++;
+			result.freeOff += off ? 1 : 0;
+			continue;
+		}
+		result.heldFrames++;
+		result.heldOff += off ? 1 : 0;
+		double speed = speedCodes(frames[tick].vel);
+		if (speed > result.fastestHeld) {
+			result.fastestHeld = speed;
+			result.fastestHeldTick = tick;
+		}
+	}
+	return result;
+}
+
+bool carries(Verdict const& p_verdict) {
+	return p_verdict.heldFrames > 0 && p_verdict.heldOff == 0 && p_verdict.freeOff == 0;
+}
+
+bool noFasterThanPushes(Verdict const& p_verdict) {
+	return p_verdict.fastestHeld <= p_verdict.fastestPush;
+}
+
+double metresPerSecond(double p_codes) {
+	return netphys_velocity_um_per_tick_from_code(1) * p_codes * (double)netphys::TICK_HZ / 1e6;
+}
+
+void describe(const char* p_name, Verdict const& p_verdict) {
+	printf("    %-38s held frames off the hand track: %zu of %zu; free frames off their motion: %zu of %zu; "
+	       "fastest held frame %.2f m/s (tick %u), fastest push %.2f m/s\n",
+	       p_name,
+	       p_verdict.heldOff,
+	       p_verdict.heldFrames,
+	       p_verdict.freeOff,
+	       p_verdict.freeFrames,
+	       metresPerSecond(p_verdict.fastestHeld),
+	       p_verdict.fastestHeldTick,
+	       metresPerSecond(p_verdict.fastestPush));
+}
+
+int run(std::vector<uint8_t> const& p_elf) {
+	Run owner, lostPushes, replica;
+	if (!hold_feed::runIsland(p_elf, true, 0, 0, hold_feed::Ghost::NONE, nullptr, owner)) {
+		return 1;
+	}
+	uint32_t failure = hold_feed::failureTick(owner);
+	uint32_t takeover = failure + hold_feed::GAP_TICKS;
+	if (!hold_feed::runIsland(p_elf, true, failure, takeover, hold_feed::Ghost::NONE, nullptr, lostPushes) ||
+	    !hold_feed::runIsland(p_elf, true, failure, takeover, hold_feed::Ghost::REPLAYS, &owner, replica)) {
+		return 1;
+	}
+	struct Case {
+		const char* name;
+		Run const* run;
+		bool gap; // the pushes of the gap are lost, so the first push after it moves the cube centimetres
+	};
+	const Case cases[] = { { "owner, every push taken", &owner, false },
+		                   { "owner, the gap's pushes lost", &lostPushes, true },
+		                   { "replica, takes over across the gap", &replica, true } };
+	bool carried = true;
+	bool noSpike = true;
+	bool tickMotionOff = true;
+	bool tickMotionSpikes = true;
+	bool stickyHandOff = true;
+	printf("HELD FRAMES (a held cube's frames carry its hand's velocity, so a push's jump is no speed)\n");
+	printf("  the owner dies at tick %u; the pushes until tick %u are lost\n", failure, takeover);
+	for (Case const& entry : cases) {
+		Verdict node = verdictOf(*entry.run, nodeSample);
+		Verdict motion = verdictOf(*entry.run, tickMotion);
+		Verdict sticky = verdictOf(*entry.run, stickyHand);
+		printf("  %s:\n", entry.name);
+		describe("netphysd's frames:", node);
+		describe("planted motion over the tick:", motion);
+		describe("planted hand kept after the release:", sticky);
+		carried = carried && carries(node);
+		noSpike = noSpike && noFasterThanPushes(node);
+		tickMotionOff = tickMotionOff && motion.heldOff > 0;
+		tickMotionSpikes = tickMotionSpikes && (!entry.gap || !noFasterThanPushes(motion));
+		stickyHandOff = stickyHandOff && sticky.freeOff > 0;
+	}
+	printf("  a held cube's frames carry its hand track's velocity, a free cube's its motion -> %s\n",
+	       carried ? "yes" : "NO");
+	printf("  no held frame is faster than the hand's fastest push -> %s\n", noSpike ? "no spike" : "SPIKES");
+	printf("  planted motion over the tick: off the hand track -> %s; a spike after the gap -> %s\n",
+	       tickMotionOff ? "caught" : "NOT CAUGHT",
+	       tickMotionSpikes ? "caught" : "NOT CAUGHT");
+	printf("  planted hand kept after the release: off the cube's motion -> %s\n",
+	       stickyHandOff ? "caught" : "NOT CAUGHT");
+	bool pass = carried && noSpike && tickMotionOff && tickMotionSpikes && stickyHandOff;
+	printf("  RESULT: %s\n", pass ? "a held cube's frames carry its hand's velocity, with no spike at a push" : "FAIL");
+	return pass ? 0 : 1;
+}
+
+} // namespace held_frames
+
 int main(int argc, char** argv) {
 	if (argc < 3) {
 		printf("usage: resident_proof <guest.elf> <scenario>\n");
@@ -1598,6 +1848,10 @@ int main(int argc, char** argv) {
 
 	if (scn == "holdfeed") {
 		return hold_feed::run(elf);
+	}
+
+	if (scn == "heldframes") {
+		return held_frames::run(elf);
 	}
 
 	if (scn == "determinism") {

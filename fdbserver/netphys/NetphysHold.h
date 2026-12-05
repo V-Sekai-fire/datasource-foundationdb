@@ -37,7 +37,7 @@ struct HeldHand {
 	uint32_t player = 0;
 	double pos[3] = { 0, 0, 0 };
 	double quat[4] = { 1, 0, 0, 0 };
-	double velocity[3] = { 0, 0, 0 }; // metres per second, from the last accepted push
+	int16_t velocityCodes[3] = { 0, 0, 0 }; // the last accepted push's: the guest's hand track carries them
 	uint32_t ticksSinceRenewed = 0; // island ticks since the last accepted push or GRAB
 };
 
@@ -60,15 +60,15 @@ inline void beginHold(HeldHands& r_held,
 	r_held[p_gid] = hand;
 }
 
-// An accepted hand-pose push from p_player for cube p_gid: it moves the hand, sets its velocity in metres
-// per second and renews the hold. The push passed the controls check, so p_player also names the holder of
-// a hold a promote rebuilt without one.
+// An accepted hand-pose push from p_player for cube p_gid: it moves the hand, sets its velocity codes and
+// renews the hold. The push passed the controls check, so p_player also names the holder of a hold a
+// promote rebuilt without one.
 inline void moveHand(HeldHands& r_held,
                      uint32_t p_gid,
                      uint32_t p_player,
                      double const (&p_pos)[3],
                      double const (&p_quat)[4],
-                     double const (&p_velocity)[3]) {
+                     int16_t const (&p_velocityCodes)[3]) {
 	auto found = r_held.find(p_gid);
 	if (found == r_held.end()) {
 		return;
@@ -77,7 +77,7 @@ inline void moveHand(HeldHands& r_held,
 	hand.player = p_player;
 	for (int axis = 0; axis < 3; axis++) {
 		hand.pos[axis] = p_pos[axis];
-		hand.velocity[axis] = p_velocity[axis];
+		hand.velocityCodes[axis] = p_velocityCodes[axis];
 	}
 	for (int component = 0; component < 4; component++) {
 		hand.quat[component] = p_quat[component];
@@ -90,17 +90,15 @@ inline void moveHand(HeldHands& r_held,
 // velocity in velocity codes.
 inline void moveHandToPush(HeldHands& r_held, EntityPacket const& p_push) {
 	double pos[3];
-	double velocity[3];
 	for (int axis = 0; axis < 3; axis++) {
 		pos[axis] = (double)p_push.posUm[axis] / 1e6;
-		velocity[axis] = netphys_velocity_um_per_tick_from_code(p_push.vel[axis]) * (double)TICK_HZ / 1e6;
 	}
 	double quat[4];
 	decodeRotSwingTwist(p_push.rot, quat);
-	moveHand(r_held, p_push.gid, p_push.classOwner & 0xffffff, pos, quat, velocity);
+	moveHand(r_held, p_push.gid, p_push.classOwner & 0xffffff, pos, quat, p_push.vel);
 }
 
-// A committed RELEASE: the cube leaves the hand at the velocity of the hand's last push.
+// A committed RELEASE: the cube leaves the hand at the velocity of the hand's last push, in metres per second.
 inline WorldOp releaseHold(HeldHands& r_held, uint32_t p_gid) {
 	WorldOp throwOp;
 	throwOp.opcode = WORLD_THROW;
@@ -108,11 +106,29 @@ inline WorldOp releaseHold(HeldHands& r_held, uint32_t p_gid) {
 	auto found = r_held.find(p_gid);
 	if (found != r_held.end()) {
 		for (int axis = 0; axis < 3; axis++) {
-			throwOp.p[axis] = found->second.velocity[axis];
+			throwOp.p[axis] =
+			    netphys_velocity_um_per_tick_from_code(found->second.velocityCodes[axis]) * (double)TICK_HZ / 1e6;
 		}
 	}
 	r_held.erase(p_gid);
 	return throwOp;
+}
+
+// The motion sample of the STATE frame of cube p_current, one tick after it was at p_previous: its pose,
+// and the velocity codes a client dead-reckons it with. A held cube carries its hand's velocity codes, which
+// the guest's hand track carries between pushes. Its motion over the tick jumps when a push corrects the
+// hand, and a client would extrapolate the jump. A free cube carries its motion over the tick.
+inline NetphysMotionSample frameSampleOfCube(HeldHands const& p_held,
+                                             CubePose const& p_previous,
+                                             CubePose const& p_current) {
+	NetphysMotionSample sample = motionSample(p_previous, p_current);
+	auto found = p_held.find(p_current.gid);
+	if (found != p_held.end()) {
+		for (int axis = 0; axis < 3; axis++) {
+			sample.velocityCodes[axis] = found->second.velocityCodes[axis];
+		}
+	}
+	return sample;
 }
 
 // The cubes whose hold has lapsed.
