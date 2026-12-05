@@ -307,6 +307,24 @@
         buildInputs = [ self.packages.${system}.fdb-runtime ];
       };
 
+      # .#store-tuple-fdbclient-match — the store v1 tuple codec (fdbserver/netphys/StoreTuple.h) against
+      # fdbclient's Tuple, byte for byte, linked through .#fdb-runtime. Its source is the program plus that one
+      # header from the tree, not a copy, so a codec change rebuilds it and the runtime stays netphys-free.
+      storeTupleFdbclientMatch = pkgs.stdenv.mkDerivation {
+        pname = "store-tuple-fdbclient-match";
+        version = "8.0.1";
+        src = pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = pkgs.lib.fileset.unions [
+            ./packaging/fdb-runtime/tuple-match
+            ./fdbserver/netphys/StoreTuple.h
+          ];
+        };
+        cmakeDir = "../packaging/fdb-runtime/tuple-match";
+        nativeBuildInputs = [ pkgs.cmake pkgs.ninja ];
+        buildInputs = [ self.packages.${system}.fdb-runtime ];
+      };
+
       # .#fdb-runtime-asan-probe — the same probe against .#fdb-runtime-asan. CI also runs it with
       # --touch-freed-memory, which AddressSanitizer must stop.
       fdbRuntimeAsanProbe = fdbRuntimeProbe.overrideAttrs (old: {
@@ -785,6 +803,7 @@ EOF
         fdb-runtime-asan = fdbRuntimeAsan;
         fdb-runtime-probe = fdbRuntimeProbe;
         fdb-runtime-asan-probe = fdbRuntimeAsanProbe;
+        store-tuple-fdbclient-match = storeTupleFdbclientMatch;
         fdbserver-lib = fdbServerLib;
         fdbserver-lib-probe = fdbServerLibProbe;
         # Plan I layer outputs (sketch; see the derivations in the let block).
