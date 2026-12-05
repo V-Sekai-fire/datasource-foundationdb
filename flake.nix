@@ -57,8 +57,8 @@
       ];
 
       # Files no build step reads stay out of src, so CI-, flake- and docs-only changes keep every
-      # derivation hash (and so its binary-cache entry). packaging/fdb-runtime reaches only the
-      # derivations that name it.
+      # derivation hash (and so its binary-cache entry). packaging/fdb-runtime and packaging/fdbserver-lib
+      # reach only the derivations that name them.
       fdbFileset = pkgs.lib.fileset.difference ./. (
         pkgs.lib.fileset.unions [
           ./.github
@@ -68,6 +68,7 @@
           ./AGENTS.md
           ./nix-dev.md
           ./packaging/fdb-runtime
+          ./packaging/fdbserver-lib
         ]
       );
       fdbSource = pkgs.lib.fileset.toSource {
@@ -226,6 +227,17 @@
         pname = "fdb-runtime-asan-probe";
         buildInputs = [ self.packages.${system}.fdb-runtime-asan ];
       });
+
+      # .#fdbserver-lib-probe — a simulation program built apart from the tree, the way hidama-netphysd
+      # builds against .#fdbserver-lib: find_package(FdbServer CONFIG), fdb::server, and a workload of its
+      # own. Its main() is fdbserver's. CI runs the workload under the simulator.
+      fdbServerLibProbe = pkgs.stdenv.mkDerivation {
+        pname = "fdbserver-lib-probe";
+        version = "8.0.1";
+        src = ./packaging/fdbserver-lib/probe;
+        nativeBuildInputs = [ pkgs.cmake pkgs.ninja ];
+        buildInputs = [ self.packages.${system}.fdbserver-lib ];
+      };
 
       # ================================================================================================
       # Plan I Stage 7 (sketch) — the layer-seal outputs. The CLOSURES are the machine-checked proof the
@@ -685,6 +697,7 @@ EOF
         fdb-runtime-asan = fdbRuntimeAsan;
         fdb-runtime-probe = fdbRuntimeProbe;
         fdb-runtime-asan-probe = fdbRuntimeAsanProbe;
+        fdbserver-lib-probe = fdbServerLibProbe;
         # Plan I layer outputs (sketch; see the derivations in the let block).
         mujoco-guest = mujocoGuestDrv;
         libnetphys = libnetphysDrv;
