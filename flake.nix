@@ -196,8 +196,11 @@
         propagatedBuildInputs = [ pkgs.openssl ];
         installPhase = ''
           runHook preInstall
-          python3 ${fdbRuntimeExport}/export_runtime.py --prefix "$out" --target fdb_runtime_contract \
-            --template ${fdbRuntimeExport}/FdbRuntimeConfig.cmake.in
+          python3 ${fdbRuntimeExport}/export_runtime.py --prefix "$out" \
+            --package FdbRuntime --target-name fdb::client \
+            --compile-object fdb-runtime-export/CMakeFiles/fdb_runtime_contract.dir/contract.cpp.o \
+            --link-output bin/fdb_runtime_contract \
+            --template ${fdbRuntimeExport}/package-config.cmake.in
           runHook postInstall
         '';
       });
