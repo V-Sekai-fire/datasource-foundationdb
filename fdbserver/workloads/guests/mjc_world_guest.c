@@ -493,13 +493,15 @@ static void applyHold(int i) {
 	if (!finite3(dlin)) {
 		vel[0] = vel[1] = vel[2] = 0.0;
 	}
-	// orientation: angular velocity from the quaternion error (quat2Vel), clamped. Both the current and
-	// target quats are unit (the target was normalised on ingest; MuJoCo keeps qpos unit), so dq is unit
-	// and quat2Vel is well-defined -- but guard the result regardless so a bad quat can never reach mj_step.
+	// orientation: angular velocity from the quaternion error (quat2Vel), clamped. A free joint's angular
+	// velocity is in the body frame, so the error is q^-1 (x) qt, the turn that takes q to qt in q's own
+	// frame. Both the current and target quats are unit (the target was normalised on ingest; MuJoCo keeps
+	// qpos unit), so dq is unit and quat2Vel is well-defined -- but guard the result regardless so a bad
+	// quat can never reach mj_step.
 	double* q = pos + 3;
 	double* qt = g_handQuat + (size_t)i * 4;
 	double neg[4] = { q[0], -q[1], -q[2], -q[3] }, dq[4], w[3];
-	mju_mulQuat(dq, qt, neg);
+	mju_mulQuat(dq, neg, qt);
 	normalizeQuat(dq);
 	mju_quat2Vel(w, dq, TICK_DT);
 	double om = norm3(w);
