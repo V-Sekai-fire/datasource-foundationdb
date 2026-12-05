@@ -31,6 +31,7 @@
 #include "fdbserver/netphys/NetphysLease.h" // Stage C: the island-lease + epoch fence (free fns over Txn)
 #include "fdbserver/netphys/NetphysWire.h"
 #include "fdbserver/netphys/RelEngine.h"
+#include "fdbserver/netphys/netphys_hand_track.h"
 
 #include <coroutine> // the carved core is co_await-based; libnetphys must not lean on a consumer for this
 #include <cstdint>
@@ -61,13 +62,22 @@ enum AuthAction : int { ACTION_GRAB = 0, ACTION_TAKE = 1, ACTION_STATE = 2, ACTI
 // issues the NETPHYS_TICK hypercall, and -- once the host writes this tick's committed ops into the INPUT
 // buffer and resumes it -- applies them and runs ONE mj_step with contacts. These layouts are the exact
 // little-endian bytes both sides read/write (guest is lp64d LE; every consumer here is LE too).
-enum WorldOpCode : uint32_t { WORLD_HOLD = 0, WORLD_THROW = 1, WORLD_RESET = 2, WORLD_NOP = 3 };
+enum WorldOpCode : uint32_t {
+	WORLD_HOLD = 0,
+	WORLD_THROW = 1,
+	WORLD_RESET = 2,
+	WORLD_NOP = 3,
+	WORLD_HOLD_SAMPLE = NETPHYS_WORLD_OP_HOLD_SAMPLE
+};
 // One committed op fed to the guest. HOLD: p = hand pos[3] + quat[4] (velocity-limited tracking). THROW/
-// RELEASE: p = linear[3] + angular[3] velocity. RESET: p[0] = cube count (>0), p[1] = layout.
+// RELEASE: p = linear[3] + angular[3] velocity. RESET: p[0] = cube count (>0), p[1] = layout. HOLD_SAMPLE:
+// sample and sampleKind, a held hand's grab pose or push, which the guest dead-reckons (netphys_hand_track.h).
 struct WorldOp {
 	uint32_t opcode = WORLD_NOP;
 	uint32_t gid = 0; // 1-based cube id; ignored for RESET
 	double p[7] = { 0, 0, 0, 0, 0, 0, 0 };
+	NetphysMotionSample sample = {};
+	uint32_t sampleKind = 0;
 };
 // One cube's pose read back from the guest after a step.
 // `flags` is the island-membership wire contract (mjc_world_guest.c packs it at CubePose offset 60):
@@ -110,6 +120,37 @@ inline double getF64(const uint8_t* p) {
 	memcpy(&v, p, 8);
 	return v;
 }
+// One op as its OP_BYTES record: the guest's IN buffer and the op log both lay it out this way.
+inline void putWorldOp(uint8_t* r_record, WorldOp const& p_op) {
+	putU32(r_record, p_op.opcode);
+	putU32(r_record + 4, p_op.gid);
+	switch (p_op.opcode) {
+	case WORLD_HOLD_SAMPLE:
+		netphys_hold_sample_write(r_record + 8, p_op.sampleKind, &p_op.sample);
+		break;
+	default:
+		for (int c = 0; c < 7; c++) {
+			putF64(r_record + 8 + (size_t)c * 8, p_op.p[c]);
+		}
+		break;
+	}
+}
+inline WorldOp getWorldOp(const uint8_t* p_record) {
+	WorldOp op;
+	op.opcode = getU32(p_record);
+	op.gid = getU32(p_record + 4);
+	switch (op.opcode) {
+	case WORLD_HOLD_SAMPLE:
+		op.sampleKind = netphys_hold_sample_read(p_record + 8, &op.sample);
+		break;
+	default:
+		for (int c = 0; c < 7; c++) {
+			op.p[c] = getF64(p_record + 8 + (size_t)c * 8);
+		}
+		break;
+	}
+	return op;
+}
 } // namespace world_wire
 
 // Stage E: the per-tick WorldOp log codec, shared by the owner (which folds its committed tick-op
@@ -122,12 +163,7 @@ inline ByteString serializeWorldOps(std::vector<WorldOp> const& p_ops) {
 	std::vector<uint8_t> bytes(4 + p_ops.size() * (size_t)OP_BYTES, 0);
 	putU32(&bytes[0], (uint32_t)p_ops.size());
 	for (size_t i = 0; i < p_ops.size(); i++) {
-		uint8_t* record = &bytes[4 + i * (size_t)OP_BYTES];
-		putU32(record, p_ops[i].opcode);
-		putU32(record + 4, p_ops[i].gid);
-		for (int c = 0; c < 7; c++) {
-			putF64(record + 8 + (size_t)c * 8, p_ops[i].p[c]);
-		}
+		putWorldOp(&bytes[4 + i * (size_t)OP_BYTES], p_ops[i]);
 	}
 	return ByteString((const char*)bytes.data(), bytes.size());
 }
@@ -140,14 +176,7 @@ inline std::vector<WorldOp> deserializeWorldOps(ByteView p_blob) {
 	const uint8_t* bytes = (const uint8_t*)p_blob.data();
 	uint32_t count = getU32(bytes);
 	for (uint32_t i = 0; i < count && 4 + (size_t)(i + 1) * (size_t)OP_BYTES <= p_blob.size(); i++) {
-		const uint8_t* record = bytes + 4 + (size_t)i * (size_t)OP_BYTES;
-		WorldOp op;
-		op.opcode = getU32(record);
-		op.gid = getU32(record + 4);
-		for (int c = 0; c < 7; c++) {
-			op.p[c] = getF64(record + 8 + (size_t)c * 8);
-		}
-		ops.push_back(op);
+		ops.push_back(getWorldOp(bytes + 4 + (size_t)i * (size_t)OP_BYTES));
 	}
 	return ops;
 }
@@ -422,11 +451,7 @@ public:
 		for (WorldOp const& op : p_ops) {
 			size_t off = in.size();
 			in.resize(off + OP_BYTES, 0);
-			putU32(&in[off], op.opcode);
-			putU32(&in[off + 4], op.gid);
-			for (int i = 0; i < 7; i++) {
-				putF64(&in[off + 8 + (size_t)i * 8], op.p[i]);
-			}
+			putWorldOp(&in[off], op);
 		}
 		if (in.size() > world->tickInCap || !world->writeGuest(world->tickInPtr, in.data(), in.size())) {
 			return -1;

@@ -1,13 +1,15 @@
 /*
- * NetphysHold.h — the cubes a player holds on one island, and the hold ops each island tick feeds the guest.
+ * NetphysHold.h — the cubes a player holds on one island, and the hold ops netphysd feeds the guest.
  *
- * A committed GRAB or TAKE starts a hold at the cube's pose. Each accepted hand-pose push moves the hand
- * and sets its velocity, and every island tick drives each held cube toward its hand with a HOLD op. A
- * committed RELEASE throws the cube at the velocity of the hand's last push. A push moves only a hand that
- * holds its cube, so a push that arrives after the RELEASE leaves the cube free. A hold with no accepted push and no
- * GRAB for HOLD_LEASE_TICKS lapses: the node clears it in FDB and lets the cube drop, so a client that goes silent does
- * not hold a cube forever. Plain functions over the island's held map, with no I/O, so a tool drives them against the
- * real guest, and one transaction that clears a lapsed hold.
+ * A committed GRAB or TAKE starts a hold at the cube's pose, and the guest's hand starts there. Each accepted
+ * hand-pose push moves the hand and sets its velocity, and the guest takes it as the sample of its tick. The
+ * guest dead-reckons the hand between samples (netphys_hand_track.h), as the page's model of it does, so a page
+ * pushes only when that model would miss. A committed RELEASE throws the cube at the velocity of the hand's last
+ * push. A push moves only a hand that holds its cube, so a push that arrives after the RELEASE leaves the cube
+ * free. A hold with no accepted push and no GRAB for HOLD_LEASE_TICKS lapses: the node clears it in FDB and lets
+ * the cube drop, so a client that goes silent does not hold a cube forever. Plain functions over the island's
+ * held map, with no I/O, so a tool drives them against the real guest, and one transaction that clears a lapsed
+ * hold.
  */
 #ifndef FDBSERVER_NETPHYS_NETPHYSHOLD_H
 #define FDBSERVER_NETPHYS_NETPHYSHOLD_H
@@ -15,7 +17,9 @@
 
 #include "fdbserver/netphys/INetphysTxn.h"
 #include "fdbserver/netphys/NetphysCore.h"
+#include "fdbserver/netphys/NetphysSnapshot.h"
 #include "fdbserver/netphys/NetphysWire.h"
+#include "fdbserver/netphys/netphys_hand_track.h"
 #include "fdbserver/netphys/netphys_motion_sample.h"
 
 #include <cstdint>
@@ -167,20 +171,95 @@ inline WorldOp dropHold(HeldHands& r_held, uint32_t p_gid) {
 	return throwOp;
 }
 
-// The island tick's HOLD ops, one toward each hand, so a held cube follows its hand on every tick and not
-// only on push ticks. Each hold ages one tick.
-inline void appendHoldOps(HeldHands& r_held, std::vector<WorldOp>& r_ops) {
+// The hold-sample op that hands the guest a grab's pose or a push.
+inline WorldOp holdSampleOp(uint32_t p_gid, uint32_t p_kind, NetphysMotionSample const& p_sample) {
+	WorldOp op;
+	op.opcode = WORLD_HOLD_SAMPLE;
+	op.gid = p_gid;
+	op.sample = p_sample;
+	op.sampleKind = p_kind;
+	return op;
+}
+
+// A committed GRAB or TAKE of cube p_gid at its pose: the guest's hand starts there, at rest.
+inline void appendGrabOps(uint32_t p_gid,
+                          double const (&p_pos)[3],
+                          double const (&p_quat)[4],
+                          std::vector<WorldOp>& r_ops) {
+	NetphysMotionSample pose = {};
+	for (int axis = 0; axis < 3; axis++) {
+		pose.positionMicrometres[axis] = positionMicrometres(p_pos[axis]);
+	}
+	encodeRotSwingTwist(p_quat, pose.rotationCodes);
+	r_ops.push_back(holdSampleOp(p_gid, NETPHYS_HOLD_SAMPLE_GRAB, pose));
+}
+
+// An accepted push: the guest takes it as the sample of this tick, codes as they came. A push for a cube no
+// longer held feeds nothing, so it cannot move a released cube.
+inline void appendPushOps(HeldHands const& p_held, EntityPacket const& p_push, std::vector<WorldOp>& r_ops) {
+	if (!p_held.contains(p_push.gid)) {
+		return;
+	}
+	NetphysMotionSample sample;
+	for (int axis = 0; axis < 3; axis++) {
+		sample.positionMicrometres[axis] = p_push.posUm[axis];
+		sample.velocityCodes[axis] = p_push.vel[axis];
+		sample.rotationCodes[axis] = p_push.rot[axis];
+	}
+	r_ops.push_back(holdSampleOp(p_push.gid, NETPHYS_HOLD_SAMPLE_PUSH, sample));
+}
+
+// The ops an island tick feeds the guest: the committed ops, in commit order. The guest dead-reckons each held
+// hand between its samples, so a hold needs no op of its own. Each hold ages one tick.
+inline std::vector<WorldOp> islandTickOps(HeldHands& r_held, std::vector<WorldOp> const& p_committed) {
 	for (std::pair<const uint32_t, HeldHand>& entry : r_held) {
-		WorldOp holdOp;
-		holdOp.opcode = WORLD_HOLD;
-		holdOp.gid = entry.first;
-		for (int axis = 0; axis < 3; axis++) {
-			holdOp.p[axis] = entry.second.pos[axis];
+		entry.second.ticksSinceRenewed++;
+	}
+	return p_committed;
+}
+
+// One tick of the op log, replayed by a hot ghost: the holds it starts, moves and ends, kept as the owner keeps
+// them, so a promote keeps each held cube held. The log names no player, so a rebuilt hold has player 0 until
+// its next push. Each hold ages one tick, as on the owner.
+inline void replayHoldOps(HeldHands& r_held, std::vector<WorldOp> const& p_ops) {
+	for (WorldOp const& op : p_ops) {
+		switch (op.opcode) {
+		case WORLD_HOLD_SAMPLE: {
+			EntityPacket push;
+			push.gid = op.gid;
+			for (int axis = 0; axis < 3; axis++) {
+				push.posUm[axis] = op.sample.positionMicrometres[axis];
+				push.vel[axis] = op.sample.velocityCodes[axis];
+				push.rot[axis] = op.sample.rotationCodes[axis];
+			}
+			if (op.sampleKind == NETPHYS_HOLD_SAMPLE_GRAB || !r_held.contains(op.gid)) {
+				double pos[3];
+				double quat[4];
+				for (int axis = 0; axis < 3; axis++) {
+					pos[axis] = (double)push.posUm[axis] / 1e6;
+				}
+				decodeRotSwingTwist(push.rot, quat);
+				beginHold(r_held, op.gid, 0, pos, quat);
+			}
+			if (op.sampleKind == NETPHYS_HOLD_SAMPLE_PUSH) {
+				moveHandToPush(r_held, push);
+			}
+			break;
 		}
-		for (int component = 0; component < 4; component++) {
-			holdOp.p[3 + component] = entry.second.quat[component];
+		case WORLD_HOLD: // an owner that feeds a HOLD op every tick renews the hold with it
+			beginHold(r_held, op.gid, 0, { op.p[0], op.p[1], op.p[2] }, { op.p[3], op.p[4], op.p[5], op.p[6] });
+			break;
+		case WORLD_THROW:
+			r_held.erase(op.gid);
+			break;
+		case WORLD_RESET:
+			r_held.clear();
+			break;
+		default:
+			break;
 		}
-		r_ops.push_back(holdOp);
+	}
+	for (std::pair<const uint32_t, HeldHand>& entry : r_held) {
 		entry.second.ticksSinceRenewed++;
 	}
 }

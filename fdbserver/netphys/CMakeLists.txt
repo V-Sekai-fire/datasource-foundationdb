@@ -131,6 +131,14 @@ add_executable(ghost_replay_proof tools/ghost_replay_proof.cpp)
 target_include_directories(ghost_replay_proof PRIVATE ${CMAKE_SOURCE_DIR})
 set_target_properties(ghost_replay_proof PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
+# ---- predict_differential: the integer position predictor against its Lean spec (a test driver) ---------
+# Reads Predict.lean's emitted vectors (tools/predict_golden.csv, vendored from contract-entity-packet) and
+# requires netphys_motion_sample.h to match every displacement, and a planted rounding to miss some.
+# Header-only; links nothing. Built explicitly, never in `all`.
+add_executable(predict_differential tools/predict_differential.cpp)
+target_include_directories(predict_differential PRIVATE ${CMAKE_SOURCE_DIR})
+set_target_properties(predict_differential PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
 # ---- space_feed_proof: netphysd's session table over real fz engines (a test driver, NOT deployed) ----
 # An in-memory network and a virtual clock: no FDB, no sockets. Links libnetphys. Built explicitly.
 add_executable(space_feed_proof tools/space_feed_proof.cpp)
