@@ -14,13 +14,31 @@ name: Windows cross (llvm-mingw)
 #    packaging/windows/README.md.
 
 on:
+  # Non-blocking and not a required check. The blocking tier (the llvm-mingw toolchain and the cross
+  # deps) changes only with the Nix flake or the toolchain file, so on a pull request this runs only
+  # when one of those is touched. The FDB-output steps are continue-on-error, so merge_group (which
+  # ignores paths) and push to main give every change pre-merge and post-merge Windows coverage.
   pull_request:
     branches:
       - main
       - release-8.0
+    paths:
+      - 'flake.nix'
+      - 'flake.lock'
+      - 'cmake/llvm-mingw.cmake'
+      - 'packaging/windows/**'
+      - '.github/workflows/windows-cross.yml'
+  merge_group:
+  push:
+    branches:
+      - main
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   windows-cross:
