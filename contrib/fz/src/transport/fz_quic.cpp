@@ -37,8 +37,10 @@ struct fz_quic {
 	h3zero_stream_ctx_t *control;
 	uint64_t control_stream_id;
 	int session;
-	uint8_t outgoing[FZ_WT_DATAGRAM_MAX];
-	size_t outgoing_count;
+	uint8_t outgoing[FZ_WT_DATAGRAM_QUEUE][FZ_WT_DATAGRAM_MAX];
+	size_t outgoing_count[FZ_WT_DATAGRAM_QUEUE];
+	size_t outgoing_head; // the oldest queued datagram
+	size_t outgoing_queued;
 	uint8_t incoming[FZ_WT_DATAGRAM_MAX];
 	size_t incoming_count;
 	uint64_t received;
@@ -116,16 +118,26 @@ int on_session_event(picoquic_cnx_t *p_cnx, uint8_t *p_bytes, size_t p_length, p
 		case picohttp_callback_deregister:
 			mark_closed(self, p_cnx);
 			return 0;
-		case picohttp_callback_provide_datagram:
-			if (self->outgoing_count > 0 && self->outgoing_count <= p_length) {
-				uint8_t *buffer = h3zero_provide_datagram_buffer(p_bytes, self->outgoing_count, 0);
-				if (buffer == nullptr) {
-					return -1;
-				}
-				memcpy(buffer, self->outgoing, self->outgoing_count);
-				self->outgoing_count = 0;
+		case picohttp_callback_provide_datagram: {
+			if (self->outgoing_queued == 0) {
+				return 0;
 			}
+			size_t count = self->outgoing_count[self->outgoing_head];
+			if (count > p_length) {
+				h3zero_provide_datagram_buffer(p_bytes, 0, 1); // too long for this packet: stay ready for the next
+				return 0;
+			}
+			// Not ready again until fz_quic_prepare re-arms: one datagram per packet, so a peer that takes one
+			// datagram per packet loses none.
+			uint8_t *buffer = h3zero_provide_datagram_buffer(p_bytes, count, 0);
+			if (buffer == nullptr) {
+				return -1;
+			}
+			memcpy(buffer, self->outgoing[self->outgoing_head], count);
+			self->outgoing_head = (self->outgoing_head + 1) % FZ_WT_DATAGRAM_QUEUE;
+			self->outgoing_queued--;
 			return 0;
+		}
 		default:
 			return 0;
 	}
@@ -187,7 +199,8 @@ extern "C" fz_quic *fz_quic_new(int p_is_server, const char *p_cert_pem, const c
 	self->control = nullptr;
 	self->control_stream_id = UINT64_MAX;
 	self->session = FZ_WT_NONE;
-	self->outgoing_count = 0;
+	self->outgoing_head = 0;
+	self->outgoing_queued = 0;
 	self->incoming_count = 0;
 	self->received = 0;
 	self->closed = 0;
@@ -277,6 +290,9 @@ extern "C" int fz_quic_prepare(fz_quic *p_quic, uint64_t p_now_us, uint8_t *r_ou
 	int ret = picoquic_prepare_next_packet(p_quic->quic, p_now_us, r_out, p_capacity, r_count, &to, &from, &if_index,
 			&log_cid, &last);
 	drop_deleted_connection(p_quic);
+	if (p_quic->outgoing_queued > 0 && fz_quic_session(p_quic) == FZ_WT_UP) {
+		h3zero_set_datagram_ready(p_quic->cnx, p_quic->control_stream_id);
+	}
 	if (ret == 0 && *r_count > 0 && to.ss_family == AF_INET) {
 		const struct sockaddr_in *in = reinterpret_cast<const struct sockaddr_in *>(&to);
 		*r_to_ip = ntohl(in->sin_addr.s_addr);
@@ -329,11 +345,14 @@ extern "C" int fz_quic_session(const fz_quic *p_quic) {
 }
 
 extern "C" int fz_quic_send_datagram(fz_quic *p_quic, const uint8_t *p_bytes, size_t p_count) {
-	if (fz_quic_session(p_quic) != FZ_WT_UP || p_count == 0 || p_count > sizeof p_quic->outgoing) {
+	if (fz_quic_session(p_quic) != FZ_WT_UP || p_count == 0 || p_count > FZ_WT_DATAGRAM_MAX ||
+			p_quic->outgoing_queued == FZ_WT_DATAGRAM_QUEUE) {
 		return -1;
 	}
-	memcpy(p_quic->outgoing, p_bytes, p_count);
-	p_quic->outgoing_count = p_count;
+	size_t tail = (p_quic->outgoing_head + p_quic->outgoing_queued) % FZ_WT_DATAGRAM_QUEUE;
+	memcpy(p_quic->outgoing[tail], p_bytes, p_count);
+	p_quic->outgoing_count[tail] = p_count;
+	p_quic->outgoing_queued++;
 	return h3zero_set_datagram_ready(p_quic->cnx, p_quic->control_stream_id);
 }
 
