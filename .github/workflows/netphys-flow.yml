@@ -6,7 +6,9 @@ name: netphys-flow
 #
 #   - netphysd-flow builds .#netphysd-flow against .#fdb-runtime and runs netphysd_flow, the server's first cut:
 #     the space's WebTransport edge (fz and libnetphys) on Net2 sockets, with no cluster and no CA seed file. It
-#     must serve, take a datagram and stop, with no SevError in its trace files.
+#     must serve, take a datagram and stop, with no SevError in its trace files. Then the edge's gate,
+#     netphys_flow_edge_proof: a burst of states for one cube behind a held send must leave as at most one
+#     state, the newest, and a reply held past the client's reply timeout must not go (no bufferbloat).
 #   - netphysd-flow-sim builds .#netphysd-flow-sim against .#fdbserver-lib and runs the owner loop's simulation
 #     twin under `-r simulation`: the netphys lease and tick-chain templates over FlowTxnAdapter claim the
 #     island and commit fenced ticks.
@@ -78,6 +80,12 @@ jobs:
           # It logs as FoundationDB's programs do, to JSON trace files, so the check reads its events there.
           python3 "$smoke" check "$state"
           if [ "$poked" -ne 0 ] || [ "$exited" -ne 0 ]; then exit 1; fi
+
+      - name: The edge holds no stale state behind a full socket (netphys_flow_edge_proof)
+        run: |
+          state="$RUNNER_TEMP/netphys-flow-edge"
+          mkdir -p "$state" && cd "$state"
+          timeout 60 "$GITHUB_WORKSPACE/result-netphysd-flow/bin/netphys_flow_edge_proof"
 
   netphysd-flow-sim:
     name: netphysd-flow-sim

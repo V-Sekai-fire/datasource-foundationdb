@@ -44,8 +44,12 @@ endforeach()
 add_executable(netphysd_flow NetphysdFlow.cpp)
 target_link_libraries(netphysd_flow PRIVATE netphys fdb::client)
 
+# The edge's gate: no bufferbloat between the feed and the socket.
+add_executable(netphys_flow_edge_proof NetphysFlowEdgeProof.cpp)
+target_link_libraries(netphys_flow_edge_proof PRIVATE netphys fdb::client)
+
 add_executable(netphys_flow_proof NetphysFlowProof.cpp)
 target_include_directories(netphys_flow_proof PRIVATE "${NETPHYS_INCLUDE_ROOT}")
 target_link_libraries(netphys_flow_proof PRIVATE fdb::client)
 
-install(TARGETS netphysd_flow netphys_flow_proof RUNTIME DESTINATION bin)
+install(TARGETS netphysd_flow netphys_flow_edge_proof netphys_flow_proof RUNTIME DESTINATION bin)

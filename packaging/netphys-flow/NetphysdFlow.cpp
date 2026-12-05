@@ -28,21 +28,25 @@
 #include "flow/genericactors.h"
 
 #include "fdbserver/netphys/NetphysFeed.h"
+#include "NetphysFlowEdge.h"
 
 #include "fz_ca.h"
 
-#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <deque>
+#include <memory>
 #include <string>
-#include <utility>
 
 extern "C" void fz_set_fixed_time(int64_t when);
 
 namespace {
+
+using netphys_flow::nowUs;
+using netphys_flow::openSpaceFeed;
+using netphys_flow::sendLoop;
+using netphys_flow::UdpEdge;
 
 // The address the space's clients dial, as netphysd gives it to its SpaceFeed.
 constexpr uint32_t SERVER_IP = 0x7f000001;
@@ -85,51 +89,6 @@ ServerConfig readConfig() {
 	config.certificateSeconds = (int64_t)std::atoll(environmentOr("NETPHYSD_CERT_SECONDS", "1123200").c_str());
 	config.runSeconds = std::atoi(environmentOr("NETPHYSD_RUN_SECONDS", "0").c_str());
 	return config;
-}
-
-uint64_t nowUs() {
-	return (uint64_t)(now() * 1e6);
-}
-
-// The space's UDP edge. Net2 gives asio the caller's buffer and asio writes or reads it later, so the edge owns
-// both kinds: the receive buffer for the socket's life, and each outgoing datagram until its send completes.
-// The socket closes before the edge is freed, after which asio touches neither.
-struct UdpEdge : ReferenceCounted<UdpEdge> {
-	// A full kernel send buffer drops a datagram, and so does a full lane; QUIC sends it again.
-	static constexpr size_t SEND_LANE_LIMIT = 256;
-
-	Reference<IUDPSocket> socket;
-	std::array<uint8_t, 2048> receiveBuffer{};
-	std::deque<std::pair<Standalone<StringRef>, NetworkAddress>> sendLane;
-	AsyncTrigger sendQueued;
-	uint64_t droppedSends = 0;
-
-	void queue(uint32_t p_toIp, uint16_t p_toPort, const uint8_t* p_bytes, size_t p_count) {
-		if (sendLane.size() >= SEND_LANE_LIMIT) {
-			droppedSends++;
-			return;
-		}
-		sendLane.emplace_back(Standalone<StringRef>(StringRef(p_bytes, (int)p_count)),
-		                      NetworkAddress(p_toIp, p_toPort));
-		sendQueued.trigger();
-	}
-};
-
-Future<Void> sendLoop(Reference<UdpEdge> p_edge) {
-	for (;;) {
-		while (!p_edge->sendLane.empty()) {
-			std::pair<Standalone<StringRef>, NetworkAddress> const& datagram = p_edge->sendLane.front();
-			try {
-				co_await p_edge->socket->sendTo(datagram.first.begin(), datagram.first.end(), datagram.second);
-			} catch (Error& error) {
-				if (error.code() == error_code_actor_cancelled) {
-					throw;
-				}
-			}
-			p_edge->sendLane.pop_front();
-		}
-		co_await p_edge->sendQueued.onTrigger();
-	}
 }
 
 struct EdgeService {
@@ -200,12 +159,9 @@ Future<Void> runEdge(ServerConfig p_config, netphys::SessionLeaves const* p_leav
 	Reference<IListener> listener =
 	    INetworkConnections::net()->listen(NetworkAddress(p_config.bindIp, p_config.discoveryPort));
 
-	netphys::SpaceFeed feed(
-	    SERVER_IP, p_config.port, [edge](uint32_t p_toIp, uint16_t p_toPort, const uint8_t* p_bytes, size_t p_count) {
-		    edge->queue(p_toIp, p_toPort, p_bytes, p_count);
-	    });
+	std::unique_ptr<netphys::SpaceFeed> feed = openSpaceFeed(edge, SERVER_IP, p_config.port);
 	EdgeService service;
-	service.feed = &feed;
+	service.feed = feed.get();
 	service.credentials = netphys::SessionCredentials{
 		p_leaves->serverCertificate, p_leaves->serverKey, p_leaves->root, p_config.requireClientCertificate
 	};
@@ -217,7 +173,7 @@ Future<Void> runEdge(ServerConfig p_config, netphys::SessionLeaves const* p_leav
 	    .detail("Islands", 0);
 	{
 		ActorCollection edgeActors(false);
-		edgeActors.add(sendLoop(edge));
+		edgeActors.add(sendLoop(edge, feed.get()));
 		edgeActors.add(receiveLoop(edge, &service));
 		edgeActors.add(feedTimerLoop(&service));
 		edgeActors.add(discoveryLoop(listener));
