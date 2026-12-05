@@ -103,6 +103,11 @@ jobs:
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
+            # Some fdbserver translation units (ClusterController among them) each need several GB to compile;
+            # four at once exhaust the 16 GB runner and it is killed with a shutdown signal. ninja builds at
+            # NIX_BUILD_CORES, so hold it to two parallel compilers and run one derivation at a time.
+            cores = 2
+            max-jobs = 1
 
       - name: Nix store cache (GitHub Actions cache)
         uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
