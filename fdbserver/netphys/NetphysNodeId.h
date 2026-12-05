@@ -18,7 +18,7 @@ struct ResolvedNodeId {
 // The node id is the island-lease owner id, and one netphysd is one machine. A number above 0 in the
 // NETPHYSD_NODE_ID text wins. Otherwise the NETPHYSD_MACHINE_ID text is hashed (FNV-1a 64, a hash of 0
 // mapped to 1) so a machine id that is stable per machine gives a stable node id. Both empty gives 0.
-inline ResolvedNodeId resolveNodeId(const std::string &nodeIdText, const std::string &machineIdText) {
+inline ResolvedNodeId resolveNodeId(const std::string& nodeIdText, const std::string& machineIdText) {
 	ResolvedNodeId resolved;
 	const uint64_t explicitNodeId = strtoull(nodeIdText.c_str(), nullptr, 10);
 	if (explicitNodeId > 0) {
