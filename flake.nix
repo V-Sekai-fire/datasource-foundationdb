@@ -850,5 +850,8 @@ EOF
       };
 
       devShells.${system}.default = devShell;
+
+      # hidamaPaths as paths relative to the root, for .github/scripts/check_library_leaves_out_hidama.py.
+      lib.hidamaPaths = map (path: pkgs.lib.path.removePrefix ./. path) hidamaPaths;
     };
 }
