@@ -644,6 +644,7 @@ struct Island {
 	uint64_t lastSimTickUs = 0;
 	uint64_t simTicks = 0;
 	bool forceBroadcast = false; // a late joiner needs one FULL STATE snapshot (all cubes, asleep included)
+	uint64_t heartbeatSentUs = 0; // when the island's last heartbeat went; 0: none since it came up
 	int loggedAwake = -1; // last awake count we logged (prod logs only on CHANGE, never per tick)
 	bool worldUp = false;
 
@@ -1010,6 +1011,7 @@ int main(int argc, char** argv) {
 	auto islandSlot = [&](uint32_t z) -> Island& {
 		parkedWorlds.erase(z);
 		Island& island = islands.try_emplace(z, ioDriver, z, cubeCount).first->second;
+		island.heartbeatSentUs = 0; // a node that starts hosting an island beats on its first tick
 		island.core.setWorldZone(z);
 		island.core.setGuest(netphys::ByteView("mujoco-guest"),
 		                     netphys::ByteView(guestSha.data(), guestSha.size()),
@@ -2097,6 +2099,10 @@ int main(int argc, char** argv) {
 					}
 				}
 				island.forceBroadcast = false; // a late joiner's full snapshot has now gone out
+				peers.beatIsland(
+				    netphys::islandHeartbeat(island.zone, nodeId, leaseMode ? &island.chain : nullptr, island.simTicks),
+				    island.heartbeatSentUs,
+				    t);
 				// Prod log hygiene: near-silent when idle. Verbose per-tick only under NETPHYSD_DEBUG;
 				// otherwise log a single line only when the awake-cube count CHANGES (world woke / settled).
 				if (debugLog) {

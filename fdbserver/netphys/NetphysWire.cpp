@@ -70,6 +70,19 @@ enum {
 	OFFSET_PAYLOAD = 62
 };
 
+// Heartbeat.lean HEARTBEAT_OFF_*: the heartbeat's fields fill data run A of the command class.
+enum {
+	HEARTBEAT_OFFSET_ZONE = 4,
+	HEARTBEAT_OFFSET_OWNER = 8,
+	HEARTBEAT_OFFSET_EPOCH = 16,
+	HEARTBEAT_OFFSET_TICK = 24,
+	HEARTBEAT_OFFSET_DURABLE_TICK = 32,
+	HEARTBEAT_BYTES_USED = 36
+};
+// Heartbeat.lean HEARTBEAT_CLASS_OWNER (no owner in the 24 bits) and HEARTBEAT_SUB_INDEX.
+constexpr uint32_t HEARTBEAT_CLASS_OWNER = (uint32_t)CLASS_COMMAND << 24;
+constexpr uint32_t HEARTBEAT_SUB_INDEX = ((uint32_t)HEARTBEAT_BYTES_USED << 16) | COMMAND_ISLAND_HEARTBEAT;
+
 // EntityPacket.lean Class.ofByte?: a class byte not in this set is not a class (drop the packet).
 bool isListedClassByte(uint8_t p_classByte) {
 	return p_classByte <= 7 || p_classByte == 128;
@@ -130,6 +143,35 @@ bool decodeEntityPacket(const uint8_t p_in[ENTITY_PACKET_BYTES], EntityPacket& r
 		r_out.payload[payloadIndex] = p_in[OFFSET_PAYLOAD + payloadIndex];
 	}
 	return isListedClassByte((uint8_t)(r_out.classOwner >> 24));
+}
+
+// ---- island heartbeat (Heartbeat.lean encodeHeartbeat / decodeHeartbeat) ----------------------------
+
+void encodeIslandHeartbeat(IslandHeartbeat const& p_heartbeat, uint8_t p_out[ENTITY_PACKET_BYTES]) {
+	for (int byteIndex = 0; byteIndex < ENTITY_PACKET_BYTES; byteIndex++) {
+		p_out[byteIndex] = 0;
+	}
+	putUint32LittleEndian(p_out + HEARTBEAT_OFFSET_ZONE, p_heartbeat.zone);
+	putUint64LittleEndian(p_out + HEARTBEAT_OFFSET_OWNER, p_heartbeat.owner);
+	putUint64LittleEndian(p_out + HEARTBEAT_OFFSET_EPOCH, p_heartbeat.epoch);
+	putUint64LittleEndian(p_out + HEARTBEAT_OFFSET_TICK, p_heartbeat.tick);
+	putUint64LittleEndian(p_out + HEARTBEAT_OFFSET_DURABLE_TICK, p_heartbeat.durableTick);
+	putUint32LittleEndian(p_out + OFFSET_CLASS_OWNER, HEARTBEAT_CLASS_OWNER);
+	putUint32LittleEndian(p_out + OFFSET_SUB_INDEX, HEARTBEAT_SUB_INDEX);
+}
+
+bool decodeIslandHeartbeat(const uint8_t* p_in, size_t p_count, IslandHeartbeat& r_out) {
+	if (p_count != (size_t)ENTITY_PACKET_BYTES ||
+	    (getUint32LittleEndian(p_in + OFFSET_CLASS_OWNER) >> 24) != CLASS_COMMAND ||
+	    getUint32LittleEndian(p_in + OFFSET_SUB_INDEX) != HEARTBEAT_SUB_INDEX) {
+		return false;
+	}
+	r_out.zone = getUint32LittleEndian(p_in + HEARTBEAT_OFFSET_ZONE);
+	r_out.owner = getUint64LittleEndian(p_in + HEARTBEAT_OFFSET_OWNER);
+	r_out.epoch = getUint64LittleEndian(p_in + HEARTBEAT_OFFSET_EPOCH);
+	r_out.tick = getUint64LittleEndian(p_in + HEARTBEAT_OFFSET_TICK);
+	r_out.durableTick = getUint64LittleEndian(p_in + HEARTBEAT_OFFSET_DURABLE_TICK);
+	return true;
 }
 
 // ---- authority request / reply ------------------------------------------------------------------

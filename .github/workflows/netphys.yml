@@ -209,4 +209,4 @@ jobs:
       # Last, and run even when a step above failed, so one run reports the feed's gate and the resident ones.
       - name: space_feed_proof
         if: ${{ !cancelled() }}
-        run: result-tools/bin/space_feed_proof
+        run: result-tools/bin/space_feed_proof fdbserver/netphys/tools/heartbeat_golden.csv

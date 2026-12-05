@@ -146,6 +146,10 @@ void SpaceFeed::publishPacket(EntityPacket const& p_packet, uint64_t p_nowUs) {
 	publish(bytes, ENTITY_PACKET_BYTES, p_nowUs);
 }
 
+bool SpaceFeed::beatIsland(IslandHeartbeat const& /*p_heartbeat*/, uint64_t& /*r_sentUs*/, uint64_t /*p_nowUs*/) {
+	return false;
+}
+
 void SpaceFeed::sendTo(SpaceSession& p_session, const uint8_t* p_bytes, size_t p_count, uint64_t p_nowUs) {
 	fz_quic_send_datagram(p_session.quic, p_bytes, p_count);
 	flushSession(p_session, p_nowUs);
