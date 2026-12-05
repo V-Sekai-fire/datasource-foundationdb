@@ -1024,8 +1024,9 @@ int main(int argc, char** argv) {
 		fdb_transaction_destroy(t);
 		return island;
 	};
-	// The STATE frame of the island's cube at p_index: its pose, its motion over the last tick (none when the
-	// island has no previous pose for it) and the authority rows netphysd committed.
+	// The STATE frame of the island's cube at p_index: its pose, its velocity (a held cube's hand's, or its
+	// motion over the last tick, none when the island has no previous pose for it) and the authority rows
+	// netphysd committed.
 	auto cubeFrame = [](Island const& p_island, size_t p_index) {
 		netphys::CubePose const& pose = p_island.poses[p_index];
 		bool stepped = p_island.prevPoses.size() == p_island.poses.size();
@@ -1034,7 +1035,8 @@ int main(int argc, char** argv) {
 		if (pose.gid >= 1 && pose.gid <= p_island.authority.size()) {
 			authority = p_island.authority[pose.gid - 1];
 		}
-		return netphys::frameOfCube(p_island.zone, pose.gid, netphys::motionSample(previous, pose), authority);
+		return netphys::frameOfCube(
+		    p_island.zone, pose.gid, netphys::frameSampleOfCube(p_island.held, previous, pose), authority);
 	};
 	auto bringUpIsland = [&](uint32_t z, uint64_t epoch, uint64_t tick) {
 		Island& island = islandSlot(z);
