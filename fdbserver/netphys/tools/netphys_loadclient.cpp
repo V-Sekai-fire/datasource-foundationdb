@@ -288,12 +288,474 @@ bool parseOptions(int p_count, char** p_arguments, int p_first, LoadOptions& r_o
 
 // ---- the bots -------------------------------------------------------------------------------------------
 
-// No bot is written yet: the run opens no session, so the self-test fails on the session count.
-bool runLoad(LoadOptions const& p_options, netphys::LeafSet const&, LoadSummary& r_summary) {
-	r_summary.sessions = p_options.sessions;
-	r_summary.entitiesPerSession = p_options.entitiesPerSession;
-	r_summary.hertz = p_options.hertz;
-	r_summary.measureSeconds = p_options.measureSeconds;
+constexpr uint64_t REQUEST_TIMEOUT_MICROSECONDS = 400000;
+constexpr int REQUEST_ATTEMPTS = 8;
+constexpr uint64_t CONNECT_TIMEOUT_MICROSECONDS = 10000000;
+constexpr uint64_t GRAB_TIMEOUT_MICROSECONDS = 20000000;
+constexpr double HOLD_HEIGHT_METRES = 0.55;
+constexpr double HOLD_CIRCLE_METRES = 0.05;
+constexpr double HOLD_CIRCLE_HERTZ = 0.5;
+constexpr double PI = 3.141592653589793;
+
+double percentile(std::vector<uint32_t>& r_values, double p_fraction) {
+	if (r_values.empty()) {
+		return 0.0;
+	}
+	size_t index = (size_t)std::floor(p_fraction * (double)(r_values.size() - 1));
+	std::nth_element(r_values.begin(), r_values.begin() + (std::ptrdiff_t)index, r_values.end());
+	return (double)r_values[index];
+}
+
+struct HeldEntity {
+	uint32_t gid = 0;
+	bool held = false;
+	uint64_t nextSendMicroseconds = 0;
+	uint64_t feedPackets = 0;
+	uint64_t firstHlc = 0;
+	uint64_t lastHlc = 0;
+	uint64_t firstSeenMicroseconds = 0;
+	uint64_t lastSeenMicroseconds = 0;
+};
+
+struct BotSession {
+	int socketDescriptor = -1;
+	fz_quic* quic = nullptr;
+	uint16_t localPort = 0;
+	uint32_t player = 0;
+	bool up = false;
+	uint64_t upAtMicroseconds = 0;
+	uint64_t nextWakeMicroseconds = 0;
+	std::vector<HeldEntity> entities;
+	bool requestPending = false;
+	uint8_t requestAction = 0;
+	uint32_t requestGid = 0;
+	uint64_t requestSentMicroseconds = 0;
+	int requestAttempts = 0;
+	size_t nextGrabIndex = 0;
+	uint64_t statesSent = 0;
+	uint64_t slotsMissed = 0;
+	uint64_t feedDatagrams = 0;
+	uint64_t replies = 0;
+	uint64_t requestTimeouts = 0;
+	std::array<uint64_t, 256> grabOutcomes{};
+};
+
+enum class Phase { Connect, Reset, Grab, Stream, Done };
+
+struct LoadRun {
+	LoadOptions options;
+	std::vector<BotSession> bots;
+	Phase phase = Phase::Connect;
+	uint64_t startMicroseconds = 0;
+	uint64_t phaseDeadlineMicroseconds = 0;
+	uint64_t streamStartMicroseconds = 0;
+	uint64_t measureStartMicroseconds = 0;
+	uint64_t measureEndMicroseconds = 0;
+	uint64_t periodMicroseconds = 0;
+	int resetOutcome = -1;
+	std::vector<uint32_t> latenessMicroseconds;
+};
+
+bool insideMeasureWindow(LoadRun const& p_run, uint64_t p_now) {
+	return p_run.measureStartMicroseconds != 0 && p_now >= p_run.measureStartMicroseconds &&
+	       p_now < p_run.measureEndMicroseconds;
+}
+
+// Each held cube circles a few centimetres in the air above its seed slot in netphysd's 4-wide layout, so
+// held cubes never touch. Godot frame (Y up): the slot is MuJoCo (x, y) -> Godot (x, -y).
+void holdTarget(uint32_t p_gid, double p_seconds, double r_target[3]) {
+	uint32_t index = p_gid - 1;
+	uint32_t columnIndex = index % 4;
+	uint32_t rowIndex = index / 4;
+	double column = (double)columnIndex;
+	double row = (double)rowIndex;
+	double slotX = (column - 2.0) * 0.35 + 0.175;
+	double slotY = (row - 2.0) * 0.35 + 0.175;
+	double phase = 2.0 * PI * HOLD_CIRCLE_HERTZ * p_seconds + 0.7 * (double)index;
+	r_target[0] = slotX + HOLD_CIRCLE_METRES * std::cos(phase);
+	r_target[1] = HOLD_HEIGHT_METRES;
+	r_target[2] = -slotY + HOLD_CIRCLE_METRES * std::sin(phase);
+}
+
+void flushBot(BotSession& r_bot, uint64_t p_now) {
+	r_bot.nextWakeMicroseconds = flushEngine(r_bot.quic, r_bot.socketDescriptor, p_now);
+}
+
+void sendRequest(BotSession& r_bot, uint8_t p_action, uint32_t p_zone, uint32_t p_gid, uint64_t p_now) {
+	uint8_t request[netphys::WIRE_REQUEST_BYTES];
+	netphys::encodeRequest(netphys::WireRequest{ p_action, p_zone, p_gid, r_bot.player }, request);
+	fz_quic_send_datagram(r_bot.quic, request, sizeof request);
+	flushBot(r_bot, p_now);
+	r_bot.requestPending = true;
+	r_bot.requestAction = p_action;
+	r_bot.requestGid = p_gid;
+	r_bot.requestSentMicroseconds = p_now;
+	r_bot.requestAttempts++;
+}
+
+// p_outcome is the reply's outcome byte, or -1 when every attempt timed out.
+void finishRequest(LoadRun& r_run, BotSession& r_bot, int p_outcome) {
+	r_bot.requestPending = false;
+	r_bot.requestAttempts = 0;
+	if (p_outcome < 0) {
+		r_bot.requestTimeouts++;
+	}
+	switch (r_bot.requestAction) {
+	case ACTION_RESET:
+		r_run.resetOutcome = p_outcome;
+		break;
+	case netphys::OP_GRAB:
+		if (p_outcome >= 0) {
+			r_bot.grabOutcomes[(size_t)p_outcome]++;
+			r_bot.entities[r_bot.nextGrabIndex].held = p_outcome == netphys::OUT_COMMITTED;
+		}
+		r_bot.nextGrabIndex++;
+		break;
+	default:
+		break;
+	}
+}
+
+void sendState(LoadRun const& p_run, BotSession& r_bot, HeldEntity const& p_entity, uint64_t p_now) {
+	netphys::EntityPacket packet;
+	packet.gid = p_entity.gid;
+	double target[3];
+	holdTarget(p_entity.gid, (double)(p_now - p_run.streamStartMicroseconds) / 1e6, target);
+	for (int axis = 0; axis < 3; axis++) {
+		packet.posUm[axis] = (int64_t)std::llround(target[axis] * 1e6);
+	}
+	packet.hlc = r_bot.statesSent;
+	packet.classOwner = ((uint32_t)CLASS_PROP << 24) | (r_bot.player & 0xffffffu);
+	packet.subIndex = p_run.options.zone;
+	uint8_t bytes[netphys::ENTITY_PACKET_BYTES];
+	netphys::encodeEntityPacket(packet, bytes);
+	fz_quic_send_datagram(r_bot.quic, bytes, sizeof bytes);
+	flushBot(r_bot, p_now);
+}
+
+void handleBotDatagram(LoadRun& r_run, BotSession& r_bot, const uint8_t* p_bytes, size_t p_length, uint64_t p_now) {
+	switch (p_length) {
+	case netphys::WIRE_REPLY_BYTES: {
+		uint8_t outcome = 0;
+		uint32_t gid = 0;
+		netphys::decodeReply(p_bytes, outcome, gid);
+		r_bot.replies++;
+		if (r_bot.requestPending && gid == r_bot.requestGid) {
+			finishRequest(r_run, r_bot, outcome);
+		}
+		break;
+	}
+	case netphys::ENTITY_PACKET_BYTES: {
+		netphys::EntityPacket packet;
+		if (!netphys::decodeEntityPacket(p_bytes, packet) || !insideMeasureWindow(r_run, p_now)) {
+			break;
+		}
+		r_bot.feedDatagrams++;
+		uint32_t firstOwnGid = r_bot.entities.front().gid;
+		if (packet.subIndex != r_run.options.zone || packet.gid < firstOwnGid ||
+		    packet.gid - firstOwnGid >= (uint32_t)r_bot.entities.size()) {
+			break;
+		}
+		HeldEntity& entity = r_bot.entities[packet.gid - firstOwnGid];
+		if (entity.feedPackets == 0) {
+			entity.firstHlc = packet.hlc;
+			entity.firstSeenMicroseconds = p_now;
+		}
+		entity.feedPackets++;
+		entity.lastHlc = packet.hlc;
+		entity.lastSeenMicroseconds = p_now;
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+// Read every queued packet. The engine keeps one datagram, so it is taken before the next packet is read.
+void drainBot(LoadRun& r_run, BotSession& r_bot, uint64_t p_now) {
+	uint8_t packet[2048];
+	uint8_t datagram[FZ_WT_DATAGRAM_MAX];
+	for (int round = 0; round < 1024; round++) {
+		struct sockaddr_in source{};
+		socklen_t sourceLength = sizeof source;
+		ssize_t received =
+		    recvfrom(r_bot.socketDescriptor, packet, sizeof packet, 0, (struct sockaddr*)&source, &sourceLength);
+		if (received <= 0) {
+			break;
+		}
+		fz_quic_incoming(r_bot.quic,
+		                 packet,
+		                 (size_t)received,
+		                 ntohl(source.sin_addr.s_addr),
+		                 ntohs(source.sin_port),
+		                 LOOPBACK_ADDRESS,
+		                 r_bot.localPort,
+		                 p_now);
+		size_t length = fz_quic_take_datagram(r_bot.quic, datagram, sizeof datagram);
+		if (length > 0) {
+			handleBotDatagram(r_run, r_bot, datagram, length, p_now);
+		}
+	}
+	flushBot(r_bot, p_now);
+}
+
+bool openBots(LoadRun& r_run, netphys::LeafSet const& p_leaves, uint64_t p_now) {
+	LoadOptions const& options = r_run.options;
+	r_run.bots.resize((size_t)options.sessions);
+	for (int index = 0; index < options.sessions; index++) {
+		BotSession& bot = r_run.bots[(size_t)index];
+		bot.socketDescriptor = openLoopbackSocket(0, bot.localPort);
+		if (bot.socketDescriptor < 0) {
+			return false;
+		}
+		bot.quic = fz_quic_new(
+		    0, p_leaves.clientCertificate.c_str(), p_leaves.clientKey.c_str(), p_leaves.root.c_str(), p_now);
+		if (bot.quic == nullptr ||
+		    fz_quic_connect(bot.quic, LOOPBACK_ADDRESS, options.serverPort, options.serverName.c_str(), p_now) != 0) {
+			return false;
+		}
+		bot.player = options.playerBase + (uint32_t)index;
+		bot.entities.resize((size_t)options.entitiesPerSession);
+		for (int entityIndex = 0; entityIndex < options.entitiesPerSession; entityIndex++) {
+			bot.entities[(size_t)entityIndex].gid =
+			    options.firstGid + (uint32_t)(index * options.entitiesPerSession + entityIndex);
+		}
+		flushBot(bot, p_now);
+	}
+	return true;
+}
+
+// Stagger every bot's cubes evenly over one period, so the offered load is smooth.
+void scheduleStream(LoadRun& r_run, uint64_t p_now) {
+	size_t botCount = r_run.bots.size();
+	size_t entityCount = (size_t)r_run.options.entitiesPerSession;
+	r_run.streamStartMicroseconds = p_now;
+	r_run.measureStartMicroseconds = p_now + (uint64_t)(r_run.options.warmupSeconds * 1e6);
+	r_run.measureEndMicroseconds = r_run.measureStartMicroseconds + (uint64_t)(r_run.options.measureSeconds * 1e6);
+	for (size_t botIndex = 0; botIndex < botCount; botIndex++) {
+		for (size_t entityIndex = 0; entityIndex < entityCount; entityIndex++) {
+			uint64_t slot = (uint64_t)(entityIndex * botCount + botIndex);
+			r_run.bots[botIndex].entities[entityIndex].nextSendMicroseconds =
+			    p_now + slot * r_run.periodMicroseconds / (uint64_t)(botCount * entityCount);
+		}
+	}
+	r_run.latenessMicroseconds.reserve((size_t)((double)(botCount * entityCount) * r_run.options.hertz *
+	                                            (r_run.options.warmupSeconds + r_run.options.measureSeconds + 1.0)));
+}
+
+void sendDueStates(LoadRun& r_run, BotSession& r_bot, uint64_t p_now) {
+	for (HeldEntity& entity : r_bot.entities) {
+		if (!entity.held || entity.nextSendMicroseconds > p_now) {
+			continue;
+		}
+		while (entity.nextSendMicroseconds + r_run.periodMicroseconds <= p_now) {
+			entity.nextSendMicroseconds += r_run.periodMicroseconds;
+			r_bot.slotsMissed++;
+		}
+		sendState(r_run, r_bot, entity, p_now);
+		if (insideMeasureWindow(r_run, p_now)) {
+			r_bot.statesSent++;
+			r_run.latenessMicroseconds.push_back((uint32_t)(p_now - entity.nextSendMicroseconds));
+		}
+		entity.nextSendMicroseconds += r_run.periodMicroseconds;
+	}
+}
+
+void advancePhase(LoadRun& r_run, uint64_t p_now) {
+	switch (r_run.phase) {
+	case Phase::Connect: {
+		bool allUp = true;
+		for (BotSession& bot : r_run.bots) {
+			if (!bot.up && fz_quic_session(bot.quic) == FZ_WT_UP) {
+				bot.up = true;
+				bot.upAtMicroseconds = p_now;
+			}
+			allUp = allUp && bot.up;
+		}
+		if (allUp || p_now >= r_run.phaseDeadlineMicroseconds) {
+			r_run.phase = r_run.options.resetWorld ? Phase::Reset : Phase::Grab;
+			r_run.phaseDeadlineMicroseconds = p_now + GRAB_TIMEOUT_MICROSECONDS;
+			if (r_run.options.resetWorld && r_run.bots.front().up) {
+				sendRequest(r_run.bots.front(), ACTION_RESET, r_run.options.zone, 0, p_now);
+			}
+		}
+		break;
+	}
+	case Phase::Reset:
+		if (!r_run.bots.front().requestPending) {
+			r_run.phase = Phase::Grab;
+		}
+		break;
+	case Phase::Grab: {
+		bool allDone = true;
+		for (BotSession& bot : r_run.bots) {
+			if (!bot.up) {
+				continue;
+			}
+			if (!bot.requestPending && bot.nextGrabIndex < bot.entities.size()) {
+				sendRequest(bot, netphys::OP_GRAB, r_run.options.zone, bot.entities[bot.nextGrabIndex].gid, p_now);
+			}
+			allDone = allDone && bot.nextGrabIndex >= bot.entities.size();
+		}
+		if (allDone || p_now >= r_run.phaseDeadlineMicroseconds) {
+			r_run.phase = Phase::Stream;
+			scheduleStream(r_run, p_now);
+		}
+		break;
+	}
+	case Phase::Stream:
+		for (BotSession& bot : r_run.bots) {
+			if (bot.up) {
+				sendDueStates(r_run, bot, p_now);
+			}
+		}
+		if (p_now >= r_run.measureEndMicroseconds) {
+			r_run.phase = Phase::Done;
+		}
+		break;
+	case Phase::Done:
+		break;
+	}
+}
+
+void retryRequests(LoadRun& r_run, uint64_t p_now) {
+	for (BotSession& bot : r_run.bots) {
+		if (!bot.requestPending || p_now - bot.requestSentMicroseconds < REQUEST_TIMEOUT_MICROSECONDS) {
+			continue;
+		}
+		if (bot.requestAttempts >= REQUEST_ATTEMPTS) {
+			finishRequest(r_run, bot, -1);
+			continue;
+		}
+		sendRequest(bot, bot.requestAction, r_run.options.zone, bot.requestGid, p_now);
+	}
+}
+
+uint64_t nextDeadline(LoadRun const& p_run, uint64_t p_now) {
+	uint64_t deadline = p_now + 2000;
+	for (BotSession const& bot : p_run.bots) {
+		deadline = std::min(deadline, bot.nextWakeMicroseconds);
+		if (bot.requestPending) {
+			deadline = std::min(deadline, bot.requestSentMicroseconds + REQUEST_TIMEOUT_MICROSECONDS);
+		}
+		if (p_run.phase != Phase::Stream) {
+			continue;
+		}
+		for (HeldEntity const& entity : bot.entities) {
+			if (entity.held) {
+				deadline = std::min(deadline, entity.nextSendMicroseconds);
+			}
+		}
+	}
+	return deadline;
+}
+
+void waitForTraffic(LoadRun& r_run, std::vector<struct pollfd>& r_polls, uint64_t p_now) {
+	uint64_t deadline = nextDeadline(r_run, p_now);
+	uint64_t waitMicroseconds = deadline > p_now ? deadline - p_now : 0;
+	struct timespec timeout{};
+	timeout.tv_sec = (time_t)(waitMicroseconds / 1000000ull);
+	timeout.tv_nsec = (long)(waitMicroseconds % 1000000ull) * 1000L;
+	for (struct pollfd& entry : r_polls) {
+		entry.revents = 0;
+	}
+	int ready = ppoll(r_polls.data(), (nfds_t)r_polls.size(), &timeout, nullptr);
+	uint64_t now = monotonicMicroseconds();
+	for (size_t index = 0; index < r_polls.size() && ready > 0; index++) {
+		if ((r_polls[index].revents & POLLIN) != 0) {
+			drainBot(r_run, r_run.bots[index], now);
+		}
+	}
+	for (BotSession& bot : r_run.bots) {
+		if (bot.nextWakeMicroseconds <= now) {
+			flushBot(bot, now);
+		}
+	}
+}
+
+LoadSummary summarize(LoadRun& r_run) {
+	LoadSummary summary;
+	LoadOptions const& options = r_run.options;
+	summary.sessions = options.sessions;
+	summary.entitiesPerSession = options.entitiesPerSession;
+	summary.hertz = options.hertz;
+	summary.measureSeconds = options.measureSeconds;
+	summary.resetOutcome = r_run.resetOutcome;
+	double feedHertzSum = 0.0;
+	double committedPerEntitySum = 0.0;
+	summary.heldFeedHertzMinimum = -1.0;
+	for (BotSession const& bot : r_run.bots) {
+		if (bot.up) {
+			summary.sessionsUp++;
+			summary.handshakeMillisecondsMaximum = std::max(
+			    summary.handshakeMillisecondsMaximum, (double)(bot.upAtMicroseconds - r_run.startMicroseconds) / 1e3);
+		}
+		summary.grabsCommitted += bot.grabOutcomes[netphys::OUT_COMMITTED];
+		for (size_t outcome = 1; outcome < bot.grabOutcomes.size(); outcome++) {
+			summary.grabsRefused += bot.grabOutcomes[outcome];
+		}
+		summary.requestTimeouts += bot.requestTimeouts;
+		summary.statesSent += bot.statesSent;
+		summary.slotsMissed += bot.slotsMissed;
+		summary.feedDatagrams += bot.feedDatagrams;
+		for (HeldEntity const& entity : bot.entities) {
+			if (!entity.held) {
+				continue;
+			}
+			summary.heldEntities++;
+			double feedHertz = (double)entity.feedPackets / options.measureSeconds;
+			feedHertzSum += feedHertz;
+			summary.heldFeedHertzMinimum =
+			    summary.heldFeedHertzMinimum < 0.0 ? feedHertz : std::min(summary.heldFeedHertzMinimum, feedHertz);
+			double seenSeconds = (double)(entity.lastSeenMicroseconds - entity.firstSeenMicroseconds) / 1e6;
+			double committedPerSecond =
+			    seenSeconds > 0.0 ? (double)(entity.lastHlc - entity.firstHlc) / seenSeconds : 0.0;
+			committedPerEntitySum += committedPerSecond;
+			summary.heldCommittedPerSecondTotal += committedPerSecond;
+		}
+	}
+	summary.heldFeedHertzMinimum = std::max(summary.heldFeedHertzMinimum, 0.0);
+	if (summary.heldEntities > 0) {
+		summary.heldFeedHertzMean = feedHertzSum / (double)summary.heldEntities;
+		summary.heldCommittedPerEntityMean = committedPerEntitySum / (double)summary.heldEntities;
+	}
+	summary.statesPerSecond = (double)summary.statesSent / options.measureSeconds;
+	if (summary.sessionsUp > 0) {
+		summary.feedDatagramsPerSessionPerSecond =
+		    (double)summary.feedDatagrams / (double)summary.sessionsUp / options.measureSeconds;
+	}
+	summary.latenessMicrosecondsMedian = percentile(r_run.latenessMicroseconds, 0.5);
+	summary.latenessMicrosecondsP99 = percentile(r_run.latenessMicroseconds, 0.99);
+	summary.latenessMicrosecondsMaximum = percentile(r_run.latenessMicroseconds, 1.0);
+	return summary;
+}
+
+bool runLoad(LoadOptions const& p_options, netphys::LeafSet const& p_leaves, LoadSummary& r_summary) {
+	LoadRun run;
+	run.options = p_options;
+	run.periodMicroseconds = (uint64_t)std::llround(1e6 / p_options.hertz);
+	run.startMicroseconds = monotonicMicroseconds();
+	run.phaseDeadlineMicroseconds = run.startMicroseconds + CONNECT_TIMEOUT_MICROSECONDS;
+	if (!openBots(run, p_leaves, run.startMicroseconds)) {
+		std::fprintf(stderr, "netphys_loadclient: cannot open %d sessions\n", p_options.sessions);
+		return false;
+	}
+	std::vector<struct pollfd> polls(run.bots.size());
+	for (size_t index = 0; index < run.bots.size(); index++) {
+		polls[index].fd = run.bots[index].socketDescriptor;
+		polls[index].events = POLLIN;
+	}
+	while (run.phase != Phase::Done && g_stopRequested == 0) {
+		uint64_t now = monotonicMicroseconds();
+		advancePhase(run, now);
+		retryRequests(run, now);
+		waitForTraffic(run, polls, now);
+	}
+	r_summary = summarize(run);
+	for (BotSession& bot : run.bots) {
+		fz_quic_free(bot.quic);
+		close(bot.socketDescriptor);
+	}
 	return true;
 }
 
