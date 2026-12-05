@@ -327,6 +327,27 @@
         buildInputs = [ self.packages.${system}.fdb-runtime ];
       };
 
+      # .#netphys-txn-contract — the failure contract of seam A's Flow adapter, linked through .#fdb-runtime: the
+      # netphys transaction templates run over MemTxn and over the Flow adapter under the same scripted commit
+      # failures, and must end the same. Its source is the program plus the tree's netphys headers, the adapter
+      # and one fz header, not copies, so a change to any of them rebuilds it and the runtime stays netphys-free.
+      netphysTxnContract = pkgs.stdenv.mkDerivation {
+        pname = "netphys-txn-contract";
+        version = "8.0.1";
+        src = pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = pkgs.lib.fileset.unions [
+            ./packaging/fdb-runtime/netphys-txn-contract
+            ./fdbserver/netphys
+            ./fdbserver/workloads/NetphysFlowTxn.h
+            ./contrib/fz/src/transport/fz_quic.h
+          ];
+        };
+        cmakeDir = "../packaging/fdb-runtime/netphys-txn-contract";
+        nativeBuildInputs = [ pkgs.cmake pkgs.ninja ];
+        buildInputs = [ self.packages.${system}.fdb-runtime ];
+      };
+
       # .#fdb-runtime-asan-probe — the same probe against .#fdb-runtime-asan. CI also runs it with
       # --touch-freed-memory, which AddressSanitizer must stop.
       fdbRuntimeAsanProbe = fdbRuntimeProbe.overrideAttrs (old: {
@@ -807,6 +828,7 @@ EOF
         fdb-runtime-probe = fdbRuntimeProbe;
         fdb-runtime-asan-probe = fdbRuntimeAsanProbe;
         store-tuple-fdbclient-match = storeTupleFdbclientMatch;
+        netphys-txn-contract = netphysTxnContract;
         fdbserver-lib = fdbServerLib;
         fdbserver-lib-probe = fdbServerLibProbe;
         # Plan I layer outputs (sketch; see the derivations in the let block).

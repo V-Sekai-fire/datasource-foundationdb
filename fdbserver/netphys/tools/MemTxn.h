@@ -2,10 +2,11 @@
  * over: seam A's NetphysTxn concept with no FDB and no flow. One store and one serial history, so a commit
  * applies at once, as in the Lean's serialized fold.
  *
- * A test can arm commit faults that reproduce what the FDB client reports: a conflict (1020), a
- * commit_unknown_result (1021) after the writes applied or not, and a transaction timeout (1031). A commit
- * that timed out may still land later, so its writes stay in flight until the test lands or loses them. A
- * late landing is serializable: it applies only if every key the attempt read still holds what it read.
+ * A test can arm commit faults that reproduce what the FDB client reports: a conflict (1020), a stale read
+ * version (1007), a commit_unknown_result (1021) after the writes applied or not, a transaction timeout (1031)
+ * and a cancelled operation (1101). A commit that timed out may still land later, so its writes stay in
+ * flight until the test lands or loses them. A late landing is serializable: it applies only if every key
+ * the attempt read still holds what it read.
  * onError retries what the FDB client retries and fails on a timeout, as fdb_transaction_on_error does.
  * Header-only and flow-free. */
 #ifndef FDBSERVER_NETPHYS_TOOLS_MEMTXN_H
@@ -70,7 +71,9 @@ enum class CommitFault {
 	UNKNOWN_APPLIED, // 1021 after the writes applied
 	UNKNOWN_LOST, // 1021, nothing applied
 	TIMEOUT_IN_FLIGHT, // 1031, nothing applied yet: the commit stays in flight and may land later
-	TIMEOUT_APPLIED // 1031 after the writes applied
+	TIMEOUT_APPLIED, // 1031 after the writes applied
+	TOO_OLD, // 1007, nothing applied
+	CANCELLED // 1101, nothing applied
 };
 
 using MemWrites = std::map<std::string, std::optional<std::string>>; // nullopt == a clear
@@ -172,6 +175,10 @@ struct MemTxn {
 		case CommitFault::TIMEOUT_APPLIED:
 			applyWrites(*store, writes);
 			throw netphys::TxnError{ netphys::TXN_TIMED_OUT };
+		case CommitFault::TOO_OLD:
+			throw netphys::TxnError{ netphys::TXN_TRANSACTION_TOO_OLD };
+		case CommitFault::CANCELLED:
+			throw netphys::TxnError{ netphys::TXN_OPERATION_CANCELLED };
 		}
 		co_return netphys::Unit{};
 	}

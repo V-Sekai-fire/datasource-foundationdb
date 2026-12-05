@@ -108,6 +108,36 @@ jobs:
           if [ "$status" -eq 0 ]; then echo "control: lease mode without a node id exited 0"; exit 1; fi
           grep -q 'netphysd: lease mode (NETPHYSD_LEASE=1) needs a node id' control.log
 
+  netphys-txn-contract:
+    name: netphys-txn-contract
+    runs-on: ubuntu-24.04
+    # As fdb-runtime.yml's fdb-runtime job: if the cache misses, .#fdb-runtime builds here.
+    timeout-minutes: 150
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@526118121621777ccd86f79b04685a9319637641 # v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Nix store cache (GitHub Actions cache)
+        uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
+        with:
+          use-flakehub: false
+          diagnostic-endpoint: ""
+
+      - name: Build the Flow adapter's failure contract against .#fdb-runtime (.#netphys-txn-contract)
+        run: nix build --print-build-logs '.#netphys-txn-contract' -o result-txn-contract
+
+      # Each netphys transaction template that branches on a failure code runs under scripted commit failures
+      # (1020, 1007, 1021, 1031, 1101) over MemTxn and over the Flow adapter, and must end the same way. Its
+      # planted control, an adapter that throws TxnError inside its own Flow coroutine, must lose the claim's 1020.
+      - name: The Flow adapter's failures reach the netphys templates as MemTxn's do
+        run: timeout 300 result-txn-contract/bin/netphys_txn_contract
+
   netphys-tools:
     name: netphys-tools
     runs-on: ubuntu-24.04
