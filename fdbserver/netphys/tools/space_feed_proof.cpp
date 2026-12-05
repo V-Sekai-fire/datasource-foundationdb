@@ -19,8 +19,23 @@
  * packets in one turn, which the node drains together as it drains frames bundled in one packet. All three
  * must reach netphysd, in order.
  *
- * Full state when up (bug G): a client joins a node whose island is at rest. netphysd owes a session every
- * cube once it comes up, and the next island tick sends them all; the client must get all 16 cubes.
+ * Full state when up (bug G): a client joins a node whose islands are all at rest, one, two or three of
+ * them. netphysd owes a session every cube once it comes up, and the next tick of each island sends them
+ * all; the client must get all 16 cubes of each island. The pacer holds back part of that burst, so a
+ * session must keep what it has not sent yet rather than let the next datagram overwrite it.
+ *
+ * Islands settle: three islands wake for a second, every cube of each moving on every tick, then come to
+ * rest. A node sends nothing for a cube at rest, so the last state it sent for each cube is what a page
+ * shows from then on: the client must hold each cube's last state. Every island must beat throughout, with
+ * no heartbeat lost.
+ *
+ * Session outbox: what a session owes its peer, on a link that takes fewer than half of the datagrams the
+ * node puts in it, then on one that takes nothing for two seconds. Each state taken must be its entity's newest, the
+ * outbox must hold at most one state per entity, and every entity's last state must go out. An entity whose state
+ * changes in every step must still go out in its turn, which an outbox that sends the entity changed
+ * longest ago first starves. Replies must go ahead of every state, in order, until they are
+ * REPLY_LIFETIME_US old and not after. A planted FIFO with tail-drop, which holds superseded states and
+ * drops the newest, must fail the same checks.
  *
  * Push runs (a standing queue on the page's 64 Hz pushes): netphysd serves each push with an authority
  * commit on its loop, so it serves only the newest push of a run. In one pass the client sends a GRAB, six
@@ -50,6 +65,7 @@
 #include <cstdio>
 #include <deque>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <set>
 #include <string>
@@ -91,8 +107,39 @@ constexpr uint64_t TOGETHER_END_US = TOGETHER_US + 100 * MILLISECOND_US;
 constexpr uint32_t GRABBING_PLAYER = 7;
 constexpr uint32_t GRABBED_GID = 5;
 
-// Full state when up: how long the client runs after it connects.
+// Full state when up: how long the client runs after it connects, and the most islands a node hosts here.
 constexpr uint64_t FULL_STATE_END_US = START_US + 200 * MILLISECOND_US;
+constexpr uint32_t MOST_ISLANDS = 3;
+
+// Islands settle: when every cube wakes, for how many ticks, and when the client's view is read. A heartbeat
+// lost makes a gap of two periods.
+constexpr uint64_t SETTLE_WAKE_US = START_US + 500 * MILLISECOND_US;
+constexpr int SETTLE_AWAKE_TICKS = 64;
+constexpr uint64_t SETTLE_AWAKE_US = SECOND_US; // no longer than the 64 ticks take
+constexpr uint64_t SETTLE_END_US = SETTLE_WAKE_US + 2 * SECOND_US;
+constexpr uint64_t LOST_HEARTBEAT_GAP_US = 2 * netphys::ISLAND_HEARTBEAT_PERIOD_US;
+
+// Session outbox: the entities (the cubes and heartbeat of three islands), how many get a newer state in
+// each 1 ms step besides the hot one, and how many datagrams the link takes in a step: fewer than half as
+// many until the stall, none during it, and enough to empty the outbox after it. Replies come every 50 ms before the
+// stall, then at the times below, of which the first is REPLY_LIFETIME_US old before the link comes back.
+constexpr uint32_t OUTBOX_ENTITIES = MOST_ISLANDS * (CUBES + 1);
+constexpr uint32_t OUTBOX_PUTS_PER_STEP = 6;
+constexpr uint32_t OUTBOX_TAKES_PER_STEP = OUTBOX_PUTS_PER_STEP / 2;
+constexpr uint32_t OUTBOX_DRAIN_TAKES_PER_STEP = 10;
+constexpr uint32_t OUTBOX_HOT_ENTITY = 1; // also changes in every step
+// Every entity is pending while the link is short, so one goes out in each round of all of them.
+constexpr uint64_t OUTBOX_ROUND_US = (OUTBOX_ENTITIES + OUTBOX_TAKES_PER_STEP - 1) / OUTBOX_TAKES_PER_STEP * STEP_US;
+constexpr uint64_t OUTBOX_STALL_US = SECOND_US;
+constexpr uint64_t OUTBOX_RESUME_US = OUTBOX_STALL_US + 2 * SECOND_US;
+constexpr uint64_t OUTBOX_END_US = OUTBOX_RESUME_US + 200 * MILLISECOND_US;
+constexpr uint64_t OUTBOX_REPLY_PERIOD_US = 50 * MILLISECOND_US;
+constexpr uint64_t OUTBOX_STALL_REPLIES_US[] = { OUTBOX_STALL_US,
+	                                             OUTBOX_STALL_US + 600 * MILLISECOND_US,
+	                                             OUTBOX_STALL_US + 1400 * MILLISECOND_US,
+	                                             OUTBOX_STALL_US + 1900 * MILLISECOND_US };
+constexpr size_t OUTBOX_REPLY_BYTES = netphys::WIRE_REPLY_BYTES;
+constexpr size_t PLANTED_FIFO_DEPTH = 32; // fz's outgoing queue in fork #65
 
 // Push runs: six pushes on each side of the RELEASE.
 constexpr int PUSHES_PER_RUN = 6;
@@ -180,11 +227,13 @@ struct Network {
 	}
 };
 
-netphys::EntityPacket cubeFrame(uint32_t p_zone, uint32_t p_gid) {
+// p_clock is the tick the state is from, so a client can tell which state of a cube it holds.
+netphys::EntityPacket cubeFrame(uint32_t p_zone, uint32_t p_gid, uint64_t p_clock = 0) {
 	netphys::EntityPacket packet;
 	packet.gid = p_gid;
 	packet.classOwner = (uint32_t)netphys::CLASS_PROP << 24;
 	packet.subIndex = p_zone;
+	packet.hlc = p_clock;
 	return packet;
 }
 
@@ -192,6 +241,7 @@ struct Arrival {
 	uint64_t atUs = 0;
 	uint32_t zone = 0;
 	uint32_t gid = 0;
+	uint64_t clock = 0;
 };
 
 struct HeartbeatArrival {
@@ -259,7 +309,7 @@ struct Client {
 		if (netphys::decodeIslandHeartbeat(bytes, count, heartbeat)) {
 			heartbeats.push_back(HeartbeatArrival{ p_nowUs, heartbeat });
 		} else if (netphys::decodeEntityPacket(bytes, packet) && (packet.classOwner >> 24) == netphys::CLASS_PROP) {
-			arrivals.push_back(Arrival{ p_nowUs, packet.subIndex, packet.gid });
+			arrivals.push_back(Arrival{ p_nowUs, packet.subIndex, packet.gid, packet.hlc });
 		} else {
 			unrouted++;
 		}
@@ -322,6 +372,7 @@ struct Node {
 	std::vector<Served> arrived; // every datagram the sessions took, as a FIFO that serves them all would
 	std::vector<Served> served; // the datagrams netphysd serves
 	std::vector<HeartbeatArrival> built; // every tick's heartbeat, as a sender that beats on every tick sends
+	std::map<std::pair<uint32_t, uint32_t>, uint64_t> lastSent; // each cube's last state, by zone and gid
 
 	// The datagrams the sessions took since the last turn, and those netphysd serves of them.
 	void serve(uint64_t p_nowUs) {
@@ -361,7 +412,8 @@ struct Node {
 				island.awakeTicksLeft = island.awakeTicksLeft > 0 ? island.awakeTicksLeft - 1 : 0;
 				island.fullStateDue = false;
 				for (uint32_t gid = 1; gid <= CUBES; gid++) {
-					feed.publishPacket(cubeFrame(entry.first, gid), p_nowUs);
+					feed.publishPacket(cubeFrame(entry.first, gid, island.simTicks), p_nowUs);
+					lastSent[{ entry.first, gid }] = island.simTicks;
 				}
 			}
 			netphys::IslandHeartbeat heartbeat = netphys::islandHeartbeat(
@@ -640,11 +692,15 @@ bool runSentTogether(netphys::SessionCredentials const& p_credentials,
 	return true;
 }
 
-void proveFullStateWhenUp(netphys::SessionCredentials const& p_credentials, netphys::SessionLeaves const& p_leaves) {
-	std::printf("space_feed_proof: full state when up: a client joins an island at rest\n");
+void proveFullStateWhenUp(netphys::SessionCredentials const& p_credentials,
+                          netphys::SessionLeaves const& p_leaves,
+                          uint32_t p_islands) {
+	std::printf("space_feed_proof: full state when up: a client joins %u islands at rest\n", p_islands);
 	Network network;
 	Node node(network);
-	node.islands[FIRST_ZONE] = HostedIsland{};
+	for (uint32_t zone = FIRST_ZONE; zone < FIRST_ZONE + p_islands; zone++) {
+		node.islands[zone] = HostedIsland{};
+	}
 	std::vector<Client> clients(1);
 	clients[0].localPort = 50041;
 	if (!clients[0].connect(p_leaves, START_US)) {
@@ -663,15 +719,25 @@ void proveFullStateWhenUp(netphys::SessionCredentials const& p_credentials, netp
 		node.streamIslands(nowUs);
 		sendFromClients(network, clients, nowUs);
 	}
-	size_t cubes = clients[0].cubesBetween(FIRST_ZONE, START_US, FULL_STATE_END_US);
+	size_t cubes = 0;
+	std::string perZone;
+	for (uint32_t zone = FIRST_ZONE; zone < FIRST_ZONE + p_islands; zone++) {
+		size_t zoneCubes = clients[0].cubesBetween(zone, START_US, FULL_STATE_END_US);
+		cubes += zoneCubes;
+		perZone += (perZone.empty() ? "" : ", ") + std::string("zone ") + std::to_string(zone) + " " +
+		           std::to_string(zoneCubes);
+	}
+	char check[96];
 	char detail[256];
+	std::snprintf(check, sizeof check, "a session that comes up gets every cube of %u islands at rest", p_islands);
 	std::snprintf(detail,
 	              sizeof detail,
-	              "up %llu ms after it connected; %zu of %u cubes",
+	              "up %llu ms after it connected; %zu of %u cubes (%s)",
 	              clients[0].upUs == 0 ? 0ULL : (unsigned long long)((clients[0].upUs - START_US) / MILLISECOND_US),
 	              cubes,
-	              CUBES);
-	report(clients[0].upUs != 0 && cubes == CUBES, "a session that comes up gets every cube at rest", detail);
+	              CUBES * p_islands,
+	              perZone.c_str());
+	report(clients[0].upUs != 0 && cubes == (size_t)CUBES * p_islands, check, detail);
 	freeClients(clients);
 }
 
@@ -1037,6 +1103,297 @@ void proveIslandHeartbeat(netphys::SessionCredentials const& p_credentials, netp
 	freeClients(clients);
 }
 
+// The widest gap in p_heartbeats over the window from p_fromUs to p_toUs, its ends included.
+uint64_t widestGapOver(std::vector<HeartbeatArrival> const& p_heartbeats, uint64_t p_fromUs, uint64_t p_toUs) {
+	uint64_t previousUs = p_fromUs;
+	uint64_t widestUs = 0;
+	for (HeartbeatArrival const& arrival : p_heartbeats) {
+		widestUs = std::max(widestUs, arrival.atUs - previousUs);
+		previousUs = arrival.atUs;
+	}
+	return std::max(widestUs, p_toUs - previousUs);
+}
+
+void proveIslandsSettle(netphys::SessionCredentials const& p_credentials, netphys::SessionLeaves const& p_leaves) {
+	std::printf("space_feed_proof: islands settle: three islands wake for a second, then come to rest\n");
+	Network network;
+	Node node(network);
+	for (uint32_t zone = FIRST_ZONE; zone < FIRST_ZONE + MOST_ISLANDS; zone++) {
+		node.islands[zone] = HostedIsland{};
+	}
+	std::vector<Client> clients(1);
+	clients[0].localPort = 50061;
+	if (!clients[0].connect(p_leaves, START_US)) {
+		report(false, "clients connect", "an fz client could not connect");
+		freeClients(clients);
+		return;
+	}
+	size_t mostPending = 0;
+	for (uint64_t nowUs = START_US; nowUs <= SETTLE_END_US; nowUs += STEP_US) {
+		network.nowUs = nowUs;
+		feedEntropy();
+		deliver(network, node, clients, p_credentials, nowUs);
+		node.feed.flush(nowUs);
+		node.feed.reapClosed();
+		node.armFullState();
+		node.serve(nowUs);
+		if (nowUs == SETTLE_WAKE_US) {
+			for (std::pair<const uint32_t, HostedIsland>& entry : node.islands) {
+				entry.second.awakeTicksLeft = SETTLE_AWAKE_TICKS;
+			}
+		}
+		node.streamIslands(nowUs);
+		for (std::pair<const uint64_t, netphys::SpaceSession>& entry : node.feed) {
+			mostPending = std::max(mostPending, entry.second.outbox.pendingStates());
+		}
+		sendFromClients(network, clients, nowUs);
+	}
+	Client const& client = clients[0];
+	std::map<std::pair<uint32_t, uint32_t>, uint64_t> held; // the state the client holds of each cube
+	for (Arrival const& arrival : client.arrivals) {
+		held[{ arrival.zone, arrival.gid }] = arrival.clock;
+	}
+	std::string stale;
+	size_t holding = 0;
+	for (std::pair<const std::pair<uint32_t, uint32_t>, uint64_t> const& sent : node.lastSent) {
+		auto found = held.find(sent.first);
+		if (found != held.end() && found->second == sent.second) {
+			holding++;
+		} else if (stale.size() < 160) {
+			stale += " " + std::to_string(sent.first.first) + "/" + std::to_string(sent.first.second);
+		}
+	}
+	char detail[512];
+	std::snprintf(detail,
+	              sizeof detail,
+	              "%zu of %zu cubes hold the last state sent;%s%s",
+	              holding,
+	              node.lastSent.size(),
+	              stale.empty() ? "" : " not (zone/gid):",
+	              stale.c_str());
+	report(client.upUs != 0 && node.lastSent.size() == (size_t)MOST_ISLANDS * CUBES && holding == node.lastSent.size(),
+	       "each cube holds the state it came to rest in",
+	       detail);
+
+	std::string gaps;
+	bool noneLost = client.upUs != 0;
+	for (uint32_t zone = FIRST_ZONE; zone < FIRST_ZONE + MOST_ISLANDS; zone++) {
+		uint64_t toUs = SETTLE_WAKE_US + SETTLE_AWAKE_US;
+		std::vector<HeartbeatArrival> beats = heartbeatsOf(client.heartbeats, zone, SETTLE_WAKE_US, toUs);
+		uint64_t widestUs = widestGapOver(beats, SETTLE_WAKE_US, toUs);
+		noneLost = noneLost && widestUs < LOST_HEARTBEAT_GAP_US;
+		gaps += (gaps.empty() ? "" : "; ") + std::string("zone ") + std::to_string(zone) + " " +
+		        std::to_string(beats.size()) + ", widest gap " + std::to_string(widestUs / MILLISECOND_US) + " ms";
+	}
+	std::snprintf(detail, sizeof detail, "heartbeats in the awake second: %s", gaps.c_str());
+	report(noneLost, "no island loses a heartbeat while three islands are awake", detail);
+
+	std::snprintf(detail, sizeof detail, "at most %zu pending, for %u entities", mostPending, OUTBOX_ENTITIES);
+	report(mostPending <= OUTBOX_ENTITIES, "a session's outbox holds at most one state per entity", detail);
+	freeClients(clients);
+}
+
+uint64_t littleEndian(const uint8_t* p_bytes, size_t p_count) {
+	uint64_t value = 0;
+	for (size_t index = 0; index < p_count; index++) {
+		value |= (uint64_t)p_bytes[index] << (8 * index);
+	}
+	return value;
+}
+
+void putLittleEndian(uint64_t p_value, size_t p_count, uint8_t* r_bytes) {
+	for (size_t index = 0; index < p_count; index++) {
+		r_bytes[index] = (uint8_t)(p_value >> (8 * index));
+	}
+}
+
+// Entity p_index of the outbox run: the heartbeat, then the cubes, of each island in turn.
+netphys::SessionOutbox::Entity outboxEntity(uint32_t p_index) {
+	uint32_t zone = FIRST_ZONE + p_index / (CUBES + 1);
+	uint32_t member = p_index % (CUBES + 1);
+	return member == 0 ? netphys::SessionOutbox::Entity{ netphys::CLASS_COMMAND, zone, 0 }
+	                   : netphys::SessionOutbox::Entity{ netphys::CLASS_PROP, zone, member };
+}
+
+// The planted defect: one FIFO for states and replies that drops the newest datagram when it is full.
+class PlantedFifo {
+public:
+	void putState(netphys::SessionOutbox::Entity const& /*p_entity*/, const uint8_t* p_bytes, size_t p_count) {
+		put(p_bytes, p_count);
+	}
+	void putReply(const uint8_t* p_bytes, size_t p_count, uint64_t /*p_nowUs*/) { put(p_bytes, p_count); }
+	size_t take(uint8_t* r_out, size_t p_capacity, uint64_t /*p_nowUs*/) {
+		if (queue.empty() || queue.front().size() > p_capacity) {
+			return 0;
+		}
+		size_t count = queue.front().size();
+		std::copy(queue.front().begin(), queue.front().end(), r_out);
+		queue.pop_front();
+		return count;
+	}
+	size_t pendingStates() const { return queue.size(); }
+
+private:
+	void put(const uint8_t* p_bytes, size_t p_count) {
+		if (queue.size() < PLANTED_FIFO_DEPTH) {
+			queue.emplace_back(p_bytes, p_bytes + p_count);
+		}
+	}
+	std::deque<std::vector<uint8_t>> queue;
+};
+
+struct OutboxReply {
+	uint64_t putUs = 0;
+	uint64_t firstChanceUs = 0; // the first step after its put in which the link takes
+	bool taken = false;
+};
+
+struct OutboxTally {
+	size_t statesTaken = 0;
+	size_t staleStates = 0; // taken when a newer state of the entity had been put
+	size_t mostPending = 0;
+	size_t lastStatesOut = 0; // entities whose last state went out
+	uint64_t hotWidestGapUs = 0; // the hot entity's longest wait to go out while the link is short
+	size_t repliesOutOfTurn = 0; // taken after their first chance, or out of order
+	size_t repliesTooOld = 0; // taken REPLY_LIFETIME_US old or older
+	size_t repliesLost = 0; // younger than REPLY_LIFETIME_US at their first chance, and never taken
+	std::vector<OutboxReply> replies;
+};
+
+// How many datagrams the link takes in the step at p_nowUs.
+uint32_t outboxTakesAt(uint64_t p_nowUs) {
+	if (p_nowUs < OUTBOX_STALL_US) {
+		return OUTBOX_TAKES_PER_STEP;
+	}
+	return p_nowUs < OUTBOX_RESUME_US ? 0 : OUTBOX_DRAIN_TAKES_PER_STEP;
+}
+
+bool outboxReplyDue(uint64_t p_nowUs) {
+	if (p_nowUs < OUTBOX_STALL_US) {
+		return p_nowUs % OUTBOX_REPLY_PERIOD_US == 0;
+	}
+	return std::find(std::begin(OUTBOX_STALL_REPLIES_US), std::end(OUTBOX_STALL_REPLIES_US), p_nowUs) !=
+	       std::end(OUTBOX_STALL_REPLIES_US);
+}
+
+// The outbox run. In each step the node puts its states, then a reply when one is due, and then the link
+// takes what it takes in that step.
+template <class Outbox>
+OutboxTally runOutbox(Outbox& r_outbox) {
+	OutboxTally tally;
+	std::vector<uint64_t> newest(OUTBOX_ENTITIES, 0); // the version of each entity's newest state put
+	std::vector<uint64_t> lastTaken(OUTBOX_ENTITIES, 0);
+	uint64_t version = 0;
+	uint32_t nextEntity = 0;
+	size_t nextReply = 0; // in order, the next reply that may be taken
+	uint64_t hotTakenUs = 0;
+	for (uint64_t nowUs = 0; nowUs <= OUTBOX_END_US; nowUs += STEP_US) {
+		if (nowUs < OUTBOX_RESUME_US) {
+			for (uint32_t put = 0; put < OUTBOX_PUTS_PER_STEP; put++) {
+				uint8_t state[netphys::ENTITY_PACKET_BYTES] = {};
+				putLittleEndian(nextEntity, 4, state);
+				putLittleEndian(++version, 8, state + 4);
+				newest[nextEntity] = version;
+				r_outbox.putState(outboxEntity(nextEntity), state, sizeof state);
+				nextEntity = (nextEntity + 1) % OUTBOX_ENTITIES;
+			}
+			uint8_t hot[netphys::ENTITY_PACKET_BYTES] = {};
+			putLittleEndian(OUTBOX_HOT_ENTITY, 4, hot);
+			putLittleEndian(++version, 8, hot + 4);
+			newest[OUTBOX_HOT_ENTITY] = version;
+			r_outbox.putState(outboxEntity(OUTBOX_HOT_ENTITY), hot, sizeof hot);
+			if (outboxReplyDue(nowUs)) {
+				uint8_t reply[OUTBOX_REPLY_BYTES] = {};
+				putLittleEndian(tally.replies.size(), OUTBOX_REPLY_BYTES, reply);
+				r_outbox.putReply(reply, sizeof reply, nowUs);
+				tally.replies.push_back(
+				    OutboxReply{ nowUs, nowUs < OUTBOX_STALL_US ? nowUs : OUTBOX_RESUME_US, false });
+			}
+		}
+		tally.mostPending = std::max(tally.mostPending, r_outbox.pendingStates());
+		for (uint32_t take = 0; take < outboxTakesAt(nowUs); take++) {
+			uint8_t datagram[FZ_WT_DATAGRAM_MAX];
+			size_t count = r_outbox.take(datagram, sizeof datagram, nowUs);
+			if (count == OUTBOX_REPLY_BYTES) {
+				size_t sequence = littleEndian(datagram, OUTBOX_REPLY_BYTES);
+				OutboxReply& reply = tally.replies[sequence];
+				reply.taken = true;
+				tally.repliesOutOfTurn += nowUs != reply.firstChanceUs || sequence < nextReply ? 1 : 0;
+				tally.repliesTooOld += nowUs - reply.putUs >= netphys::REPLY_LIFETIME_US ? 1 : 0;
+				nextReply = sequence + 1;
+			} else if (count == netphys::ENTITY_PACKET_BYTES) {
+				uint32_t entity = (uint32_t)littleEndian(datagram, 4);
+				uint64_t taken = littleEndian(datagram + 4, 8);
+				tally.statesTaken++;
+				tally.staleStates += taken != newest[entity] ? 1 : 0;
+				lastTaken[entity] = taken;
+				if (entity == OUTBOX_HOT_ENTITY && nowUs < OUTBOX_STALL_US) {
+					tally.hotWidestGapUs = std::max(tally.hotWidestGapUs, nowUs - hotTakenUs);
+					hotTakenUs = nowUs;
+				}
+			} else {
+				break;
+			}
+		}
+	}
+	for (uint32_t entity = 0; entity < OUTBOX_ENTITIES; entity++) {
+		tally.lastStatesOut += lastTaken[entity] == newest[entity] ? 1 : 0;
+	}
+	tally.hotWidestGapUs = std::max(tally.hotWidestGapUs, OUTBOX_STALL_US - hotTakenUs);
+	for (OutboxReply const& reply : tally.replies) {
+		bool young = reply.firstChanceUs - reply.putUs < netphys::REPLY_LIFETIME_US;
+		tally.repliesLost += young && !reply.taken ? 1 : 0;
+	}
+	return tally;
+}
+
+std::string describeOutbox(OutboxTally const& p_tally) {
+	char text[448];
+	std::snprintf(text,
+	              sizeof text,
+	              "%zu of %zu states taken stale; at most %zu pending for %u entities; %zu of %u entities' last "
+	              "states out; the hot entity waited at most %llu ms (a round is %llu ms); of %zu replies, %zu out "
+	              "of turn, %zu taken too old, %zu young ones lost",
+	              p_tally.staleStates,
+	              p_tally.statesTaken,
+	              p_tally.mostPending,
+	              OUTBOX_ENTITIES,
+	              p_tally.lastStatesOut,
+	              OUTBOX_ENTITIES,
+	              (unsigned long long)(p_tally.hotWidestGapUs / MILLISECOND_US),
+	              (unsigned long long)(OUTBOX_ROUND_US / MILLISECOND_US),
+	              p_tally.replies.size(),
+	              p_tally.repliesOutOfTurn,
+	              p_tally.repliesTooOld,
+	              p_tally.repliesLost);
+	return text;
+}
+
+void proveSessionOutbox() {
+	std::printf("space_feed_proof: session outbox: a link that takes fewer than half the states put, then stalls\n");
+	netphys::SessionOutbox outbox;
+	OutboxTally tally = runOutbox(outbox);
+	std::string detail = describeOutbox(tally);
+	report(tally.statesTaken > 0 && tally.staleStates == 0, "each state taken is its entity's newest", detail.c_str());
+	report(tally.mostPending <= OUTBOX_ENTITIES, "the outbox holds at most one state per entity", detail.c_str());
+	report(tally.lastStatesOut == OUTBOX_ENTITIES, "every entity's last state goes out", detail.c_str());
+	report(tally.hotWidestGapUs <= 2 * OUTBOX_ROUND_US,
+	       "an entity that changes in every step still goes out in its turn",
+	       detail.c_str());
+	report(!tally.replies.empty() && tally.repliesOutOfTurn == 0,
+	       "a reply goes ahead of every state, in order",
+	       detail.c_str());
+	report(tally.repliesTooOld == 0 && tally.repliesLost == 0,
+	       "a reply goes until it is REPLY_LIFETIME_US old, and not after",
+	       detail.c_str());
+	PlantedFifo planted;
+	OutboxTally plantedTally = runOutbox(planted);
+	detail = describeOutbox(plantedTally);
+	report(plantedTally.staleStates > 0 && plantedTally.lastStatesOut < OUTBOX_ENTITIES,
+	       "a planted FIFO with tail-drop sends superseded states and loses last ones",
+	       detail.c_str());
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1067,7 +1424,11 @@ int main(int argc, char** argv) {
 
 	proveHeartbeatCodec(argc > 1 ? argv[1] : "fdbserver/netphys/tools/heartbeat_golden.csv");
 	proveLabCrash(credentials, leaves);
-	proveFullStateWhenUp(credentials, leaves);
+	for (uint32_t islands = 1; islands <= MOST_ISLANDS; islands++) {
+		proveFullStateWhenUp(credentials, leaves, islands);
+	}
+	proveIslandsSettle(credentials, leaves);
+	proveSessionOutbox();
 	proveDatagramsTogether(credentials, leaves);
 	provePushRuns(credentials, leaves);
 	proveIslandHeartbeat(credentials, leaves);
