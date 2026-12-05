@@ -9,9 +9,10 @@
 // the compute path. Build with the host toolchain; it needs only FlowRV.h + the guest ELF.
 //
 //   resident_proof <guest.elf> <scenario>
-//   scenarios: collision | toss | grab | scale | wake | determinism | broadcast
+//   scenarios: collision | toss | grab | scale | wake | determinism | broadcast | holdlease
 #include "fdbserver/netphys/FlowRV.h"
 #include "fdbserver/netphys/IIoDriver.h"
+#include "fdbserver/netphys/NetphysHold.h"
 #include "fdbserver/netphys/NetphysSnapshot.h"
 #include "fdbserver/netphys/netphys_motion_sample.h"
 #include "fdbserver/netphys/tools/MemTxn.h"
@@ -106,6 +107,145 @@ static std::vector<uint8_t> newIn() {
 	wrU32(&in[4], 0);
 	return in;
 }
+
+// The hold lease, with netphysd's hold bookkeeping (NetphysHold.h) between the requests and the guest.
+// Cube 1 is grabbed, held up by a push every 6 ticks as a 10 Hz client does, released, and then pushed
+// again, as when a RELEASE crosses the client's last pushes. Cube 2 is grabbed and held the same way, and
+// then its client goes silent. A hold that only a still hand's keyframes renew must outlast three of them
+// lost in a row, and lapse when four are lost.
+namespace hold_lease {
+
+constexpr uint32_t GRAB_TICK = 20;
+constexpr uint32_t PUSH_PERIOD_TICKS = 6;
+constexpr uint32_t RELEASE_TICK = 100;
+constexpr uint32_t LATE_PUSHES_END_TICK = 160;
+constexpr uint32_t SILENT_TICK = 100; // cube 2's client pushes before this tick only
+constexpr int END_TICK = 340;
+constexpr uint32_t RELEASED_GID = 1;
+constexpr uint32_t SILENT_GID = 2;
+constexpr double RELEASED_HAND[3] = { -0.6, 1.0, 0.0 };
+constexpr double SILENT_HAND[3] = { 0.6, 1.0, 0.0 };
+constexpr double IDENTITY[4] = { 1, 0, 0, 0 };
+constexpr uint32_t KEYFRAME_PERIOD_TICKS = 16; // a still hand's keyframe push, as a send-on-divergence client
+
+struct Script {
+	netphys::HeldHands held;
+	uint32_t lastSilentPushTick = 0;
+	uint32_t silentLapseTick = 0; // 0: never lapsed
+	bool releasedHeldAgain = false; // cube 1 held on a tick after its RELEASE
+};
+Script g_script;
+
+uint32_t playerOf(uint32_t p_gid) {
+	return 7 + p_gid;
+}
+
+// This tick's requests, then netphysd's sim tick: the lapsed holds, a HOLD op per held cube, and the
+// committed ops after them.
+void addTickOps(uint32_t p_tick, TickRec const& p_record, std::vector<uint8_t>& r_in) {
+	Script& script = g_script;
+	if (p_tick == 0) {
+		script = Script{};
+		double layout[7] = { 2, 2, 0, 0, 0, 0, 0 }; // two cubes on the floor, 0.4 m apart
+		addOp(r_in, OP_RESET, 0, layout);
+		return;
+	}
+	std::vector<netphys::WorldOp> committed;
+	if (p_tick == GRAB_TICK) {
+		for (uint32_t gid : { RELEASED_GID, SILENT_GID }) {
+			Pose const& pose = p_record.cubes[gid - 1];
+			netphys::beginHold(script.held, gid, playerOf(gid), pose.pos, pose.quat);
+		}
+	}
+	bool pushTick = p_tick > GRAB_TICK && (p_tick - GRAB_TICK) % PUSH_PERIOD_TICKS == 0;
+	if (pushTick && p_tick < LATE_PUSHES_END_TICK) {
+		netphys::moveHand(script.held, RELEASED_GID, playerOf(RELEASED_GID), RELEASED_HAND, IDENTITY);
+	}
+	if (pushTick && p_tick < SILENT_TICK) {
+		netphys::moveHand(script.held, SILENT_GID, playerOf(SILENT_GID), SILENT_HAND, IDENTITY);
+		script.lastSilentPushTick = p_tick;
+	}
+	if (p_tick == RELEASE_TICK) {
+		committed.push_back(netphys::releaseHold(script.held, RELEASED_GID));
+	}
+	for (uint32_t gid : netphys::lapsedHolds(script.held)) {
+		committed.push_back(netphys::dropHold(script.held, gid));
+		script.silentLapseTick = gid == SILENT_GID ? p_tick : script.silentLapseTick;
+	}
+	if (p_tick > RELEASE_TICK && script.held.contains(RELEASED_GID)) {
+		script.releasedHeldAgain = true;
+	}
+	std::vector<netphys::WorldOp> ops;
+	netphys::appendHoldOps(script.held, ops);
+	ops.insert(ops.end(), committed.begin(), committed.end());
+	for (netphys::WorldOp const& op : ops) {
+		addOp(r_in, op.opcode, op.gid, op.p);
+	}
+}
+
+// The lapse's transaction over MemTxn: it clears the hold and the controls only while the hold row names
+// the holder, or any holder for player 0, advances the clock, and reports the rows it wrote. Returns the
+// cases that went wrong.
+int lapseTransactionFaults() {
+	const uint32_t zone = 3;
+	const uint32_t gid = 5;
+	const uint32_t holder = 8;
+	const uint32_t other = 9;
+	struct Case {
+		uint32_t holdsPlayer; // 0: no hold row
+		uint32_t releasingPlayer;
+		int outcome;
+	};
+	const Case cases[] = {
+		{ holder, holder, netphys::OUT_COMMITTED },
+		{ other, holder, netphys::OUT_DENIED },
+		{ other, 0, netphys::OUT_COMMITTED },
+		{ 0, holder, netphys::OUT_DENIED },
+	};
+	int faults = 0;
+	for (Case const& lapse : cases) {
+		std::map<std::string, std::string> store;
+		if (lapse.holdsPlayer != 0) {
+			store[netphys::detail::authKey(9, zone, gid)] = netphys::detail::valueU32(lapse.holdsPlayer);
+		}
+		store[netphys::detail::authKey(4, zone, gid)] = netphys::detail::valueU32(other);
+		store[netphys::detail::authKey(5, zone, gid)] = netphys::detail::valueU64(3);
+		std::map<std::string, std::string> before = store;
+		MemTxn txn(&store);
+		netphys::CubeAuthority committed;
+		int outcome = valueOr(netphys::releaseLapsedHold(txn, zone, gid, lapse.releasingPlayer, &committed),
+		                      (int)netphys::OUT_ERR);
+		bool cleared = !store.contains(netphys::detail::authKey(9, zone, gid)) &&
+		               !store.contains(netphys::detail::authKey(4, zone, gid)) &&
+		               store[netphys::detail::authKey(5, zone, gid)] == netphys::detail::valueU64(4);
+		bool reported = committed.owner == 0 && committed.clock == 4;
+		bool right =
+		    outcome == lapse.outcome && (outcome == netphys::OUT_COMMITTED ? cleared && reported : store == before);
+		faults += right ? 0 : 1;
+	}
+	return faults;
+}
+
+// Whether a hold, renewed by a GRAB on tick 0 and then only by a still hand's keyframes, outlasts the first
+// p_lost keyframes lost in a row. Each tick runs as netphysd runs it: the push, the lapse check, the HOLD ops.
+bool holdOutlastsLostKeyframes(uint32_t p_lost) {
+	netphys::HeldHands held;
+	netphys::beginHold(held, SILENT_GID, playerOf(SILENT_GID), SILENT_HAND, IDENTITY);
+	std::vector<netphys::WorldOp> ops;
+	for (uint32_t tick = 0; tick <= (p_lost + 1) * KEYFRAME_PERIOD_TICKS; tick++) {
+		bool keyframe = tick > 0 && tick % KEYFRAME_PERIOD_TICKS == 0;
+		if (keyframe && tick / KEYFRAME_PERIOD_TICKS > p_lost) {
+			netphys::moveHand(held, SILENT_GID, playerOf(SILENT_GID), SILENT_HAND, IDENTITY);
+		}
+		if (!netphys::lapsedHolds(held).empty()) {
+			return false;
+		}
+		netphys::appendHoldOps(held, ops);
+	}
+	return true;
+}
+
+} // namespace hold_lease
 
 // Scenario op scripts. Given the tick index and the poses just read, return this tick's committed ops.
 // A RESET on tick 0 selects the scene (ncube + layout). Returns false to request shutdown.
@@ -206,6 +346,9 @@ static bool scriptOps(const std::string& scn,
 			addOp(in, OP_HOLD, 1, p);
 		}
 		// tick >= 230: no HOLD ops -> released; the cube settles from where it was held.
+	} else if (scn == "holdlease") {
+		maxTicks = hold_lease::END_TICK;
+		hold_lease::addTickOps(tick, rec, in);
 	} else if (scn == "settle16") {
 		maxTicks = 240; // the DEFAULT interactive world (no reset): 16 cubes settle into a clean grid
 	} else if (scn == "wake") {
@@ -688,6 +831,67 @@ int main(int argc, char** argv) {
 		           ? "cube FOLLOWS the drag, HOLDS, and settles from there (no snap-back), deterministic"
 		           : "FAIL");
 		return (okA && okB && mism == 0 && converged && settledAtDrag) ? 0 : 1;
+	}
+
+	if (scn == "holdlease") {
+		std::vector<TickRec> a, b;
+		bool okA = runScenario(elf, "holdlease", 0x51, 0, a);
+		hold_lease::Script first = hold_lease::g_script;
+		bool okB = runScenario(elf, "holdlease", 0x52, 0, b);
+		size_t mismatches = 0;
+		if (okA && okB && a.size() == b.size()) {
+			for (size_t index = 0; index < a.size(); index++) {
+				mismatches += a[index].digest != b[index].digest ? 1 : 0;
+			}
+		}
+		if (!okA || a.size() <= (size_t)hold_lease::RELEASE_TICK) {
+			printf("HOLD-LEASE: the run stopped early\n  RESULT: FAIL\n");
+			return 1;
+		}
+		// A cube on the floor rests at its half size; a held cube is near its hand, 1 m up.
+		const double fallenBelow = 0.3;
+		const double heldAbove = 0.5;
+		Pose const& releasedHeld = a[hold_lease::RELEASE_TICK - 1].cubes[hold_lease::RELEASED_GID - 1];
+		Pose const& silentHeld = a[hold_lease::SILENT_TICK - 1].cubes[hold_lease::SILENT_GID - 1];
+		Pose const& releasedEnd = a.back().cubes[hold_lease::RELEASED_GID - 1];
+		Pose const& silentEnd = a.back().cubes[hold_lease::SILENT_GID - 1];
+		bool heldUp = releasedHeld.pos[1] > heldAbove && silentHeld.pos[1] > heldAbove;
+		bool releasedFell = !first.releasedHeldAgain && releasedEnd.pos[1] < fallenBelow;
+		uint32_t lapseAfter = first.silentLapseTick == 0 ? 0 : first.silentLapseTick - first.lastSilentPushTick;
+		bool silentReleased = lapseAfter == netphys::HOLD_LEASE_TICKS && silentEnd.pos[1] < fallenBelow;
+		printf("HOLD-LEASE (a push every %u ticks holds a cube up; a RELEASE or %u silent ticks let it fall)\n",
+		       hold_lease::PUSH_PERIOD_TICKS,
+		       netphys::HOLD_LEASE_TICKS);
+		printf("  held by pushes: cube 1 y=%.3f at tick %u, cube 2 y=%.3f at tick %u -> %s\n",
+		       releasedHeld.pos[1],
+		       hold_lease::RELEASE_TICK - 1,
+		       silentHeld.pos[1],
+		       hold_lease::SILENT_TICK - 1,
+		       heldUp ? "held up" : "NOT HELD");
+		printf("  RELEASE then late pushes: cube 1 %s after its RELEASE, y=%.3f at the end -> %s\n",
+		       first.releasedHeldAgain ? "held again" : "never held",
+		       releasedEnd.pos[1],
+		       releasedFell ? "fell" : "NOT FALLEN");
+		printf("  silent client: last push at tick %u, hold lapsed %u ticks later, cube 2 y=%.3f at the end -> %s\n",
+		       first.lastSilentPushTick,
+		       lapseAfter,
+		       silentEnd.pos[1],
+		       silentReleased ? "released and fell" : "NOT RELEASED");
+		bool outlastsThree = hold_lease::holdOutlastsLostKeyframes(3);
+		bool lapsesAtFour = !hold_lease::holdOutlastsLostKeyframes(4);
+		printf("  a still hand's keyframe every %u ticks: 3 lost in a row -> %s; 4 lost in a row -> %s\n",
+		       hold_lease::KEYFRAME_PERIOD_TICKS,
+		       outlastsThree ? "still held" : "LAPSED",
+		       lapsesAtFour ? "lapsed" : "NOT LAPSED");
+		int transactionFaults = hold_lease::lapseTransactionFaults();
+		printf("  the lapse's transaction over MemTxn: %d of 4 cases wrong -> %s\n",
+		       transactionFaults,
+		       transactionFaults == 0 ? "clears only its holder's hold" : "WRONG");
+		printf("  double-run digest mismatches: %zu\n", mismatches);
+		bool pass = okA && okB && mismatches == 0 && heldUp && releasedFell && silentReleased && outlastsThree &&
+		            lapsesAtFour && transactionFaults == 0;
+		printf("  RESULT: %s\n", pass ? "a hold lasts while pushes come, and ends on RELEASE or a lapse" : "FAIL");
+		return pass ? 0 : 1;
 	}
 
 	int sceneN = 0;
