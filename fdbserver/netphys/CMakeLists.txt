@@ -90,6 +90,19 @@ add_executable(lease_differential tools/lease_differential.cpp)
 target_include_directories(lease_differential PRIVATE ${CMAKE_SOURCE_DIR})
 set_target_properties(lease_differential PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
+# ---- fdb_adapter_proof: netphysd's own FDB adapter over a fake libfdb_c (a test driver, NOT deployed) --
+# NetphysFdbAdapter.h runs over fdb_c functions the gate defines itself, so it links no libfdb_c; it needs
+# only fdb_c.h and its generated option and API-version headers.
+add_executable(fdb_adapter_proof tools/fdb_adapter_proof.cpp)
+target_include_directories(fdb_adapter_proof PRIVATE
+  ${CMAKE_SOURCE_DIR}
+  ${CMAKE_SOURCE_DIR}/bindings/c
+  ${CMAKE_BINARY_DIR}/bindings/c
+  ${CMAKE_BINARY_DIR}/bindings/c/foundationdb)
+add_dependencies(fdb_adapter_proof fdb_c_options)
+target_link_libraries(fdb_adapter_proof PRIVATE Threads::Threads)
+set_target_properties(fdb_adapter_proof PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
 # ---- merge_differential / throw_across_proof: the Stage D merge/split checks (test drivers) ----------
 # merge_differential checks the C++ merge determinism against IslandLease.lean's merge_bit_identical
 # (#74). throw_across_proof drives NetphysMerge.h's 12-tick swept-AABB and shows a thrown body triggers

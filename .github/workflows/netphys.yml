@@ -115,6 +115,9 @@ jobs:
       - name: Build the netphys tools (.#netphys-tools)
         run: nix build --print-build-logs '.#netphys-tools' -o result-tools
 
+      - name: fdb_adapter_proof
+        run: result-tools/bin/fdb_adapter_proof
+
       - name: lease_differential
         run: result-tools/bin/lease_differential
 

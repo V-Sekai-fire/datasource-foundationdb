@@ -236,6 +236,7 @@
       # .#netphys-tools — the header-only netphys gates (differential checks against the Lean oracles and
       # the determinism proofs). No FDB, no network; built with netphysd's cmake flags; CI runs each per PR.
       netphysToolTargets = [
+        "fdb_adapter_proof"
         "lease_differential"
         "merge_differential"
         "route_differential"
