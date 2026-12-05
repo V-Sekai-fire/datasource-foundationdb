@@ -93,6 +93,7 @@ size_t SpaceFeed::reapClosed() {
 	for (auto entry = sessions.begin(); entry != sessions.end();) {
 		if (fz_quic_state(entry->second.quic) == FZ_QUIC_CLOSED) {
 			fz_quic_free(entry->second.quic);
+			sessionsUp.erase(entry->first);
 			entry = sessions.erase(entry);
 			freed++;
 		} else {
@@ -100,6 +101,16 @@ size_t SpaceFeed::reapClosed() {
 		}
 	}
 	return freed;
+}
+
+size_t SpaceFeed::takeSessionsUp() {
+	size_t cameUp = 0;
+	for (std::pair<const uint64_t, SpaceSession>& entry : sessions) {
+		if (fz_quic_session(entry.second.quic) == FZ_WT_UP && sessionsUp.insert(entry.first).second) {
+			cameUp++;
+		}
+	}
+	return cameUp;
 }
 
 void SpaceFeed::collectDatagram(void* p_feed, const uint8_t* p_bytes, size_t p_count) {

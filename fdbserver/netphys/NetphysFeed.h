@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <set>
 #include <vector>
 
 namespace netphys {
@@ -78,6 +79,9 @@ public:
 	// outside every loop over the sessions: nothing else frees a session.
 	size_t reapClosed();
 
+	// How many sessions came up since the last call. Call after reapClosed.
+	size_t takeSessionsUp();
+
 	// The datagrams the sessions that are up received since the last call, in the order they arrived. Call
 	// after reapClosed: each names a session that is held.
 	std::vector<SessionDatagram> takeDatagrams();
@@ -112,6 +116,7 @@ private:
 	DatagramSender send;
 	std::map<uint64_t, SpaceSession> sessions; // keyed by the peer's ip:port
 	std::vector<Arrival> arrivals;
+	std::set<uint64_t> sessionsUp; // the sessions takeSessionsUp has counted
 	uint64_t receivingKey = 0; // the session fz_quic_incoming is feeding
 };
 

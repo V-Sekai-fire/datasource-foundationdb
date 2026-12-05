@@ -9,14 +9,22 @@
 // the compute path. Build with the host toolchain; it needs only FlowRV.h + the guest ELF.
 //
 //   resident_proof <guest.elf> <scenario>
-//   scenarios: collision | toss | grab | scale | wake | determinism
+//   scenarios: collision | toss | grab | scale | wake | determinism | broadcast
 #include "fdbserver/netphys/FlowRV.h"
 #include "fdbserver/netphys/IIoDriver.h"
+#include "fdbserver/netphys/NetphysSnapshot.h"
+#include "fdbserver/netphys/netphys_motion_sample.h"
+#include "fdbserver/netphys/tools/MemTxn.h"
+
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -304,6 +312,271 @@ static double faceAlign(const double* q) {
 	return mx;
 }
 
+// The frames netphysd broadcasts come from the island's memory, and a client that dead-reckons them lands on
+// the island's own path. The real guest lobs a cube (the toss scene); a GRAB comes first and the lob is its
+// RELEASE. Each tick a builder makes the
+// cube's frame, with a MemTxn store holding what the tick committed standing in for FDB. Three checks, each with a
+// planted builder that must fail it:
+//   - each frame carries its tick's pose, rotation codes byte for byte, and the rows rebacApply committed
+//     by then (a planted frame with the rotation of the tick before fails);
+//   - making the frames reads nothing from the store (a planted readback of the rows reads);
+//   - fed the last three frames as net/reconcile.mjs is, the integer position predictor of
+//     netphys_motion_sample.h lands on the cube's own position N ticks later, N = 1..LONGEST_LAG_TICKS,
+//     while the cube flies (a planted frame with velocity zero, the transform row's, misses).
+// A miss is bounded by one velocity code a tick plus 2 um of truncation; on the up axis also by gravity's
+// g dt^2 N(N+1)/2, which a predictor of velocity samples does not carry.
+namespace broadcast_frames {
+
+constexpr uint32_t ZONE = 3;
+constexpr uint32_t GID = 1; // the toss scene's one cube
+constexpr uint32_t PLAYER = 7;
+constexpr uint32_t GRAB_TICK = 10;
+constexpr uint32_t LOB_TICK = 30; // the toss scene's THROW
+constexpr int64_t LONGEST_LAG_TICKS = 4;
+constexpr int UP_AXIS = 1; // Godot frame
+constexpr double GRAVITY = 9.81; // metres per second squared, the guest's
+
+using Builder = netphys::EntityPacket (*)(MemTxn&,
+                                          std::vector<TickRec> const&,
+                                          uint32_t,
+                                          netphys::CubeAuthority const&);
+
+netphys::CubePose cubePose(Pose const& p_pose) {
+	netphys::CubePose pose;
+	std::copy(p_pose.pos, p_pose.pos + 3, pose.pos);
+	std::copy(p_pose.quat, p_pose.quat + 4, pose.quat);
+	pose.gid = p_pose.gid;
+	pose.flags = p_pose.flags;
+	return pose;
+}
+
+// The frame netphysd builds: the tick's pose, its motion over the tick and the rows netphysd committed.
+netphys::EntityPacket memoryFrame(MemTxn& /*p_store*/,
+                                  std::vector<TickRec> const& p_record,
+                                  uint32_t p_tick,
+                                  netphys::CubeAuthority const& p_authority) {
+	netphys::CubePose pose = cubePose(p_record[p_tick].cubes[0]);
+	netphys::CubePose previous = p_tick > 0 ? cubePose(p_record[p_tick - 1].cubes[0]) : pose;
+	return netphys::frameOfCube(ZONE, GID, netphys::motionSample(previous, pose), p_authority);
+}
+
+// Planted: the frame read back from the rows the tick committed, as netphysd built it before.
+netphys::EntityPacket readBackFrame(MemTxn& p_store,
+                                    std::vector<TickRec> const& /*p_record*/,
+                                    uint32_t /*p_tick*/,
+                                    netphys::CubeAuthority const& /*p_authority*/) {
+	using Row = std::optional<netphys::ByteString>;
+	Row owner = valueOr(p_store.get(netphys::detail::authKey(4, ZONE, GID)), Row{});
+	Row clock = valueOr(p_store.get(netphys::detail::authKey(5, ZONE, GID)), Row{});
+	Row transform = valueOr(p_store.get(netphys::detail::authKey(netphys::TF_TAG, ZONE, GID)), Row{});
+	netphys::EntityPacket frame;
+	frame.gid = GID;
+	frame.subIndex = ZONE;
+	frame.classOwner = ((uint32_t)netphys::CLASS_PROP << 24) |
+	                   ((owner.has_value() ? netphys::detail::bigEndianU32(*owner) : 0) & 0xffffff);
+	frame.hlc = clock.has_value() ? netphys::detail::bigEndianU64(*clock) : 0;
+	if (transform.has_value() && transform->size() >= (size_t)netphys::TF_LEN) {
+		NetphysMotionSample sample;
+		netphys_motion_sample_read((const uint8_t*)transform->data(), &sample);
+		for (int axis = 0; axis < 3; axis++) {
+			frame.posUm[axis] = sample.positionMicrometres[axis];
+			frame.vel[axis] = sample.velocityCodes[axis];
+			frame.rot[axis] = sample.rotationCodes[axis];
+		}
+	}
+	return frame;
+}
+
+// Planted: the frame with the rotation codes of the tick before.
+netphys::EntityPacket lateFrame(MemTxn& p_store,
+                                std::vector<TickRec> const& p_record,
+                                uint32_t p_tick,
+                                netphys::CubeAuthority const& p_authority) {
+	netphys::EntityPacket frame = memoryFrame(p_store, p_record, p_tick, p_authority);
+	if (p_tick > 0) {
+		netphys::encodeRotSwingTwist(p_record[p_tick - 1].cubes[0].quat, frame.rot);
+	}
+	return frame;
+}
+
+// Planted: the tick's raw pose with velocity zero, the transform row's.
+netphys::EntityPacket stillFrame(MemTxn& /*p_store*/,
+                                 std::vector<TickRec> const& p_record,
+                                 uint32_t p_tick,
+                                 netphys::CubeAuthority const& p_authority) {
+	netphys::CubePose pose = cubePose(p_record[p_tick].cubes[0]);
+	return netphys::frameOfCube(ZONE, GID, netphys::motionSample(pose, pose), p_authority);
+}
+
+struct Broadcast {
+	std::vector<netphys::EntityPacket> frames;
+	std::vector<netphys::CubeAuthority> committed; // the rows in the store once each tick's requests are in
+	size_t reads = 0; // the store reads made while making the frames
+};
+
+// A request served as netphysd serves it: rebacApply over the store, keeping the rows a commit reports.
+void serveRequest(std::map<std::string, std::string>& r_store, int p_action, netphys::CubeAuthority& r_authority) {
+	MemTxn transaction(&r_store);
+	netphys::CubeAuthority committed;
+	int outcome =
+	    valueOr(netphys::rebacApply(transaction, ZONE, GID, PLAYER, p_action, &committed), (int)netphys::OUT_ERR);
+	if (outcome == netphys::OUT_COMMITTED) {
+		r_authority = committed;
+	}
+}
+
+Broadcast broadcast(std::vector<TickRec> const& p_record, Builder p_builder) {
+	Broadcast result;
+	std::map<std::string, std::string> store;
+	netphys::CubeAuthority authority;
+	for (uint32_t tick = 0; tick < p_record.size(); tick++) {
+		switch (tick) {
+		case GRAB_TICK:
+			serveRequest(store, netphys::ACTION_GRAB, authority);
+			break;
+		case LOB_TICK:
+			serveRequest(store, netphys::ACTION_RELEASE, authority);
+			break;
+		default:
+			break;
+		}
+		uint8_t transform[netphys::TF_LEN];
+		netphys::encodeTransform(cubePose(p_record[tick].cubes[0]), transform);
+		store[netphys::detail::authKey(netphys::TF_TAG, ZONE, GID)] =
+		    std::string((const char*)transform, netphys::TF_LEN);
+		MemTxn view(&store);
+		result.frames.push_back(p_builder(view, p_record, tick, authority));
+		result.reads += view.reads.size();
+		MemTxn audit(&store);
+		std::vector<netphys::CubeAuthority> rows =
+		    valueOr(netphys::readCubeAuthority(audit, ZONE, GID), std::vector<netphys::CubeAuthority>(GID));
+		result.committed.push_back(rows[GID - 1]);
+	}
+	return result;
+}
+
+// The frames that do not carry their tick's pose and the rows committed by then.
+size_t framesOffTheirTick(Broadcast const& p_broadcast, std::vector<TickRec> const& p_record) {
+	size_t off = 0;
+	for (size_t tick = 0; tick < p_record.size(); tick++) {
+		netphys::CubePose pose = cubePose(p_record[tick].cubes[0]);
+		int16_t rotation[3];
+		netphys::encodeRotSwingTwist(pose.quat, rotation);
+		netphys::EntityPacket const& frame = p_broadcast.frames[tick];
+		netphys::CubeAuthority const& committed = p_broadcast.committed[tick];
+		bool matches = frame.gid == GID && frame.subIndex == ZONE && (frame.classOwner & 0xffffff) == committed.owner &&
+		               frame.hlc == committed.clock;
+		for (int axis = 0; axis < 3; axis++) {
+			matches = matches && frame.posUm[axis] == netphys::positionMicrometres(pose.pos[axis]) &&
+			          frame.rot[axis] == rotation[axis];
+		}
+		off += matches ? 0 : 1;
+	}
+	return off;
+}
+
+// The bound on a miss of an axis p_lag ticks ahead, in micrometres.
+double boundUm(int p_axis, int64_t p_lag) {
+	double bound =
+	    (double)NETPHYS_VELOCITY_FULL_SCALE_UM_PER_TICK / NETPHYS_VELOCITY_CODE_FULL_SCALE * (double)p_lag + 2;
+	if (p_axis == UP_AXIS) {
+		double tickSeconds = 1.0 / (double)netphys::TICK_HZ;
+		bound += GRAVITY * tickSeconds * tickSeconds * 1e6 * (double)(p_lag * (p_lag + 1)) / 2;
+	}
+	return bound;
+}
+
+struct Prediction {
+	size_t made = 0;
+	size_t missed = 0;
+	double worstShareOfBound = 0;
+
+	void score(int64_t p_miss, double p_bound) {
+		double share = (double)p_miss / p_bound;
+		made++;
+		missed += share > 1 ? 1 : 0;
+		worstShareOfBound = std::max(worstShareOfBound, share);
+	}
+};
+
+// A client's predictions from the frames through p_tick, as net/reconcile.mjs makes them: the last frame's
+// position plus the displacement over the last three frames' velocity codes, the newest as the target.
+Prediction closure(Broadcast const& p_broadcast, std::vector<TickRec> const& p_record) {
+	Prediction result;
+	for (uint32_t tick = LOB_TICK + 3; tick + LONGEST_LAG_TICKS < p_record.size(); tick++) {
+		bool flying = true;
+		for (uint32_t step = tick - 3; step <= tick + LONGEST_LAG_TICKS; step++) {
+			// the poses the history and the lags span: awake (bit 0 of flags is asleep) and touching nothing
+			flying = flying && p_record[step].ncon == 0 && (p_record[step].cubes[0].flags & 1u) == 0;
+		}
+		if (!flying) {
+			continue;
+		}
+		netphys::EntityPacket const& last = p_broadcast.frames[tick];
+		for (int64_t lag = 1; lag <= LONGEST_LAG_TICKS; lag++) {
+			for (int axis = 0; axis < 3; axis++) {
+				int64_t predicted =
+				    last.posUm[axis] + netphys_predict_displacement_um(p_broadcast.frames[tick - 2].vel[axis],
+				                                                       p_broadcast.frames[tick - 1].vel[axis],
+				                                                       last.vel[axis],
+				                                                       last.vel[axis],
+				                                                       lag);
+				int64_t actual = netphys::positionMicrometres(p_record[tick + lag].cubes[0].pos[axis]);
+				result.score(std::abs(predicted - actual), boundUm(axis, lag));
+			}
+		}
+	}
+	return result;
+}
+
+int run(std::vector<uint8_t> const& p_elf) {
+	std::vector<TickRec> record;
+	if (!runScenario(p_elf, "toss", 0x5eed, 0, record)) {
+		return 1;
+	}
+	Broadcast memory = broadcast(record, memoryFrame);
+	Broadcast readBack = broadcast(record, readBackFrame);
+	Broadcast still = broadcast(record, stillFrame);
+	Broadcast late = broadcast(record, lateFrame);
+	size_t off = framesOffTheirTick(memory, record);
+	size_t lateOff = framesOffTheirTick(late, record);
+	Prediction memoryClosure = closure(memory, record);
+	Prediction stillClosure = closure(still, record);
+	bool framesOnTheirTick = off == 0;
+	bool lateCaught = lateOff > 0;
+	bool noReads = memory.reads == 0;
+	bool readBackCaught = readBack.reads > 0;
+	bool lands = memoryClosure.made > 0 && memoryClosure.missed == 0;
+	bool stillCaught = stillClosure.missed > 0;
+	printf("BROADCAST (a lobbed cube's frames, made each tick from the island's memory)\n");
+	printf("  frames on their tick: %zu of %zu carry the tick's pose and the committed rows -> %s\n",
+	       record.size() - off,
+	       record.size(),
+	       framesOnTheirTick ? "yes" : "NO");
+	printf("  a planted frame with the rotation of the tick before: %zu frames off their tick -> %s\n",
+	       lateOff,
+	       lateCaught ? "caught" : "NOT CAUGHT");
+	printf("  store reads while making the frames: %zu -> %s; a planted readback of the rows: %zu -> %s\n",
+	       memory.reads,
+	       noReads ? "none" : "READS",
+	       readBack.reads,
+	       readBackCaught ? "caught" : "NOT CAUGHT");
+	printf("  closure: %zu of %zu position predictions within the bound, worst %.3f of it -> %s\n",
+	       memoryClosure.made - memoryClosure.missed,
+	       memoryClosure.made,
+	       memoryClosure.worstShareOfBound,
+	       lands ? "lands" : "MISSES");
+	printf("  a planted frame with velocity zero: %zu of %zu predictions missed -> %s\n",
+	       stillClosure.missed,
+	       stillClosure.made,
+	       stillCaught ? "caught" : "NOT CAUGHT");
+	bool pass = framesOnTheirTick && lateCaught && noReads && readBackCaught && lands && stillCaught;
+	printf("  RESULT: %s\n", pass ? "a tick's frames come from memory and dead-reckon onto the island's path" : "FAIL");
+	return pass ? 0 : 1;
+}
+
+} // namespace broadcast_frames
+
 int main(int argc, char** argv) {
 	if (argc < 3) {
 		printf("usage: resident_proof <guest.elf> <scenario>\n");
@@ -313,6 +586,10 @@ int main(int argc, char** argv) {
 	std::vector<uint8_t> elf((std::istreambuf_iterator<char>(f)), {});
 	std::string scn = argv[2];
 	bool anyFinite = true;
+
+	if (scn == "broadcast") {
+		return broadcast_frames::run(elf);
+	}
 
 	if (scn == "determinism") {
 		std::vector<TickRec> a, b;

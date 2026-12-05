@@ -19,6 +19,9 @@
  * packets in one turn, which the node drains together as it drains frames bundled in one packet. All three
  * must reach netphysd, in order.
  *
+ * Full state when up (bug G): a client joins a node whose island is at rest. netphysd owes a session every
+ * cube once it comes up, and the next island tick sends them all; the client must get all 16 cubes.
+ *
  * Push runs (a standing queue on the page's 64 Hz pushes): netphysd serves each push with an authority
  * commit on its loop, so it serves only the newest push of a run. In one pass the client sends a GRAB, six
  * pushes, a RELEASE and six more pushes. netphysd must serve the GRAB, the last push before the RELEASE,
@@ -76,6 +79,9 @@ constexpr uint64_t TOGETHER_US = START_US + SECOND_US;
 constexpr uint64_t TOGETHER_END_US = TOGETHER_US + 100 * MILLISECOND_US;
 constexpr uint32_t GRABBING_PLAYER = 7;
 constexpr uint32_t GRABBED_GID = 5;
+
+// Full state when up: how long the client runs after it connects.
+constexpr uint64_t FULL_STATE_END_US = START_US + 200 * MILLISECOND_US;
 
 // Push runs: six pushes on each side of the RELEASE.
 constexpr int PUSHES_PER_RUN = 6;
@@ -254,6 +260,7 @@ struct Served {
 // One island as netphysd hosts it.
 struct HostedIsland {
 	int awakeTicksLeft = 0; // every cube is awake for this many ticks
+	bool fullStateDue = false; // the next tick sends every cube, at rest or not (netphysd's forceBroadcast)
 };
 
 // Node A: its feed and islands, and the part of netphysd's loop turn after the UDP drain.
@@ -282,7 +289,18 @@ struct Node {
 		}
 	}
 
-	// The island ticks when one is due: each awake cube goes to every session that is up.
+	// A session that came up is owed every cube, so the next tick of each island sends them all.
+	void armFullState() {
+		if (feed.takeSessionsUp() == 0) {
+			return;
+		}
+		for (std::pair<const uint32_t, HostedIsland>& entry : islands) {
+			entry.second.fullStateDue = true;
+		}
+	}
+
+	// The island ticks when one is due: each awake cube, or every cube when the full state is due, goes to
+	// every session that is up.
 	void streamIslands(uint64_t p_nowUs) {
 		if (p_nowUs - lastTickUs < ISLAND_TICK_US) {
 			return;
@@ -290,10 +308,11 @@ struct Node {
 		lastTickUs = p_nowUs;
 		for (std::pair<const uint32_t, HostedIsland>& entry : islands) {
 			HostedIsland& island = entry.second;
-			if (island.awakeTicksLeft == 0) {
+			if (island.awakeTicksLeft == 0 && !island.fullStateDue) {
 				continue;
 			}
-			island.awakeTicksLeft--;
+			island.awakeTicksLeft = island.awakeTicksLeft > 0 ? island.awakeTicksLeft - 1 : 0;
+			island.fullStateDue = false;
 			for (uint32_t gid = 1; gid <= CUBES; gid++) {
 				feed.publishPacket(cubeFrame(entry.first, gid), p_nowUs);
 			}
@@ -429,6 +448,7 @@ void proveLabCrash(netphys::SessionCredentials const& p_credentials, netphys::Se
 		observeBeforeReap(node.feed, watches, nowUs);
 		node.feed.reapClosed();
 		observeAfterReap(node.feed, watches, nowUs);
+		node.armFullState();
 		node.serve(nowUs);
 		if (nowUs == STALE_LEAVES_US) {
 			std::printf("space_feed_proof: the stale client leaves at %llu ms\n",
@@ -552,6 +572,7 @@ bool runSentTogether(netphys::SessionCredentials const& p_credentials,
 		deliver(r_network, r_node, clients, p_credentials, nowUs);
 		r_node.feed.flush(nowUs);
 		r_node.feed.reapClosed();
+		r_node.armFullState();
 		r_node.serve(nowUs);
 		r_node.streamIslands(nowUs);
 		if (nowUs == TOGETHER_US) {
@@ -565,6 +586,41 @@ bool runSentTogether(netphys::SessionCredentials const& p_credentials,
 	r_client.upUs = clients[0].upUs;
 	freeClients(clients);
 	return true;
+}
+
+void proveFullStateWhenUp(netphys::SessionCredentials const& p_credentials, netphys::SessionLeaves const& p_leaves) {
+	std::printf("space_feed_proof: full state when up: a client joins an island at rest\n");
+	Network network;
+	Node node(network);
+	node.islands[FIRST_ZONE] = HostedIsland{};
+	std::vector<Client> clients(1);
+	clients[0].localPort = 50041;
+	if (!clients[0].connect(p_leaves, START_US)) {
+		report(false, "clients connect", "an fz client could not connect");
+		freeClients(clients);
+		return;
+	}
+	for (uint64_t nowUs = START_US; nowUs <= FULL_STATE_END_US; nowUs += STEP_US) {
+		network.nowUs = nowUs;
+		feedEntropy();
+		deliver(network, node, clients, p_credentials, nowUs);
+		node.feed.flush(nowUs);
+		node.feed.reapClosed();
+		node.armFullState();
+		node.serve(nowUs);
+		node.streamIslands(nowUs);
+		sendFromClients(network, clients, nowUs);
+	}
+	size_t cubes = clients[0].cubesBetween(FIRST_ZONE, START_US, FULL_STATE_END_US);
+	char detail[256];
+	std::snprintf(detail,
+	              sizeof detail,
+	              "up %llu ms after it connected; %zu of %u cubes",
+	              clients[0].upUs == 0 ? 0ULL : (unsigned long long)((clients[0].upUs - START_US) / MILLISECOND_US),
+	              cubes,
+	              CUBES);
+	report(clients[0].upUs != 0 && cubes == CUBES, "a session that comes up gets every cube at rest", detail);
+	freeClients(clients);
 }
 
 void proveDatagramsTogether(netphys::SessionCredentials const& p_credentials, netphys::SessionLeaves const& p_leaves) {
@@ -707,6 +763,7 @@ int main() {
 	credentials.requireClientCertificate = false; // the browser posture
 
 	proveLabCrash(credentials, leaves);
+	proveFullStateWhenUp(credentials, leaves);
 	proveDatagramsTogether(credentials, leaves);
 	provePushRuns(credentials, leaves);
 
