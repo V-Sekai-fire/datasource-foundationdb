@@ -118,10 +118,17 @@ inline WorldOp releaseHold(HeldHands& r_held, uint32_t p_gid) {
 // and the velocity codes a client dead-reckons it with. A held cube carries its hand's velocity codes, which
 // the guest's hand track carries between pushes. Its motion over the tick jumps when a push corrects the
 // hand, and a client would extrapolate the jump. A free cube carries its motion over the tick.
-inline NetphysMotionSample frameSampleOfCube(HeldHands const& /*p_held*/,
+inline NetphysMotionSample frameSampleOfCube(HeldHands const& p_held,
                                              CubePose const& p_previous,
                                              CubePose const& p_current) {
-	return motionSample(p_previous, p_current);
+	NetphysMotionSample sample = motionSample(p_previous, p_current);
+	auto found = p_held.find(p_current.gid);
+	if (found != p_held.end()) {
+		for (int axis = 0; axis < 3; axis++) {
+			sample.velocityCodes[axis] = found->second.velocityCodes[axis];
+		}
+	}
+	return sample;
 }
 
 // The cubes whose hold has lapsed.
