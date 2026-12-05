@@ -38,10 +38,10 @@ jobs:
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
       - name: Install Nix
-        uses: DeterminateSystems/determinate-nix-action@d807decd753207f0fad037e6bef17ded35c92b04 # v3.24.5
+        uses: DeterminateSystems/determinate-nix-action@v3
 
       - name: Nix store cache (FlakeHub Cache)
-        uses: DeterminateSystems/flakehub-cache-action@208b5513a5ebfdf1a10edbd6024fab3b403b66da # v3.24.5
+        uses: DeterminateSystems/flakehub-cache-action@main
         with:
           diagnostic-endpoint: ""
 
@@ -131,10 +131,10 @@ jobs:
           python3 .github/scripts/check_netphys_vendor_names.py
 
       - name: Install Nix
-        uses: DeterminateSystems/determinate-nix-action@d807decd753207f0fad037e6bef17ded35c92b04 # v3.24.5
+        uses: DeterminateSystems/determinate-nix-action@v3
 
       - name: Nix store cache (FlakeHub Cache)
-        uses: DeterminateSystems/flakehub-cache-action@208b5513a5ebfdf1a10edbd6024fab3b403b66da # v3.24.5
+        uses: DeterminateSystems/flakehub-cache-action@main
         with:
           diagnostic-endpoint: ""
 
