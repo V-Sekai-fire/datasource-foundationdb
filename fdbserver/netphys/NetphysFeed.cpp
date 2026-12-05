@@ -55,6 +55,9 @@ bool issueSessionLeaves(fz_ca* p_ca, int64_t p_now, int64_t p_seconds, SessionLe
 SpaceFeed::SpaceFeed(uint32_t p_localIp, uint16_t p_localPort, DatagramSender p_send)
   : localIp(p_localIp), localPort(p_localPort), send(std::move(p_send)) {}
 
+SpaceFeed::SpaceFeed(uint32_t p_localIp, uint16_t p_localPort, DatagramsReady p_ready)
+  : localIp(p_localIp), localPort(p_localPort), ready(std::move(p_ready)) {}
+
 SpaceFeed::~SpaceFeed() {
 	for (std::pair<const uint64_t, SpaceSession>& entry : sessions) {
 		fz_quic_free(entry.second.quic);
@@ -226,6 +229,10 @@ void SpaceFeed::flush(uint64_t p_nowUs) {
 }
 
 void SpaceFeed::flushSession(SpaceSession& p_session, uint64_t p_nowUs) {
+	if (!send) {
+		ready();
+		return;
+	}
 	uint8_t buffer[2048];
 	for (int round = 0; round < 64; round++) {
 		size_t count = 0;
@@ -237,6 +244,23 @@ void SpaceFeed::flushSession(SpaceSession& p_session, uint64_t p_nowUs) {
 		}
 		send(toIp, toPort, buffer, count);
 	}
+}
+
+size_t SpaceFeed::prepare(uint64_t p_nowUs, uint8_t* r_out, size_t p_capacity, uint32_t* r_toIp, uint16_t* r_toPort) {
+	// By key, not by iterator: reapClosed may have erased the session taken last.
+	auto entry = sessions.upper_bound(preparedKey);
+	for (size_t tried = 0; tried < sessions.size(); tried++, ++entry) {
+		if (entry == sessions.end()) {
+			entry = sessions.begin();
+		}
+		size_t count = 0;
+		fz_quic_prepare(entry->second.quic, p_nowUs, r_out, p_capacity, &count, r_toIp, r_toPort);
+		if (count != 0) {
+			preparedKey = entry->first;
+			return count;
+		}
+	}
+	return 0;
 }
 
 uint64_t SpaceFeed::untilNextWakeUs(uint64_t p_nowUs, uint64_t p_capUs) {

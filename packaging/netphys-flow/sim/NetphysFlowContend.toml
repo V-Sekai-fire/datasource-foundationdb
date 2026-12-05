@@ -1,0 +1,10 @@
+# Three owner loops on three simulated tester machines contend for one island's lease:
+#   netphys_flow_sim -r simulation -s <seed> -b off -f NetphysFlowContend.toml
+[[test]]
+testTitle = 'NetphysFlowContend'
+
+    [[test.workload]]
+    testName = 'NetphysFlowContend'
+    zone = 7778
+    rounds = 4
+    ticksPerRound = 4

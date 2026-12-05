@@ -1,0 +1,190 @@
+name: netphys-flow
+
+# Stage 1a of the Flow-runtime port: netphysd moving onto FoundationDB's own runtime (NativeAPI, Net2, Flow
+# coroutine actors), built apart from the fork against the cached exports, with no recompile of FoundationDB.
+# This workflow is the gate for that port.
+#
+#   - netphysd-flow builds .#netphysd-flow against .#fdb-runtime and runs netphysd_flow, the server's first cut:
+#     the space's WebTransport edge (fz and libnetphys) on Net2 sockets, with no cluster and no CA seed file. It
+#     must serve, take a datagram and stop, with no SevError in its trace files. Then the edge's gate,
+#     netphys_flow_edge_proof: a burst of states for one cube behind a held send must leave as at most one
+#     state, the newest, and a reply held past the client's reply timeout must not go (no bufferbloat).
+#   - netphysd-flow-sim builds .#netphysd-flow-sim against .#fdbserver-lib and runs the owner loop's simulation
+#     twin under `-r simulation`: the netphys lease and tick-chain templates over FlowTxnAdapter claim the
+#     island and commit fenced ticks. Then the contention twin: three owner loops on three simulated tester
+#     machines race for one lease each round; one claim per epoch, every loser's 1020 ends as claimed=0, every
+#     superseded winner is fenced, and every node runs every round. Two runs with one seed print one Unseed, and
+#     an adapter that throws TxnError inside its own Flow coroutine must fail the run.
+#   - netphysd-flow-asan builds .#netphysd-flow-asan against .#fdb-runtime-asan and runs the Flow twin of the
+#     bug-A gate (fdbserver/netphys/bug-a-fdb-stall-uaf.md), a NativeAPI and Net2 program with a closed-port
+#     coordinator: the lease templates over FlowTxnAdapter stall, are given up, and fail late after their
+#     waiters are gone, and AddressSanitizer must see no resume of a freed frame. Its planted control, a
+#     waiter of CTask's shape freed while its callback is registered, must be caught, or the twin proves
+#     nothing.
+
+on:
+  pull_request:
+    branches:
+      - main
+  merge_group:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  netphysd-flow:
+    name: netphysd-flow
+    runs-on: ubuntu-24.04
+    # As fdb-runtime.yml's fdb-runtime job: if the cache misses, .#fdb-runtime builds here.
+    timeout-minutes: 150
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@526118121621777ccd86f79b04685a9319637641 # v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Nix store cache (GitHub Actions cache)
+        uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
+        with:
+          use-flakehub: false
+          diagnostic-endpoint: ""
+
+      - name: Build the server against .#fdb-runtime (.#netphysd-flow)
+        run: nix build --print-build-logs '.#netphysd-flow' -o result-netphysd-flow
+
+      - name: netphysd_flow serves WebTransport with no cluster and no CA seed file, then stops
+        run: |
+          state="$RUNNER_TEMP/netphysd-flow"
+          mkdir -p "$state" && cd "$state"
+          smoke="$GITHUB_WORKSPACE/.github/scripts/netphysd_flow_smoke.py"
+          # No NETPHYSD_CA_SEED_FILE: the CA seeds itself from the OS, and this run keeps that path tested.
+          NETPHYSD_RUN_SECONDS=5 NETPHYSD_PORT=7443 NETPHYSD_BIND=127.0.0.1 NETPHYSD_TRACE_DIR="$state" \
+            NETPHYSD_CLUSTER_FILE="$state/absent.cluster" \
+            timeout 60 "$GITHUB_WORKSPACE/result-netphysd-flow/bin/netphysd_flow" &
+          server=$!
+          poked=0; python3 "$smoke" poke 127.0.0.1 7443 7444 || poked=$?
+          exited=0; wait "$server" || exited=$?
+          echo "netphysd_flow exit status: $exited"
+          # It logs as FoundationDB's programs do, to JSON trace files, so the check reads its events there.
+          python3 "$smoke" check "$state"
+          if [ "$poked" -ne 0 ] || [ "$exited" -ne 0 ]; then exit 1; fi
+
+      - name: The edge holds no stale state behind a full socket (netphys_flow_edge_proof)
+        run: |
+          state="$RUNNER_TEMP/netphys-flow-edge"
+          mkdir -p "$state" && cd "$state"
+          timeout 60 "$GITHUB_WORKSPACE/result-netphysd-flow/bin/netphys_flow_edge_proof"
+
+  netphysd-flow-sim:
+    name: netphysd-flow-sim
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@526118121621777ccd86f79b04685a9319637641 # v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Nix store cache (GitHub Actions cache)
+        uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
+        with:
+          use-flakehub: false
+          diagnostic-endpoint: ""
+
+      - name: Build the owner loop's simulation twin (.#netphysd-flow-sim)
+        run: nix build --print-build-logs '.#netphysd-flow-sim' -o result-netphysd-flow-sim
+
+      - name: The owner loop claims the island and commits fenced ticks under the simulator
+        run: |
+          twin="$GITHUB_WORKSPACE/result-netphysd-flow-sim"
+          mkdir -p "$RUNNER_TEMP/simulation" && cd "$RUNNER_TEMP/simulation"
+          timeout 900 "$twin/bin/netphys_flow_sim" -r simulation -s 1 -b off \
+            -f "$twin/share/netphys-flow/NetphysFlow.toml" | tee simulation.log
+          grep -F '1 tests passed; 0 tests failed.' simulation.log
+
+      - name: Three owner loops contend for one lease, twice with one seed, and the planted adapter is caught
+        run: |
+          twin="$GITHUB_WORKSPACE/result-netphysd-flow-sim"
+          share="$twin/share/netphys-flow"
+          failed=0
+          for pass in 1 2; do
+            mkdir -p "$RUNNER_TEMP/contend-$pass" && cd "$RUNNER_TEMP/contend-$pass"
+            timeout 900 "$twin/bin/netphys_flow_sim" -r simulation -s 1 -b off -f "$share/NetphysFlowContend.toml" \
+              > contend.log 2>&1 || true
+            grep -E '^netphys_flow_contend:|tests passed|^Unseed' contend.log || true
+            grep -qF '1 tests passed; 0 tests failed.' contend.log || failed=1
+          done
+          unseed1=$(grep '^Unseed' "$RUNNER_TEMP/contend-1/contend.log" || true)
+          unseed2=$(grep '^Unseed' "$RUNNER_TEMP/contend-2/contend.log" || true)
+          if [ -z "$unseed1" ] || [ "$unseed1" != "$unseed2" ]; then
+            echo "the two runs differ: '$unseed1' and '$unseed2'"; failed=1
+          fi
+          mkdir -p "$RUNNER_TEMP/contend-planted" && cd "$RUNNER_TEMP/contend-planted"
+          timeout 900 "$twin/bin/netphys_flow_sim" -r simulation -s 1 -b off \
+            -f "$share/NetphysFlowContendPlanted.toml" > planted.log 2>&1 || true
+          grep -E '^netphys_flow_contend:|tests passed' planted.log || true
+          if grep -qF '1 tests passed; 0 tests failed.' planted.log; then
+            echo "the planted adapter was not caught"; failed=1
+          fi
+          exit "$failed"
+
+  netphysd-flow-asan:
+    name: netphysd-flow-asan
+    runs-on: ubuntu-24.04
+    # As fdb-runtime.yml's fdb-runtime-asan job: if the cache misses, .#fdb-runtime-asan builds here.
+    timeout-minutes: 150
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@526118121621777ccd86f79b04685a9319637641 # v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Nix store cache (GitHub Actions cache)
+        uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
+        with:
+          use-flakehub: false
+          diagnostic-endpoint: ""
+
+      - name: Build the bug-A twin against .#fdb-runtime-asan (.#netphysd-flow-asan)
+        run: nix build --print-build-logs '.#netphysd-flow-asan' -o result-netphysd-flow-asan
+
+      - name: Under AddressSanitizer no lease call resumes a freed frame when it stalls, is given up or fails late
+        run: |
+          mkdir -p "$RUNNER_TEMP/proof" && cd "$RUNNER_TEMP/proof"
+          timeout 120 "$GITHUB_WORKSPACE/result-netphysd-flow-asan/bin/netphys_flow_proof" "$RUNNER_TEMP/proof" \
+            2> proof-asan.log | tee proof.log || { cat proof-asan.log; exit 1; }
+          grep -Fx 'RESULT: OK' proof.log
+
+      - name: The planted resume into a freed frame is caught
+        run: |
+          cd "$RUNNER_TEMP/proof"
+          # The control is CTask's shape: a waiter freed while its callback is still registered, then a late
+          # failure of the future it waited on. If AddressSanitizer does not stop it, the twin above proves nothing.
+          if timeout 120 "$GITHUB_WORKSPACE/result-netphysd-flow-asan/bin/netphys_flow_proof" --planted \
+              "$RUNNER_TEMP/proof" 2> planted-asan.log; then
+            cat planted-asan.log; echo "the planted resume into a freed frame was not caught"; exit 1
+          fi
+          grep -m1 'ERROR: AddressSanitizer: heap-use-after-free' planted-asan.log
