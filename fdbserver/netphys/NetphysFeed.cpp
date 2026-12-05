@@ -87,7 +87,17 @@ bool SpaceFeed::receive(const uint8_t* p_bytes,
 }
 
 size_t SpaceFeed::reapClosed() {
-	return 0;
+	size_t freed = 0;
+	for (auto entry = sessions.begin(); entry != sessions.end();) {
+		if (fz_quic_state(entry->second.quic) == FZ_QUIC_CLOSED) {
+			fz_quic_free(entry->second.quic);
+			entry = sessions.erase(entry);
+			freed++;
+		} else {
+			++entry;
+		}
+	}
+	return freed;
 }
 
 void SpaceFeed::publish(const uint8_t* p_bytes, size_t p_count, uint64_t p_nowUs) {
