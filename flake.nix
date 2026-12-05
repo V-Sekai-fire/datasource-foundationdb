@@ -230,8 +230,9 @@
       });
 
       # The hidama code in this tree, named once: fz, netphys, and the workloads, test files and guests of
-      # FlowQuicUdp, FlowRVStore, HidamaWt, NetphysCompute, NetphysServer and RelEngine. The cut moves it to
-      # the hidama-* repositories. Until then the outputs built from hidamaFreeSource leave it out.
+      # FlowQuicUdp, FlowRVStore, HidamaWt, NetphysCompute, NetphysServer and RelEngine, with the Flow adapter
+      # that NetphysCompute and NetphysServer share. The cut moves it to the hidama-* repositories. Until then
+      # the outputs built from hidamaFreeSource leave it out.
       hidamaPaths = [
         ./contrib/fz
         ./fdbserver/netphys
@@ -251,6 +252,7 @@
         ./fdbserver/workloads/HidamaWt.toml
         ./fdbserver/workloads/NetphysCompute.cpp
         ./fdbserver/workloads/NetphysCompute.toml
+        ./fdbserver/workloads/NetphysFlowTxn.h
         ./fdbserver/workloads/NetphysServer.cpp
         ./fdbserver/workloads/NetphysServer.toml
         ./fdbserver/workloads/RelEngine.cpp
