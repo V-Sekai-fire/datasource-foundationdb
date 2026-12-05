@@ -44,16 +44,127 @@ std::string hexOf(const std::string& p_bytes) {
 	return hex;
 }
 
+std::vector<uint8_t> bytesOf(const std::string& p_text) {
+	return std::vector<uint8_t>(p_text.begin(), p_text.end());
+}
+
 StringRef referenceOf(const std::string& p_text) {
 	return StringRef((const uint8_t*)p_text.data(), (int)p_text.size());
 }
 
-// The cases land with the next commit; until then the gate has nothing to compare and must fail.
+double doubleOfBits(uint64_t p_bits) {
+	double value = 0;
+	std::memcpy(&value, &p_bits, sizeof value);
+	return value;
+}
+
+MatchCase byteStringCase(const std::string& p_name, const std::string& p_value, const std::string& p_knownHex) {
+	return { p_name,
+		     [p_value](Tuple& r_tuple) { r_tuple.append(referenceOf(p_value)); },
+		     { Element::makeBytes(bytesOf(p_value)) },
+		     p_knownHex };
+}
+
+MatchCase stringCase(const std::string& p_name, const std::string& p_utf8, const std::string& p_knownHex) {
+	return { p_name,
+		     [p_utf8](Tuple& r_tuple) { r_tuple.append(Tuple::UnicodeStr(referenceOf(p_utf8))); },
+		     { Element::makeString(bytesOf(p_utf8)) },
+		     p_knownHex };
+}
+
+MatchCase integerCase(const std::string& p_name, int64_t p_value, const std::string& p_knownHex) {
+	return {
+		p_name, [p_value](Tuple& r_tuple) { r_tuple.append(p_value); }, { Element::makeInteger(p_value) }, p_knownHex
+	};
+}
+
+MatchCase int32Case(const std::string& p_name, int32_t p_value) {
+	return { p_name, [p_value](Tuple& r_tuple) { r_tuple.append(p_value); }, { Element::makeInteger(p_value) }, "" };
+}
+
+MatchCase doubleCase(const std::string& p_name, uint64_t p_bits, const std::string& p_knownHex) {
+	return { p_name,
+		     [p_bits](Tuple& r_tuple) { r_tuple.append(doubleOfBits(p_bits)); },
+		     { Element::makeDouble(p_bits) },
+		     p_knownHex };
+}
+
+MatchCase booleanCase(const std::string& p_name, bool p_value, const std::string& p_knownHex) {
+	return {
+		p_name, [p_value](Tuple& r_tuple) { r_tuple.append(p_value); }, { Element::makeBoolean(p_value) }, p_knownHex
+	};
+}
+
 std::vector<MatchCase> matchCases() {
-	return {};
+	std::vector<MatchCase> cases = {
+		byteStringCase("tuple.md byte string", std::string("foo\0bar", 7), "01666f6f00ff62617200"),
+		byteStringCase("empty byte string", "", "0100"),
+		byteStringCase("byte string of zeros", std::string("\0\0", 2), "0100ff00ff00"),
+		byteStringCase("byte string with 0xFF", std::string("\xff\0\xff", 3), "01ff00ffff00"),
+		stringCase("tuple.md unicode string", std::string("F\xc3\x94O\0bar", 8), "0246c3944f00ff62617200"),
+		stringCase("empty string", "", "0200"),
+		stringCase("U+10348, a four-byte scalar", "\xf0\x90\x8d\x88", "02f0908d8800"),
+		stringCase("U+0080", "\xc2\x80", "02c28000"),
+		stringCase("U+07FF", "\xdf\xbf", "02dfbf00"),
+		stringCase("U+0800", "\xe0\xa0\x80", "02e0a08000"),
+		stringCase("U+D7FF", "\xed\x9f\xbf", "02ed9fbf00"),
+		stringCase("U+E000", "\xee\x80\x80", "02ee808000"),
+		stringCase("U+10FFFF", "\xf4\x8f\xbf\xbf", "02f48fbfbf00"),
+		integerCase("tuple.md integer", -5551212, "11ab4b93"),
+		integerCase("zero", 0, "14"),
+		integerCase("one", 1, "1501"),
+		integerCase("minus one", -1, "13fe"),
+		integerCase("255", 255, "15ff"),
+		integerCase("256", 256, "160100"),
+		integerCase("-255", -255, "1300"),
+		integerCase("-256", -256, "12feff"),
+		integerCase("2^32 - 1", 4294967295LL, "18ffffffff"),
+		integerCase("2^32", 4294967296LL, "190100000000"),
+		integerCase("i64 max", std::numeric_limits<int64_t>::max(), "1c7fffffffffffffff"),
+		integerCase("i64 min", std::numeric_limits<int64_t>::min(), "0c7fffffffffffffff"),
+		int32Case("i32 max", std::numeric_limits<int32_t>::max()),
+		int32Case("i32 min", std::numeric_limits<int32_t>::min()),
+		int32Case("i32 minus one", -1),
+		doubleCase("double 0.0", 0x0000000000000000ULL, "218000000000000000"),
+		doubleCase("double -0.0", 0x8000000000000000ULL, "217fffffffffffffff"),
+		doubleCase("double 1.0", 0x3FF0000000000000ULL, "21bff0000000000000"),
+		doubleCase("double -1.0", 0xBFF0000000000000ULL, "21400fffffffffffff"),
+		doubleCase("double +inf", 0x7FF0000000000000ULL, "21fff0000000000000"),
+		doubleCase("double -inf", 0xFFF0000000000000ULL, "21000fffffffffffff"),
+		doubleCase("double NaN", 0x7FF8000000000000ULL, "21fff8000000000000"),
+		doubleCase("double -NaN", 0xFFF8000000000000ULL, "210007ffffffffffff"),
+		doubleCase("double smallest subnormal", 0x0000000000000001ULL, "218000000000000001"),
+		booleanCase("false", false, "26"),
+		booleanCase("true", true, "27"),
+		{ "('foo', 1)",
+		  [](Tuple& r_tuple) { r_tuple.append(Tuple::UnicodeStr("foo"_sr)).append((int64_t)1); },
+		  { Element::makeString(bytesOf("foo")), Element::makeInteger(1) },
+		  "02666f6f001501" },
+		{ "space, relation, key columns",
+		  [](Tuple& r_tuple) {
+		      r_tuple.append((int64_t)0)
+		          .append((int64_t)7)
+		          .append((int64_t)42)
+		          .append(referenceOf(std::string("\0\x01", 2)));
+		  },
+		  { Element::makeInteger(0),
+		    Element::makeInteger(7),
+		    Element::makeInteger(42),
+		    Element::makeBytes(bytesOf(std::string("\0\x01", 2))) },
+		  "141507152a0100ff0100" },
+	};
+	// Every integer width boundary fdbclient can append: +/-(256^n - 1) and +/-256^n for n = 1..7.
+	for (int width = 1; width < 8; width++) {
+		int64_t power = (int64_t)1 << (8 * width);
+		for (int64_t value : { power - 1, power, -(power - 1), -power }) {
+			cases.push_back(integerCase("width boundary " + std::to_string(value), value, ""));
+		}
+	}
+	return cases;
 }
 
 } // namespace
+
 int main() {
 	std::vector<MatchCase> cases = matchCases();
 	size_t mismatches = 0;
