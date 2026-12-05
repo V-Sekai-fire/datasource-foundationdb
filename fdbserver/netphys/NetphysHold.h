@@ -185,6 +185,40 @@ inline void appendHoldOps(HeldHands& r_held, std::vector<WorldOp>& r_ops) {
 	}
 }
 
+// A committed GRAB or TAKE of cube p_gid at its pose: the hold begins there, and the island tick's HOLD op
+// drives the cube, so the guest needs no op of its own.
+inline void appendGrabOps([[maybe_unused]] uint32_t p_gid,
+                          [[maybe_unused]] double const (&p_pos)[3],
+                          [[maybe_unused]] double const (&p_quat)[4],
+                          [[maybe_unused]] std::vector<WorldOp>& r_ops) {}
+
+// An accepted push: it moved the hand, and the island tick's HOLD op drives the cube toward it, so the guest
+// needs no op of its own.
+inline void appendPushOps([[maybe_unused]] HeldHands const& p_held,
+                          [[maybe_unused]] EntityPacket const& p_push,
+                          [[maybe_unused]] std::vector<WorldOp>& r_ops) {}
+
+// The ops an island tick feeds the guest: a HOLD op toward each hand, then the committed ops in commit order.
+// Each hold ages one tick.
+inline std::vector<WorldOp> islandTickOps(HeldHands& r_held, std::vector<WorldOp> const& p_committed) {
+	std::vector<WorldOp> ops;
+	ops.reserve(r_held.size() + p_committed.size());
+	appendHoldOps(r_held, ops);
+	ops.insert(ops.end(), p_committed.begin(), p_committed.end());
+	return ops;
+}
+
+// One tick of the op log, replayed by a hot ghost: its HOLD ops name each held cube and its hand, so a promote
+// keeps each held cube held. The log names no player, so a rebuilt hold has player 0 until its next push.
+inline void replayHoldOps(HeldHands& r_held, std::vector<WorldOp> const& p_ops) {
+	r_held.clear();
+	for (WorldOp const& op : p_ops) {
+		if (op.opcode == WORLD_HOLD) {
+			beginHold(r_held, op.gid, 0, { op.p[0], op.p[1], op.p[2] }, { op.p[3], op.p[4], op.p[5], op.p[6] });
+		}
+	}
+}
+
 } // namespace netphys
 
 #endif // FDBSERVER_NETPHYS_NETPHYSHOLD_H

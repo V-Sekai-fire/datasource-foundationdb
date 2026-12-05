@@ -201,6 +201,11 @@ jobs:
         timeout-minutes: 10
         run: result-tools/bin/resident_proof resident-guest/mjc_world_guest.elf holdsample
 
+      - name: resident_proof holdfeed (netphysd feeds each push as a sample; a ghost replays it and takes over)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: result-tools/bin/resident_proof resident-guest/mjc_world_guest.elf holdfeed
+
       # Last, and run even when a step above failed, so one run reports the feed's gate and the resident ones.
       - name: space_feed_proof
         if: ${{ !cancelled() }}

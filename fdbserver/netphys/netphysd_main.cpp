@@ -1886,6 +1886,7 @@ int main(int argc, char** argv) {
 							pose = island.poses[rgid - 1];
 						}
 						netphys::beginHold(island.held, rgid, rplayer, pose.pos, pose.quat);
+						netphys::appendGrabOps(rgid, pose.pos, pose.quat, island.pendingOps);
 						break;
 					}
 					case 3: // RELEASE: impart the throw velocity from the holder's recent hand motion
@@ -1942,6 +1943,7 @@ int main(int argc, char** argv) {
 					// authoritatively even when the client streams poses slower than 64 Hz -- and the guest's
 					// velocity-limited tracker drives qpos to the drag position (no more snap-back on release).
 					netphys::moveHandToPush(island.held, push);
+					netphys::appendPushOps(island.held, push, island.pendingOps);
 				}
 			}
 		}
@@ -2006,11 +2008,7 @@ int main(int argc, char** argv) {
 					break;
 				}
 			}
-			std::vector<netphys::WorldOp> tickOps;
-			tickOps.reserve(island.held.size() + island.pendingOps.size());
-			netphys::appendHoldOps(island.held, tickOps);
-			for (netphys::WorldOp const& committed : island.pendingOps)
-				tickOps.push_back(committed);
+			std::vector<netphys::WorldOp> tickOps = netphys::islandTickOps(island.held, island.pendingOps);
 			uint64_t digest = 0;
 			island.prevPoses = island.poses; // Stage D: keep last tick's poses for the merge velocity finite-diff
 			int awake = island.core.stepWorldTick(tickOps, island.poses, digest);

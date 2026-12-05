@@ -31,6 +31,7 @@
 #include "fdbserver/netphys/NetphysLease.h" // Stage C: the island-lease + epoch fence (free fns over Txn)
 #include "fdbserver/netphys/NetphysWire.h"
 #include "fdbserver/netphys/RelEngine.h"
+#include "fdbserver/netphys/netphys_hand_track.h"
 
 #include <coroutine> // the carved core is co_await-based; libnetphys must not lean on a consumer for this
 #include <cstdint>
@@ -61,13 +62,22 @@ enum AuthAction : int { ACTION_GRAB = 0, ACTION_TAKE = 1, ACTION_STATE = 2, ACTI
 // issues the NETPHYS_TICK hypercall, and -- once the host writes this tick's committed ops into the INPUT
 // buffer and resumes it -- applies them and runs ONE mj_step with contacts. These layouts are the exact
 // little-endian bytes both sides read/write (guest is lp64d LE; every consumer here is LE too).
-enum WorldOpCode : uint32_t { WORLD_HOLD = 0, WORLD_THROW = 1, WORLD_RESET = 2, WORLD_NOP = 3 };
+enum WorldOpCode : uint32_t {
+	WORLD_HOLD = 0,
+	WORLD_THROW = 1,
+	WORLD_RESET = 2,
+	WORLD_NOP = 3,
+	WORLD_HOLD_SAMPLE = NETPHYS_WORLD_OP_HOLD_SAMPLE
+};
 // One committed op fed to the guest. HOLD: p = hand pos[3] + quat[4] (velocity-limited tracking). THROW/
-// RELEASE: p = linear[3] + angular[3] velocity. RESET: p[0] = cube count (>0), p[1] = layout.
+// RELEASE: p = linear[3] + angular[3] velocity. RESET: p[0] = cube count (>0), p[1] = layout. HOLD_SAMPLE:
+// sample and sampleKind, a held hand's grab pose or push, which the guest dead-reckons (netphys_hand_track.h).
 struct WorldOp {
 	uint32_t opcode = WORLD_NOP;
 	uint32_t gid = 0; // 1-based cube id; ignored for RESET
 	double p[7] = { 0, 0, 0, 0, 0, 0, 0 };
+	NetphysMotionSample sample = {};
+	uint32_t sampleKind = 0;
 };
 // One cube's pose read back from the guest after a step.
 // `flags` is the island-membership wire contract (mjc_world_guest.c packs it at CubePose offset 60):

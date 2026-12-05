@@ -10,7 +10,7 @@
 //
 //   resident_proof <guest.elf> <scenario>
 //   scenarios: collision | toss | grab | scale | wake | determinism | broadcast | holdlease | release | throw |
-//              holdsample
+//              holdsample | holdfeed
 #include "fdbserver/netphys/FlowRV.h"
 #include "fdbserver/netphys/IIoDriver.h"
 #include "fdbserver/netphys/NetphysHold.h"
@@ -112,6 +112,14 @@ static std::vector<uint8_t> newIn() {
 	return in;
 }
 
+// Append netphysd's op as NetphysCore::stepWorldTick lays it out for the guest.
+static void addWorldOp(std::vector<uint8_t>& in, netphys::WorldOp const& op) {
+	size_t offset = in.size();
+	in.resize(offset + OP_BYTES, 0);
+	netphys::world_wire::putWorldOp(&in[offset], op);
+	wrU32(&in[4], rdU32(&in[4]) + 1);
+}
+
 // The hold lease, with netphysd's hold bookkeeping (NetphysHold.h) between the requests and the guest.
 // Cube 1 is grabbed, held up by a push every 6 ticks as a 10 Hz client does, released, and then pushed
 // again, as when a RELEASE crosses the client's last pushes. Cube 2 is grabbed and held the same way, and
@@ -145,8 +153,22 @@ uint32_t playerOf(uint32_t p_gid) {
 	return 7 + p_gid;
 }
 
-// This tick's requests, then netphysd's sim tick: the lapsed holds, a HOLD op per held cube, and the
-// committed ops after them.
+// A still hand's push at p_hand, accepted as netphysd accepts it: the hand moves there and the guest takes it.
+void pushStillHand(netphys::HeldHands& r_held,
+                   uint32_t p_gid,
+                   double const (&p_hand)[3],
+                   std::vector<netphys::WorldOp>& r_ops) {
+	netphys::EntityPacket push;
+	push.gid = p_gid;
+	push.classOwner = ((uint32_t)netphys::CLASS_PROP << 24) | playerOf(p_gid);
+	for (int axis = 0; axis < 3; axis++) {
+		push.posUm[axis] = std::llround(p_hand[axis] * 1e6);
+	}
+	netphys::moveHandToPush(r_held, push);
+	netphys::appendPushOps(r_held, push, r_ops);
+}
+
+// This tick's requests, then netphysd's sim tick: the lapsed holds, then the tick's ops (NetphysHold.h).
 void addTickOps(uint32_t p_tick, TickRec const& p_record, std::vector<uint8_t>& r_in) {
 	Script& script = g_script;
 	if (p_tick == 0) {
@@ -160,14 +182,15 @@ void addTickOps(uint32_t p_tick, TickRec const& p_record, std::vector<uint8_t>& 
 		for (uint32_t gid : { RELEASED_GID, SILENT_GID }) {
 			Pose const& pose = p_record.cubes[gid - 1];
 			netphys::beginHold(script.held, gid, playerOf(gid), pose.pos, pose.quat);
+			netphys::appendGrabOps(gid, pose.pos, pose.quat, committed);
 		}
 	}
 	bool pushTick = p_tick > GRAB_TICK && (p_tick - GRAB_TICK) % PUSH_PERIOD_TICKS == 0;
 	if (pushTick && p_tick < LATE_PUSHES_END_TICK) {
-		netphys::moveHand(script.held, RELEASED_GID, playerOf(RELEASED_GID), RELEASED_HAND, IDENTITY, STILL);
+		pushStillHand(script.held, RELEASED_GID, RELEASED_HAND, committed);
 	}
 	if (pushTick && p_tick < SILENT_TICK) {
-		netphys::moveHand(script.held, SILENT_GID, playerOf(SILENT_GID), SILENT_HAND, IDENTITY, STILL);
+		pushStillHand(script.held, SILENT_GID, SILENT_HAND, committed);
 		script.lastSilentPushTick = p_tick;
 	}
 	if (p_tick == RELEASE_TICK) {
@@ -180,11 +203,8 @@ void addTickOps(uint32_t p_tick, TickRec const& p_record, std::vector<uint8_t>& 
 	if (p_tick > RELEASE_TICK && script.held.contains(RELEASED_GID)) {
 		script.releasedHeldAgain = true;
 	}
-	std::vector<netphys::WorldOp> ops;
-	netphys::appendHoldOps(script.held, ops);
-	ops.insert(ops.end(), committed.begin(), committed.end());
-	for (netphys::WorldOp const& op : ops) {
-		addOp(r_in, op.opcode, op.gid, op.p);
+	for (netphys::WorldOp const& op : netphys::islandTickOps(script.held, committed)) {
+		addWorldOp(r_in, op);
 	}
 }
 
@@ -232,11 +252,10 @@ int lapseTransactionFaults() {
 }
 
 // Whether a hold, renewed by a GRAB on tick 0 and then only by a still hand's keyframes, outlasts the first
-// p_lost keyframes lost in a row. Each tick runs as netphysd runs it: the push, the lapse check, the HOLD ops.
+// p_lost keyframes lost in a row. Each tick runs as netphysd runs it: the push, the lapse check, the tick.
 bool holdOutlastsLostKeyframes(uint32_t p_lost) {
 	netphys::HeldHands held;
 	netphys::beginHold(held, SILENT_GID, playerOf(SILENT_GID), SILENT_HAND, IDENTITY);
-	std::vector<netphys::WorldOp> ops;
 	for (uint32_t tick = 0; tick <= (p_lost + 1) * KEYFRAME_PERIOD_TICKS; tick++) {
 		bool keyframe = tick > 0 && tick % KEYFRAME_PERIOD_TICKS == 0;
 		if (keyframe && tick / KEYFRAME_PERIOD_TICKS > p_lost) {
@@ -245,7 +264,7 @@ bool holdOutlastsLostKeyframes(uint32_t p_lost) {
 		if (!netphys::lapsedHolds(held).empty()) {
 			return false;
 		}
-		netphys::appendHoldOps(held, ops);
+		netphys::islandTickOps(held, {});
 	}
 	return true;
 }
@@ -1019,6 +1038,48 @@ int64_t rotationMissCodes(NetphysMotionSample const& p_hand, NetphysMotionSample
 	return worst;
 }
 
+// The page: the true hand, and its model of the server's hand, from which a thinned page decides when to push.
+struct Page {
+	HandPath path;
+	NetphysHandTrack server = {}; // the server's hand, as the page models it
+	bool thinned = false;
+	double worstMissBetweenPushesUm = 0; // the model against the true hand, on ticks without a push
+
+	// The grab, at the cube's pose: the hand starts there.
+	NetphysMotionSample grab(Pose const& p_cube) {
+		netphys::CubePose cube = broadcast_frames::cubePose(p_cube);
+		NetphysMotionSample pose = netphys::motionSample(cube, cube);
+		std::copy(cube.pos, cube.pos + 3, path.start);
+		std::copy(pose.rotationCodes, pose.rotationCodes + 3, path.startRotationCodes);
+		netphys_hand_track_grab(&server, &pose);
+		return pose;
+	}
+
+	// The hand p_ticksAfterGrab ticks after the grab, in r_hand, and whether the page pushes it: always on the
+	// grab's tick and the release's; between them, a thinned page pushes when its model misses.
+	bool push(uint32_t p_ticksAfterGrab, NetphysMotionSample& r_hand) {
+		if (p_ticksAfterGrab > 0) {
+			netphys_hand_track_tick(&server);
+		}
+		r_hand = path.sample(p_ticksAfterGrab);
+		bool push = true;
+		if (thinned && p_ticksAfterGrab != 0 && p_ticksAfterGrab != HOLD_TICKS) {
+			NetphysMotionSample predicted;
+			netphys_hand_track_predict(&server, &predicted);
+			double miss = positionMissUm(r_hand, predicted);
+			push = miss > POSITION_EPSILON_UM || rotationMissCodes(r_hand, predicted) > ROTATION_EPSILON_CODES ||
+			       server.ticksSinceCorrection >= KEYFRAME_TICKS;
+			if (!push) {
+				worstMissBetweenPushesUm = std::max(worstMissBetweenPushesUm, miss);
+			}
+		}
+		if (push) {
+			netphys_hand_track_correct(&server, &r_hand);
+		}
+		return push;
+	}
+};
+
 void addHoldSample(std::vector<uint8_t>& r_in, uint32_t p_kind, NetphysMotionSample const& p_sample) {
 	size_t offset = r_in.size();
 	r_in.resize(offset + OP_BYTES, 0);
@@ -1055,8 +1116,9 @@ struct Run {
 };
 
 bool hold(std::vector<uint8_t> const& p_elf, Stream p_stream, uint64_t p_seed, Run& r_run) {
-	HandPath path;
-	NetphysHandTrack server; // the server's hand, as the page models it
+	Page page;
+	page.thinned = p_stream == Stream::THINNED || p_stream == Stream::PLANTED_HELD_AT_LAST_PUSH;
+	bool samples = p_stream == Stream::EVERY_TICK || p_stream == Stream::THINNED;
 	NetphysMotionSample lastPush{};
 	OpScript script = [&](uint32_t p_tick, TickRec const& p_poses, std::vector<uint8_t>& r_in) {
 		r_in = newIn();
@@ -1069,34 +1131,15 @@ bool hold(std::vector<uint8_t> const& p_elf, Stream p_stream, uint64_t p_seed, R
 			return p_tick < LAST_TICK;
 		}
 		uint32_t ticksAfterGrab = p_tick - GRAB_TICK;
-		bool samples = p_stream == Stream::EVERY_TICK || p_stream == Stream::THINNED;
-		bool thinned = p_stream == Stream::THINNED || p_stream == Stream::PLANTED_HELD_AT_LAST_PUSH;
-		bool push = true;
 		if (p_tick == GRAB_TICK) {
-			netphys::CubePose cube = broadcast_frames::cubePose(p_poses.cubes[GID - 1]);
-			NetphysMotionSample grab = netphys::motionSample(cube, cube);
-			std::copy(cube.pos, cube.pos + 3, path.start);
-			std::copy(grab.rotationCodes, grab.rotationCodes + 3, path.startRotationCodes);
-			netphys_hand_track_grab(&server, &grab);
+			NetphysMotionSample grab = page.grab(p_poses.cubes[GID - 1]);
 			if (samples) {
 				addHoldSample(r_in, NETPHYS_HOLD_SAMPLE_GRAB, grab);
 			}
-		} else {
-			netphys_hand_track_tick(&server);
 		}
-		NetphysMotionSample hand = path.sample(ticksAfterGrab);
-		if (thinned && p_tick != GRAB_TICK && p_tick != RELEASE_TICK) {
-			NetphysMotionSample predicted;
-			netphys_hand_track_predict(&server, &predicted);
-			double miss = positionMissUm(hand, predicted);
-			push = miss > POSITION_EPSILON_UM || rotationMissCodes(hand, predicted) > ROTATION_EPSILON_CODES ||
-			       server.ticksSinceCorrection >= KEYFRAME_TICKS;
-			if (!push) {
-				r_run.worstMissBetweenPushesUm = std::max(r_run.worstMissBetweenPushesUm, miss);
-			}
-		}
+		NetphysMotionSample hand;
+		bool push = page.push(ticksAfterGrab, hand);
 		if (push) {
-			netphys_hand_track_correct(&server, &hand);
 			lastPush = hand;
 			r_run.pushTicks.push_back(ticksAfterGrab);
 		}
@@ -1119,7 +1162,9 @@ bool hold(std::vector<uint8_t> const& p_elf, Stream p_stream, uint64_t p_seed, R
 		}
 		return true;
 	};
-	return runScript(p_elf, p_seed, script, r_run.record);
+	bool ran = runScript(p_elf, p_seed, script, r_run.record);
+	r_run.worstMissBetweenPushesUm = page.worstMissBetweenPushesUm;
+	return ran;
 }
 
 double degreesApart(const double p_one[4], const double p_other[4]) {
@@ -1272,6 +1317,259 @@ int run(std::vector<uint8_t> const& p_elf) {
 
 } // namespace hold_samples
 
+// netphysd's hold path against the real guest. The page pushes hold_samples' hand, thinned, and NetphysHold.h
+// turns the GRAB, each accepted push, the RELEASE and each island tick into the guest's ops, as netphysd does. A
+// hot ghost replays the ops through the op log's codec. The owner dies the tick after a push, mid-circle; the
+// pushes of the detect gap are lost; the ghost steps the gap as the owner steps a tick with no input, takes the
+// island over with the holds it rebuilt from the log, and takes the pushes after the gap. The checks:
+//   - the cube takes the path of a hand pushed every tick within epsilon, so netphysd hands the guest each push;
+//   - the ghost is bit-identical to the owner while it replays, and after the takeover to an owner that lived
+//     and lost the same pushes;
+//   - planted: a codec that keeps only the seven doubles, a gap that feeds the last tick's ops again, and a
+//     takeover without the holds, each diverge.
+namespace hold_feed {
+
+using hold_samples::GID;
+using hold_samples::GRAB_TICK;
+using hold_samples::LAST_TICK;
+using hold_samples::RELEASE_TICK;
+constexpr uint32_t PLAYER = 7;
+constexpr uint32_t FAILURE_AFTER = GRAB_TICK + hold_samples::CIRCLE_START + 40; // mid-circle
+constexpr uint32_t GAP_TICKS = 12; // the ghost's detect gap, about 190 ms
+
+enum class Ghost { NONE, REPLAYS, DOUBLES_ONLY_CODEC, LAST_TICK_FED_AGAIN, TAKEOVER_WITHOUT_HOLDS };
+
+struct Run {
+	std::vector<TickRec> record;
+	std::vector<std::vector<netphys::WorldOp>> ops; // per tick, as the guest was fed them
+	std::vector<uint32_t> pushTicks;
+};
+
+// The island on a node: netphysd's holds and the ops it committed since the last tick.
+struct Island {
+	netphys::HeldHands held;
+	std::vector<netphys::WorldOp> committed;
+};
+
+// The page's push, as netphysd takes it off the wire.
+netphys::EntityPacket pushPacket(NetphysMotionSample const& p_hand) {
+	netphys::EntityPacket push;
+	push.gid = GID;
+	push.classOwner = ((uint32_t)netphys::CLASS_PROP << 24) | PLAYER;
+	for (int axis = 0; axis < 3; axis++) {
+		push.posUm[axis] = p_hand.positionMicrometres[axis];
+		push.vel[axis] = p_hand.velocityCodes[axis];
+		push.rot[axis] = p_hand.rotationCodes[axis];
+	}
+	uint8_t bytes[netphys::ENTITY_PACKET_BYTES];
+	netphys::encodeEntityPacket(push, bytes);
+	netphys::EntityPacket received;
+	netphys::decodeEntityPacket(bytes, received);
+	return received;
+}
+
+// One island tick of the owner, as netphysd runs it: the GRAB on its tick, the page's push if it reached the
+// node, the RELEASE on its tick, the lapse check, then the tick's ops.
+std::vector<netphys::WorldOp> ownerTick(Island& r_island,
+                                        uint32_t p_tick,
+                                        Pose const& p_cube,
+                                        bool p_pushed,
+                                        NetphysMotionSample const& p_hand) {
+	if (p_tick == GRAB_TICK) {
+		netphys::beginHold(r_island.held, GID, PLAYER, p_cube.pos, p_cube.quat);
+		netphys::appendGrabOps(GID, p_cube.pos, p_cube.quat, r_island.committed);
+	}
+	if (p_pushed) {
+		netphys::EntityPacket push = pushPacket(p_hand);
+		netphys::moveHandToPush(r_island.held, push);
+		netphys::appendPushOps(r_island.held, push, r_island.committed);
+	}
+	if (p_tick == RELEASE_TICK) {
+		r_island.committed.push_back(netphys::releaseHold(r_island.held, GID));
+	}
+	for (uint32_t gid : netphys::lapsedHolds(r_island.held)) {
+		r_island.committed.push_back(netphys::dropHold(r_island.held, gid));
+	}
+	std::vector<netphys::WorldOp> ops = netphys::islandTickOps(r_island.held, r_island.committed);
+	r_island.committed.clear();
+	return ops;
+}
+
+// The op log's codec before the hold-sample op: the record as written, read back as the seven doubles.
+std::vector<netphys::WorldOp> doublesOnlyRoundTrip(std::vector<netphys::WorldOp> const& p_ops) {
+	std::vector<netphys::WorldOp> read;
+	read.reserve(p_ops.size());
+	for (netphys::WorldOp const& op : p_ops) {
+		uint8_t record[OP_BYTES] = {};
+		netphys::world_wire::putWorldOp(record, op);
+		netphys::WorldOp back;
+		back.opcode = rdU32(record);
+		back.gid = rdU32(record + 4);
+		for (int c = 0; c < 7; c++) {
+			back.p[c] = rdF64(record + 8 + (size_t)c * 8);
+		}
+		read.push_back(back);
+	}
+	return read;
+}
+
+// A run of the island. Without a ghost, one owner, whose pushes on ticks [p_lostFrom, p_lostTo) never arrive.
+// With one, p_owner's ops up to p_lostFrom, replayed through the codec; then the ghost steps the gap
+// [p_lostFrom, p_lostTo) and takes over.
+bool runIsland(std::vector<uint8_t> const& p_elf,
+               bool p_thinned,
+               uint32_t p_lostFrom,
+               uint32_t p_lostTo,
+               Ghost p_ghost,
+               Run const* p_owner,
+               Run& r_run) {
+	hold_samples::Page page;
+	page.thinned = p_thinned;
+	Island island;
+	std::vector<netphys::WorldOp> lastReplayed;
+	OpScript script = [&](uint32_t p_tick, TickRec const& p_poses, std::vector<uint8_t>& r_in) {
+		Pose cube = {};
+		if (p_tick > 0 && GID <= p_poses.cubes.size()) {
+			cube = p_poses.cubes[GID - 1];
+		}
+		NetphysMotionSample hand;
+		if (p_tick == GRAB_TICK) {
+			page.grab(cube);
+		}
+		bool pushed = p_tick >= GRAB_TICK && p_tick <= RELEASE_TICK && page.push(p_tick - GRAB_TICK, hand);
+		if (pushed) {
+			r_run.pushTicks.push_back(p_tick);
+		}
+		bool lost = p_tick >= p_lostFrom && p_tick < p_lostTo;
+		std::vector<netphys::WorldOp> ops;
+		if (p_tick == 0) {
+			netphys::WorldOp reset;
+			reset.opcode = netphys::WORLD_RESET;
+			reset.p[0] = 2; // two cubes in a row on the floor
+			reset.p[1] = 2;
+			ops.push_back(reset);
+		} else if (p_ghost == Ghost::NONE || p_tick >= p_lostTo) {
+			if (p_ghost == Ghost::TAKEOVER_WITHOUT_HOLDS && p_tick == p_lostTo) {
+				island.held.clear();
+			}
+			ops = ownerTick(island, p_tick, cube, pushed && !lost, hand);
+		} else if (p_tick < p_lostFrom) {
+			std::vector<netphys::WorldOp> const& logged = p_owner->ops[p_tick];
+			ops = p_ghost == Ghost::DOUBLES_ONLY_CODEC
+			          ? doublesOnlyRoundTrip(logged)
+			          : netphys::deserializeWorldOps(netphys::serializeWorldOps(logged));
+			netphys::replayHoldOps(island.held, ops);
+			lastReplayed = ops;
+		} else {
+			ops = p_ghost == Ghost::LAST_TICK_FED_AGAIN ? lastReplayed : netphys::islandTickOps(island.held, {});
+		}
+		r_in = newIn();
+		for (netphys::WorldOp const& op : ops) {
+			addWorldOp(r_in, op);
+		}
+		r_run.ops.push_back(ops);
+		return p_tick < LAST_TICK;
+	};
+	return runScript(p_elf, 0x5A, script, r_run.record);
+}
+
+// Ticks in [p_from, p_to) whose digests differ between two runs.
+size_t digestMismatches(Run const& p_one, Run const& p_other, uint32_t p_from, uint32_t p_to) {
+	size_t mismatches = p_one.record.size() == p_other.record.size() ? 0 : 1;
+	for (uint32_t tick = p_from; tick < p_to && tick < p_one.record.size() && tick < p_other.record.size(); tick++) {
+		mismatches += p_one.record[tick].digest != p_other.record[tick].digest ? 1 : 0;
+	}
+	return mismatches;
+}
+
+// The cube's two paths as hold_samples measures them.
+hold_samples::PathGap gap(Run const& p_one, Run const& p_other) {
+	hold_samples::Run one, other;
+	one.record = p_one.record;
+	other.record = p_other.record;
+	return hold_samples::gap(one, other);
+}
+
+int run(std::vector<uint8_t> const& p_elf) {
+	Run everyTick, owner;
+	if (!runIsland(p_elf, false, 0, 0, Ghost::NONE, nullptr, everyTick) ||
+	    !runIsland(p_elf, true, 0, 0, Ghost::NONE, nullptr, owner)) {
+		return 1;
+	}
+	uint32_t failure = FAILURE_AFTER;
+	for (uint32_t pushTick : owner.pushTicks) {
+		if (pushTick >= FAILURE_AFTER) {
+			failure = pushTick + 1;
+			break;
+		}
+	}
+	uint32_t takeover = failure + GAP_TICKS;
+	Run lostPushes, ghost, doublesOnly, fedAgain, withoutHolds;
+	if (!runIsland(p_elf, true, failure, takeover, Ghost::NONE, nullptr, lostPushes) ||
+	    !runIsland(p_elf, true, failure, takeover, Ghost::REPLAYS, &owner, ghost) ||
+	    !runIsland(p_elf, true, failure, takeover, Ghost::DOUBLES_ONLY_CODEC, &owner, doublesOnly) ||
+	    !runIsland(p_elf, true, failure, takeover, Ghost::LAST_TICK_FED_AGAIN, &owner, fedAgain) ||
+	    !runIsland(p_elf, true, failure, takeover, Ghost::TAKEOVER_WITHOUT_HOLDS, &owner, withoutHolds)) {
+		return 1;
+	}
+	size_t holdOps = 0, sampleOps = 0;
+	for (std::vector<netphys::WorldOp> const& tickOps : owner.ops) {
+		for (netphys::WorldOp const& op : tickOps) {
+			holdOps += op.opcode == netphys::WORLD_HOLD ? 1 : 0;
+			sampleOps += op.opcode == netphys::WORLD_HOLD_SAMPLE ? 1 : 0;
+		}
+	}
+	hold_samples::PathGap thinnedGap = gap(everyTick, owner);
+	double boundUm = hold_samples::POSITION_EPSILON_UM + hold_samples::TRACKER_TOLERANCE_UM;
+	double boundDegrees = hold_samples::rotationEpsilonDegrees();
+	bool together =
+	    thinnedGap.holdUm <= boundUm && thinnedGap.flightUm <= boundUm && thinnedGap.holdDegrees <= boundDegrees;
+	size_t replayMismatches = digestMismatches(owner, ghost, 0, failure);
+	size_t takeoverMismatches = digestMismatches(lostPushes, ghost, failure, LAST_TICK + 1);
+	size_t doublesOnlyMismatches = digestMismatches(owner, doublesOnly, 0, failure);
+	size_t fedAgainMismatches = digestMismatches(lostPushes, fedAgain, failure, LAST_TICK + 1);
+	size_t withoutHoldsMismatches = digestMismatches(lostPushes, withoutHolds, failure, LAST_TICK + 1);
+	printf("HOLD FEED (netphysd hands the guest a thinned hand's pushes; a ghost replays them and takes over)\n");
+	printf("  netphysd fed the guest %zu HOLD ops and %zu hold-sample ops for %zu pushes\n",
+	       holdOps,
+	       sampleOps,
+	       owner.pushTicks.size());
+	printf("  cube, fed thinned against every tick: held %.0f um and %.3f deg apart, flying %.0f um -> %s (bound %.0f "
+	       "um, %.3f deg)\n",
+	       thinnedGap.holdUm,
+	       thinnedGap.holdDegrees,
+	       thinnedGap.flightUm,
+	       together ? "together" : "APART",
+	       boundUm,
+	       boundDegrees);
+	printf("  ghost replaying the op log, ticks 0 to %u: %zu digests differ from the owner's -> %s\n",
+	       failure - 1,
+	       replayMismatches,
+	       replayMismatches == 0 ? "bit-identical" : "DIVERGED");
+	printf("  owner dies at tick %u, the tick after a push; the ghost steps %u ticks and takes over: %zu digests "
+	       "differ from an owner that lost the same pushes -> %s\n",
+	       failure,
+	       GAP_TICKS,
+	       takeoverMismatches,
+	       takeoverMismatches == 0 ? "bit-identical" : "DIVERGED");
+	printf("  planted codec that keeps only the seven doubles: %zu digests differ -> %s\n",
+	       doublesOnlyMismatches,
+	       doublesOnlyMismatches > 0 ? "caught" : "NOT CAUGHT");
+	printf("  planted gap that feeds the last tick's ops again: %zu digests differ -> %s\n",
+	       fedAgainMismatches,
+	       fedAgainMismatches > 0 ? "caught" : "NOT CAUGHT");
+	printf("  planted takeover without the holds: %zu digests differ -> %s\n",
+	       withoutHoldsMismatches,
+	       withoutHoldsMismatches > 0 ? "caught" : "NOT CAUGHT");
+	bool pass = together && replayMismatches == 0 && takeoverMismatches == 0 && doublesOnlyMismatches > 0 &&
+	            fedAgainMismatches > 0 && withoutHoldsMismatches > 0;
+	printf("  RESULT: %s\n",
+	       pass ? "netphysd feeds the guest each push, and a ghost replays it and takes over bit-identically" : "FAIL");
+	return pass ? 0 : 1;
+}
+
+} // namespace hold_feed
+
 int main(int argc, char** argv) {
 	if (argc < 3) {
 		printf("usage: resident_proof <guest.elf> <scenario>\n");
@@ -1296,6 +1594,10 @@ int main(int argc, char** argv) {
 
 	if (scn == "holdsample") {
 		return hold_samples::run(elf);
+	}
+
+	if (scn == "holdfeed") {
+		return hold_feed::run(elf);
 	}
 
 	if (scn == "determinism") {
