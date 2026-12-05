@@ -81,6 +81,7 @@ bool SpaceFeed::receive(const uint8_t* p_bytes,
 		fz_quic_set_require_client_cert(session.quic, p_credentials.requireClientCertificate ? 1 : 0);
 		found = sessions.emplace(key, session).first;
 		created = true;
+		sessionsCameUp++;
 	}
 	fz_quic_incoming(found->second.quic, p_bytes, p_count, p_fromIp, p_fromPort, localIp, localPort, p_nowUs);
 	return created;
@@ -138,6 +139,15 @@ void SpaceFeed::flushSession(SpaceSession& p_session, uint64_t p_nowUs) {
 		}
 		send(toIp, toPort, buffer, count);
 	}
+}
+
+bool SpaceFeed::fullStateOwed(uint32_t p_zone, uint64_t p_epoch) {
+	auto [found, hostedNow] = islandStreams.try_emplace(p_zone, IslandStream{ p_epoch, sessionsCameUp });
+	IslandStream& stream = found->second;
+	bool owed = !hostedNow && stream.fullStateThrough != sessionsCameUp;
+	stream.epoch = p_epoch;
+	stream.fullStateThrough = sessionsCameUp;
+	return owed;
 }
 
 uint64_t SpaceFeed::untilNextWakeUs(uint64_t p_nowUs, uint64_t p_capUs) {

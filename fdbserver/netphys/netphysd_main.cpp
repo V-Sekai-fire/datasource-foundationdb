@@ -1733,8 +1733,6 @@ int main(int argc, char** argv) {
 			if (n == 0)
 				break;
 			if (peers.receive(packet, n, fromIp, fromPort, credentials, t)) {
-				for (std::pair<const uint32_t, Island>& island : islands)
-					island.second.forceBroadcast = true; // send this late joiner every island, even if quiescent
 				std::fprintf(stderr,
 				             "netphysd: new peer %u.%u.%u.%u:%u\n",
 				             (fromIp >> 24) & 255,
@@ -1908,6 +1906,11 @@ int main(int argc, char** argv) {
 				}
 			}
 		}
+		// A session owed an island's full state gets the cubes at rest on the island's next tick (NetphysFeed.h).
+		for (std::pair<const uint32_t, Island>& islandEntry : islands) {
+			if (peers.fullStateOwed(islandEntry.first, islandEntry.second.epoch))
+				islandEntry.second.forceBroadcast = true;
+		}
 		// THE RESIDENT SIM TICK (64 Hz): hand the guest this tick's committed ops IN COMMIT ORDER, step the
 		// whole world ONCE with contacts, then persist all cube poses to their transforms and push them on
 		// the STATE feed. This is the authoritative shared sim -- both sessions see the same collision +
@@ -2065,20 +2068,21 @@ int main(int argc, char** argv) {
 					runToCompletion(loop, epollFd, c, netphys::Unit{});
 					fdb_transaction_destroy(t3);
 				}
-				if (!peers.empty()) {
-					for (netphys::CubePose const& pose : island.poses) {
-						if ((pose.flags & 1u) && !island.forceBroadcast)
-							continue; // asleep cube: nothing new to push this tick
-						FDBTransaction* ts = freshTxn();
-						FdbCTxn tx2{ ts };
-						CTask<netphys::EntityPacket> snap = snapshotCube(tx2, island.zone, pose.gid);
-						netphys::EntityPacket pkt = runToCompletion(loop, epollFd, snap, netphys::EntityPacket{});
-						fdb_transaction_destroy(ts);
-						peers.publishPacket(pkt, t);
-						broadcasts++;
-					}
-				}
-				island.forceBroadcast = false; // a late joiner's full snapshot has now gone out
+				peers.streamIslandTick(
+				    island.zone,
+				    island.poses,
+				    island.forceBroadcast,
+				    [&](netphys::CubePose const& pose) {
+					    FDBTransaction* ts = freshTxn();
+					    FdbCTxn tx2{ ts };
+					    CTask<netphys::EntityPacket> snap = snapshotCube(tx2, island.zone, pose.gid);
+					    netphys::EntityPacket pkt = runToCompletion(loop, epollFd, snap, netphys::EntityPacket{});
+					    fdb_transaction_destroy(ts);
+					    broadcasts++;
+					    return pkt;
+				    },
+				    t);
+				island.forceBroadcast = false; // the full state has now gone out
 				// Prod log hygiene: near-silent when idle. Verbose per-tick only under NETPHYSD_DEBUG;
 				// otherwise log a single line only when the awake-cube count CHANGES (world woke / settled).
 				if (debugLog) {

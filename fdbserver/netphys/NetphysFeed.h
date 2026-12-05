@@ -2,7 +2,8 @@
  * NetphysFeed.h — the WebTransport sessions of the space on one node.
  *
  * netphysd holds one fz server engine per peer address and streams every island it hosts to every
- * session that is up. The table is sans-io like fz: the host passes datagrams and time in, and a sender
+ * session that is up: the cubes awake each tick, and the cubes at rest to a session that is owed the
+ * island's full state. The table is sans-io like fz: the host passes datagrams and time in, and a sender
  * puts outgoing datagrams on its wire (a UDP socket in netphysd, an in-memory network in the gate).
  */
 #ifndef FDBSERVER_NETPHYS_NETPHYSFEED_H
@@ -81,18 +82,52 @@ public:
 	// Microseconds until the earliest session timer, at most p_capUs.
 	uint64_t untilNextWakeUs(uint64_t p_nowUs, uint64_t p_capUs);
 
+	// True while a session is owed island p_zone's full state: a session that came up after the island's
+	// last full state, or every session once this node starts hosting the island or its epoch changes (a
+	// claim, a merge and a promote each bump it). Call it once per loop turn for every island this node
+	// hosts, before the ticks. On true, the island's next tick writes every cube's state, so the full state
+	// reads each cube, and passes p_fullState to streamIslandTick.
+	bool fullStateOwed(uint32_t p_zone, uint64_t p_epoch);
+
+	// An island's tick on the feed: every session that is up gets the cubes awake this tick, and with
+	// p_fullState the sessions owed the island's full state also get the cubes at rest. p_frameOf(pose)
+	// builds the packet of a cube that goes out.
+	template <class Poses, class FrameOf>
+	void streamIslandTick(uint32_t p_zone,
+	                      Poses const& p_poses,
+	                      bool p_fullState,
+	                      FrameOf&& p_frameOf,
+	                      uint64_t p_nowUs) {
+		if (sessions.empty()) {
+			return;
+		}
+		for (auto const& pose : p_poses) {
+			if ((pose.flags & 1u) && !p_fullState) {
+				continue; // at rest: its pose has not changed
+			}
+			publishPacket(p_frameOf(pose), p_nowUs);
+		}
+	}
+
 	size_t size() const { return sessions.size(); }
 	bool empty() const { return sessions.empty(); }
 	std::map<uint64_t, SpaceSession>::iterator begin() { return sessions.begin(); }
 	std::map<uint64_t, SpaceSession>::iterator end() { return sessions.end(); }
 
 private:
+	struct IslandStream {
+		uint64_t epoch = 0;
+		uint64_t fullStateThrough = 0; // the sessions that came up through this count have the full state
+	};
+
 	void flushSession(SpaceSession& p_session, uint64_t p_nowUs);
 
 	uint32_t localIp = 0;
 	uint16_t localPort = 0;
 	DatagramSender send;
 	std::map<uint64_t, SpaceSession> sessions; // keyed by the peer's ip:port
+	std::map<uint32_t, IslandStream> islandStreams; // keyed by zone
+	uint64_t sessionsCameUp = 0;
 };
 
 } // namespace netphys

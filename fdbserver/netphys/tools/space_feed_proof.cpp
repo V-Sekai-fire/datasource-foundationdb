@@ -1,8 +1,8 @@
 /*
  * space_feed_proof.cpp — netphysd's session table (NetphysFeed.h) over real fz engines, with no FDB and
  * no sockets: an in-memory network with 10 ms one way, and a virtual clock that steps 1 ms. A node turn
- * runs in netphysd's order: receive, flush, reap, then the 64 Hz island ticks that stream the awake
- * cubes.
+ * runs in netphysd's order: receive, flush, reap, the full-state pass, then the 64 Hz island ticks that
+ * stream through the feed.
  *
  * The lab crash (exit 139 after a RESET, two live sessions plus stale ones): node A serves one island to
  * two live clients, which push a hand pose every 100 ms as a window holding a cube does, and to one stale
@@ -16,7 +16,14 @@
  * A burst: node A hosts two islands of 16 cubes, and both wake for one tick, so A streams 32 frames to
  * a session that is up within one turn. picoquic paces the packets after the first few, so a datagram can
  * wait in fz for a later packet; the session must still get all 32 frames.
+ *
+ * The full state at rest (a page opened on a world at rest showed no cube until one moved): no cube ever
+ * moves. A session that comes up island ticks after its first datagram must still get every cube of the
+ * island, and so must a session that is up when the node claims a second island or when an island's
+ * epoch changes. A late joiner gets every cube of both islands, and the session that already has them
+ * gets nothing more.
  */
+#include "fdbserver/netphys/NetphysCore.h"
 #include "fdbserver/netphys/NetphysFeed.h"
 
 #include "fz_ca.h"
@@ -66,6 +73,15 @@ constexpr uint64_t LAB_CRASH_END_US = RESET_US + SECOND_US;
 constexpr uint64_t BURST_US = START_US + SECOND_US;
 constexpr uint64_t BURST_LIMIT_US = ISLAND_TICK_US + ONE_WAY_US + 2 * ONE_WAY_US;
 constexpr uint64_t BURST_END_US = BURST_US + SECOND_US;
+
+// The full state at rest. A full state goes out on the island tick after the full-state pass that sees
+// it owed, and the event can come just after a turn's pass: two island ticks, then the delivery of a
+// burst.
+constexpr uint64_t CLAIM_US = START_US + SECOND_US;
+constexpr uint64_t EPOCH_CHANGE_US = CLAIM_US + SECOND_US;
+constexpr uint64_t LATE_JOIN_US = EPOCH_CHANGE_US + SECOND_US;
+constexpr uint64_t AT_REST_END_US = LATE_JOIN_US + SECOND_US;
+constexpr uint64_t FULL_STATE_LIMIT_US = 2 * ISLAND_TICK_US + ONE_WAY_US + 2 * ONE_WAY_US;
 
 uint64_t g_entropyState = 0x5eedf00dULL;
 
@@ -219,11 +235,21 @@ struct Client {
 		}
 		return gids.size();
 	}
+
+	size_t framesBetween(uint64_t p_fromUs, uint64_t p_toUs) const {
+		size_t frames = 0;
+		for (Arrival const& arrival : arrivals) {
+			frames += arrival.atUs >= p_fromUs && arrival.atUs <= p_toUs ? 1 : 0;
+		}
+		return frames;
+	}
 };
 
 // One island as netphysd hosts it.
 struct HostedIsland {
+	uint64_t epoch = 1;
 	int awakeTicksLeft = 0; // every cube is awake for this many ticks
+	bool fullState = false; // Island::forceBroadcast: the next tick writes every cube's state
 };
 
 // Node A: its feed and islands, and the part of netphysd's loop turn after the UDP drain.
@@ -238,22 +264,36 @@ struct Node {
 	netphys::SpaceFeed feed;
 	std::map<uint32_t, HostedIsland> islands; // keyed by zone
 	uint64_t lastTickUs = START_US;
+	uint64_t ticks = 0;
 
-	// The island ticks when one is due: each awake cube goes to every session that is up.
+	// The full-state pass, then the island ticks when one is due.
 	void streamIslands(uint64_t p_nowUs) {
+		for (std::pair<const uint32_t, HostedIsland>& entry : islands) {
+			if (feed.fullStateOwed(entry.first, entry.second.epoch)) {
+				entry.second.fullState = true;
+			}
+		}
 		if (p_nowUs - lastTickUs < ISLAND_TICK_US) {
 			return;
 		}
 		lastTickUs = p_nowUs;
+		ticks++;
 		for (std::pair<const uint32_t, HostedIsland>& entry : islands) {
+			uint32_t zone = entry.first;
 			HostedIsland& island = entry.second;
-			if (island.awakeTicksLeft == 0) {
-				continue;
+			std::vector<netphys::CubePose> poses(CUBES);
+			for (uint32_t index = 0; index < CUBES; index++) {
+				poses[index].gid = index + 1;
+				poses[index].flags = island.awakeTicksLeft > 0 ? 0u : 1u; // bit 0: at rest
 			}
-			island.awakeTicksLeft--;
-			for (uint32_t gid = 1; gid <= CUBES; gid++) {
-				feed.publishPacket(cubeFrame(entry.first, gid), p_nowUs);
-			}
+			feed.streamIslandTick(
+			    zone,
+			    poses,
+			    island.fullState,
+			    [zone](netphys::CubePose const& p_pose) { return cubeFrame(zone, p_pose.gid); },
+			    p_nowUs);
+			island.fullState = false;
+			island.awakeTicksLeft = island.awakeTicksLeft > 0 ? island.awakeTicksLeft - 1 : 0;
 		}
 	}
 };
@@ -302,7 +342,10 @@ void freeClients(std::vector<Client>& r_clients) {
 // What the gate sees of node A's session for one client.
 struct NodeSessionWatch {
 	uint16_t clientPort = 0;
+	uint64_t madeUs = 0;
+	uint64_t madeAtTick = 0;
 	uint64_t upUs = 0;
+	uint64_t upAtTick = 0;
 	uint64_t closedUs = 0;
 	bool closedStateReported = false;
 	bool closedSendRefused = false;
@@ -310,16 +353,21 @@ struct NodeSessionWatch {
 };
 
 // After the flush and before the reap, where netphysd serves its sessions.
-void observeBeforeReap(netphys::SpaceFeed& p_feed, std::vector<NodeSessionWatch>& r_watches, uint64_t p_nowUs) {
-	for (std::pair<const uint64_t, netphys::SpaceSession>& entry : p_feed) {
+void observeBeforeReap(Node& p_node, std::vector<NodeSessionWatch>& r_watches, uint64_t p_nowUs) {
+	for (std::pair<const uint64_t, netphys::SpaceSession>& entry : p_node.feed) {
 		for (NodeSessionWatch& watch : r_watches) {
 			if (watch.clientPort != entry.second.port || watch.freedUs != 0) {
 				continue;
 			}
 			fz_quic* session = entry.second.quic;
 			bool up = fz_quic_session(session) == FZ_WT_UP;
+			if (watch.madeUs == 0) {
+				watch.madeUs = p_nowUs;
+				watch.madeAtTick = p_node.ticks;
+			}
 			if (watch.upUs == 0) {
 				watch.upUs = up ? p_nowUs : 0;
+				watch.upAtTick = p_node.ticks;
 				continue;
 			}
 			if (up || watch.closedUs != 0) {
@@ -383,7 +431,7 @@ void proveLabCrash(netphys::SessionCredentials const& p_credentials, netphys::Se
 		feedEntropy();
 		deliver(network, node, clients, p_credentials, nowUs);
 		node.feed.flush(nowUs);
-		observeBeforeReap(node.feed, watches, nowUs);
+		observeBeforeReap(node, watches, nowUs);
 		node.feed.reapClosed();
 		observeAfterReap(node.feed, watches, nowUs);
 		if (nowUs == STALE_LEAVES_US) {
@@ -486,6 +534,83 @@ void proveBurst(netphys::SessionCredentials const& p_credentials, netphys::Sessi
 	freeClients(clients);
 }
 
+void proveFullStateAtRest(netphys::SessionCredentials const& p_credentials, netphys::SessionLeaves const& p_leaves) {
+	std::printf("space_feed_proof: the full state at rest: joins, a claim and an epoch change while no cube moves\n");
+	Network network;
+	Node node(network);
+	node.islands[FIRST_ZONE] = HostedIsland{};
+	std::vector<Client> clients(2); // the first session, then a late joiner
+	std::vector<NodeSessionWatch> watches(clients.size());
+	for (size_t index = 0; index < clients.size(); index++) {
+		clients[index].localPort = (uint16_t)(50011 + index);
+		watches[index].clientPort = clients[index].localPort;
+	}
+	Client& first = clients[0];
+	Client& late = clients[1];
+	if (!first.connect(p_leaves, START_US)) {
+		report(false, "clients connect", "an fz client could not connect");
+		freeClients(clients);
+		return;
+	}
+
+	for (uint64_t nowUs = START_US; nowUs <= AT_REST_END_US; nowUs += STEP_US) {
+		network.nowUs = nowUs;
+		feedEntropy();
+		if (nowUs == LATE_JOIN_US && !late.connect(p_leaves, nowUs)) {
+			report(false, "clients connect", "an fz client could not connect");
+			freeClients(clients);
+			return;
+		}
+		deliver(network, node, clients, p_credentials, nowUs);
+		node.feed.flush(nowUs);
+		observeBeforeReap(node, watches, nowUs);
+		node.feed.reapClosed();
+		observeAfterReap(node.feed, watches, nowUs);
+		if (nowUs == CLAIM_US) {
+			node.islands[SECOND_ZONE] = HostedIsland{};
+		}
+		if (nowUs == EPOCH_CHANGE_US) {
+			node.islands[FIRST_ZONE].epoch = 2;
+		}
+		node.streamIslands(nowUs);
+		sendFromClients(network, clients, nowUs);
+	}
+
+	char detail[256];
+	char when[32];
+	NodeSessionWatch const& firstOnNode = watches[0];
+	size_t joinCubes = first.cubesBetween(FIRST_ZONE, firstOnNode.upUs, firstOnNode.upUs + FULL_STATE_LIMIT_US);
+	std::snprintf(detail,
+	              sizeof detail,
+	              "up on the node %s after its first datagram, %llu island ticks later; %zu of %u cubes within %llu ms",
+	              millisecondsAfter(firstOnNode.upUs, firstOnNode.madeUs, when),
+	              (unsigned long long)(firstOnNode.upAtTick - firstOnNode.madeAtTick),
+	              joinCubes,
+	              CUBES,
+	              (unsigned long long)(FULL_STATE_LIMIT_US / MILLISECOND_US));
+	report(firstOnNode.upUs != 0 && firstOnNode.upAtTick > firstOnNode.madeAtTick && joinCubes == CUBES,
+	       "a session that comes up after a quiet tick gets every cube",
+	       detail);
+	size_t claimCubes = first.cubesBetween(SECOND_ZONE, CLAIM_US, CLAIM_US + FULL_STATE_LIMIT_US);
+	std::snprintf(detail, sizeof detail, "%zu of %u cubes of the claimed island", claimCubes, CUBES);
+	report(claimCubes == CUBES, "a claim sends the island's full state", detail);
+	size_t epochCubes = first.cubesBetween(FIRST_ZONE, EPOCH_CHANGE_US, EPOCH_CHANGE_US + FULL_STATE_LIMIT_US);
+	std::snprintf(detail, sizeof detail, "%zu of %u cubes after epoch 1 -> 2", epochCubes, CUBES);
+	report(epochCubes == CUBES, "an epoch change sends the island's full state", detail);
+	NodeSessionWatch const& lateOnNode = watches[1];
+	size_t lateCubes[2] = { late.cubesBetween(FIRST_ZONE, lateOnNode.upUs, lateOnNode.upUs + FULL_STATE_LIMIT_US),
+		                    late.cubesBetween(SECOND_ZONE, lateOnNode.upUs, lateOnNode.upUs + FULL_STATE_LIMIT_US) };
+	std::snprintf(
+	    detail, sizeof detail, "%zu and %zu of %u cubes of the two islands", lateCubes[0], lateCubes[1], CUBES);
+	report(lateOnNode.upUs != 0 && lateCubes[0] == CUBES && lateCubes[1] == CUBES,
+	       "a late joiner gets every cube of both islands",
+	       detail);
+	size_t repeatedFrames = first.framesBetween(LATE_JOIN_US, AT_REST_END_US);
+	std::snprintf(detail, sizeof detail, "%zu frames to the first session after the late join", repeatedFrames);
+	report(repeatedFrames == 0, "a join sends nothing to a session that has the full state", detail);
+	freeClients(clients);
+}
+
 } // namespace
 
 int main() {
@@ -516,6 +641,7 @@ int main() {
 
 	proveLabCrash(credentials, leaves);
 	proveBurst(credentials, leaves);
+	proveFullStateAtRest(credentials, leaves);
 
 	fz_ca_free(ca);
 	std::printf("space_feed_proof: %s (%d failed)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
