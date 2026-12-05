@@ -243,6 +243,7 @@
         "throw_across_proof"
         "ghost_replay_proof"
         "resident_proof"
+        "space_feed_proof"
       ];
       netphysToolsDrv = fdbTree.overrideAttrs (old: {
         pname = "foundationdb-vsekai-netphys-tools";
