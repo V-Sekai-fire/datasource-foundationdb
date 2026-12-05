@@ -347,6 +347,16 @@ struct IslandTickChain {
 			break;
 		}
 	}
+	// A chain kept with its world after a fence continues under this node's re-claim only while the
+	// durable tick is still the one it commits from: every tick commit advances it, so no other node has
+	// committed a tick of the island since. Its staged attempt then goes again under the new epoch.
+	bool resumes(ClaimResult const& p_claim) {
+		if (!p_claim.claimed || p_claim.tick != tick) {
+			return false;
+		}
+		epoch = p_claim.epoch;
+		return true;
+	}
 };
 
 // Send the chain's staged attempt as the fenced per-tick commit from the chain's tick.

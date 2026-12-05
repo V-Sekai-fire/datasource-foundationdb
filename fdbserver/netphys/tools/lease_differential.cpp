@@ -187,15 +187,21 @@ static int ownerTurn(OwnerLoopRig& p_rig, OwnerNode& p_node, uint64_t p_now, con
 	return sendStaged(p_rig, p_node, p_now, p_what);
 }
 
-// A claim, as netphysd's claim pass makes it. The winner loads its world from the durable log.
-static void claimIsland(OwnerLoopRig& p_rig, OwnerNode& p_node, uint64_t p_now) {
+// A claim, as netphysd's claim pass makes it. A world this node kept after a fence continues when its
+// chain resumes; otherwise the winner loads its world from the durable log. Returns whether it resumed.
+static bool claimIsland(OwnerLoopRig& p_rig, OwnerNode& p_node, uint64_t p_now) {
 	MemTxn txn{ &p_rig.store, {}, &p_rig.faults };
 	netphys::ClaimResult claim = valueOr(netphys::leaseClaim(txn, ZONE, p_node.id, p_now, TTL), netphys::ClaimResult{});
+	if (!p_node.world.empty() && p_node.chain.resumes(claim)) {
+		p_node.worldUp = true;
+		return true;
+	}
 	if (claim.claimed) {
 		p_node.chain = netphys::IslandTickChain{ claim.epoch, claim.tick, std::nullopt };
 		p_node.world = durableLog(p_rig);
 		p_node.worldUp = true;
 	}
+	return false;
 }
 
 // netphysd's renew pass drops the island when this is true, its runToCompletion default included.
@@ -271,6 +277,36 @@ static void ownerLoopSchedules() {
 		claimIsland(rig, b, TTL);
 		expectLoop("moved lease: A's attempt in flight dies", !landInFlight(rig.faults, rig.store, 0), "");
 		ownerTurn(rig, a, TTL, "moved lease: A's next turn");
+	}
+	{
+		// A fence that no other node follows with a commit: A keeps its world, re-claims at the same durable
+		// tick and continues it, and its staged attempt goes again under the new epoch.
+		OwnerLoopRig rig;
+		OwnerNode a{ 7, 'A' };
+		OwnerNode b{ 9, 'B' };
+		claimIsland(rig, a, 0);
+		ownerTurn(rig, a, 0, "re-claim: A commits A1");
+		rig.faults.armed = { CommitFault::TIMEOUT_IN_FLIGHT };
+		ownerTurn(rig, a, 0, "re-claim: A2 times out in flight");
+		claimIsland(rig, b, TTL);
+		ownerTurn(rig, a, TTL, "re-claim: B claimed, so A is fenced");
+		expectLoop("re-claim: A continues its own world", claimIsland(rig, a, 2 * TTL), "durable tick unchanged");
+		checkWorld(rig, a, "re-claim: then world = log + staged");
+		ownerTurn(rig, a, 2 * TTL, "re-claim: A's next turn");
+		checkWorld(rig, a, "re-claim: then world = log + staged");
+	}
+	{
+		// The same, but B commits before A re-claims: A's kept world is stale and does not continue.
+		OwnerLoopRig rig;
+		OwnerNode a{ 7, 'A' };
+		OwnerNode b{ 9, 'B' };
+		claimIsland(rig, a, 0);
+		ownerTurn(rig, a, 0, "stale: A commits A1");
+		claimIsland(rig, b, TTL);
+		ownerTurn(rig, b, TTL, "stale: B claims and commits B1");
+		ownerTurn(rig, a, TTL, "stale: A is fenced");
+		expectLoop("stale: A's kept world does not continue", !claimIsland(rig, a, 3 * TTL), "B advanced the tick");
+		checkWorld(rig, a, "stale: A loads the durable log");
 	}
 	{
 		// Planted control: recognizing a fresh attempt is unsound. B1 applied, then timed out; a loop that
