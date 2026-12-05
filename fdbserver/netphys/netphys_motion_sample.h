@@ -3,10 +3,9 @@
  *
  * NetphysMotionSample holds the EntityPacket's posUm, vel and rot fields. Its 36-byte little-endian form is
  * the stored transform record (TF_TAG) and the payload of the world guest's hold-sample op. Position is
- * predicted by contract-entity-packet EntityPacket/Predict.lean dispUm (net/predict.mjs); orientation by
- * the same kernel over the per-tick change of each rotation code. C99, header-only, no libm: the RV64 world
- * guest (C), netphysd (C++) and the gates include this one file, so every end computes the same
- * micrometres and the same codes.
+ * predicted by contract-entity-packet EntityPacket/Predict.lean dispUm (net/predict.mjs). C99, header-only,
+ * no libm: the RV64 world guest (C), netphysd (C++) and the gates include this one file, so every end
+ * computes the same micrometres and the same codes.
  */
 #ifndef NETPHYS_MOTION_SAMPLE_H
 #define NETPHYS_MOTION_SAMPLE_H
