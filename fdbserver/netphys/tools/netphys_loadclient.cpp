@@ -139,6 +139,7 @@ struct LoadSummary {
 	uint64_t grabsCommitted = 0;
 	uint64_t grabsRefused = 0;
 	uint64_t requestTimeouts = 0;
+	uint64_t reconnects = 0;
 	uint64_t statesSent = 0;
 	uint64_t slotsMissed = 0;
 	double statesPerSecond = 0.0;
@@ -160,7 +161,8 @@ std::string summaryJson(LoadSummary const& p_summary, LoadOptions const& p_optio
 	              sizeof line,
 	              "{\"tool\":\"netphys_loadclient\",\"zone\":%u,\"port\":%u,\"sessions\":%d,\"sessions_up\":%d,"
 	              "\"entities\":%d,\"hertz\":%.3f,\"seconds\":%.3f,\"handshake_ms_max\":%.1f,\"reset_outcome\":%d,"
-	              "\"grabs_committed\":%llu,\"grabs_refused\":%llu,\"request_timeouts\":%llu,\"states_sent\":%llu,"
+	              "\"grabs_committed\":%llu,\"grabs_refused\":%llu,\"request_timeouts\":%llu,\"reconnects\":%llu,"
+	              "\"states_sent\":%llu,"
 	              "\"states_per_second\":%.1f,\"slots_missed\":%llu,\"lateness_us_p50\":%.0f,"
 	              "\"lateness_us_p99\":%.0f,\"lateness_us_max\":%.0f,\"feed_datagrams\":%llu,"
 	              "\"feed_per_session_per_second\":%.1f,\"held_entities\":%llu,\"held_feed_hz_mean\":%.2f,"
@@ -178,6 +180,7 @@ std::string summaryJson(LoadSummary const& p_summary, LoadOptions const& p_optio
 	              (unsigned long long)p_summary.grabsCommitted,
 	              (unsigned long long)p_summary.grabsRefused,
 	              (unsigned long long)p_summary.requestTimeouts,
+	              (unsigned long long)p_summary.reconnects,
 	              (unsigned long long)p_summary.statesSent,
 	              p_summary.statesPerSecond,
 	              (unsigned long long)p_summary.slotsMissed,
@@ -290,7 +293,9 @@ bool parseOptions(int p_count, char** p_arguments, int p_first, LoadOptions& r_o
 
 constexpr uint64_t REQUEST_TIMEOUT_MICROSECONDS = 400000;
 constexpr int REQUEST_ATTEMPTS = 8;
-constexpr uint64_t CONNECT_TIMEOUT_MICROSECONDS = 10000000;
+constexpr uint64_t CONNECT_TIMEOUT_MICROSECONDS = 12000000;
+constexpr uint64_t CONNECT_RETRY_MICROSECONDS = 2000000;
+constexpr int CONNECT_ATTEMPTS = 4;
 constexpr uint64_t GRAB_TIMEOUT_MICROSECONDS = 20000000;
 constexpr double HOLD_HEIGHT_METRES = 0.55;
 constexpr double HOLD_CIRCLE_METRES = 0.05;
@@ -324,6 +329,9 @@ struct BotSession {
 	uint32_t player = 0;
 	bool up = false;
 	uint64_t upAtMicroseconds = 0;
+	uint64_t connectStartedMicroseconds = 0;
+	int connectAttempts = 0;
+	uint64_t packetsIn = 0;
 	uint64_t nextWakeMicroseconds = 0;
 	std::vector<HeldEntity> entities;
 	bool requestPending = false;
@@ -344,6 +352,7 @@ enum class Phase { Connect, Reset, Grab, Stream, Done };
 
 struct LoadRun {
 	LoadOptions options;
+	netphys::LeafSet const* leaves = nullptr;
 	std::vector<BotSession> bots;
 	Phase phase = Phase::Connect;
 	uint64_t startMicroseconds = 0;
@@ -483,6 +492,7 @@ void drainBot(LoadRun& r_run, BotSession& r_bot, uint64_t p_now) {
 		if (received <= 0) {
 			break;
 		}
+		r_bot.packetsIn++;
 		fz_quic_incoming(r_bot.quic,
 		                 packet,
 		                 (size_t)received,
@@ -499,19 +509,56 @@ void drainBot(LoadRun& r_run, BotSession& r_bot, uint64_t p_now) {
 	flushBot(r_bot, p_now);
 }
 
-bool openBots(LoadRun& r_run, netphys::LeafSet const& p_leaves, uint64_t p_now) {
+// A fresh socket and client engine, connected to the server.
+bool connectBot(LoadRun const& p_run, BotSession& r_bot, uint64_t p_now) {
+	netphys::LeafSet const& leaves = *p_run.leaves;
+	r_bot.socketDescriptor = openLoopbackSocket(0, r_bot.localPort);
+	if (r_bot.socketDescriptor < 0) {
+		return false;
+	}
+	r_bot.quic = fz_quic_new(0, leaves.clientCertificate.c_str(), leaves.clientKey.c_str(), leaves.root.c_str(), p_now);
+	if (r_bot.quic == nullptr ||
+	    fz_quic_connect(
+	        r_bot.quic, LOOPBACK_ADDRESS, p_run.options.serverPort, p_run.options.serverName.c_str(), p_now) != 0) {
+		return false;
+	}
+	r_bot.connectStartedMicroseconds = p_now;
+	r_bot.connectAttempts++;
+	flushBot(r_bot, p_now);
+	return true;
+}
+
+// A session that is not up after CONNECT_RETRY_MICROSECONDS starts again on a new socket, and says why.
+void reconnectStalledBots(LoadRun& r_run, uint64_t p_now) {
+	for (size_t index = 0; index < r_run.bots.size(); index++) {
+		BotSession& bot = r_run.bots[index];
+		if (bot.up || bot.connectAttempts >= CONNECT_ATTEMPTS ||
+		    p_now - bot.connectStartedMicroseconds < CONNECT_RETRY_MICROSECONDS) {
+			continue;
+		}
+		std::fprintf(stderr,
+		             "netphys_loadclient: session %zu (port %u) is not up after %.1f s: state %d, %llu packets in; "
+		             "connecting again\n",
+		             index,
+		             (unsigned)bot.localPort,
+		             (double)(p_now - bot.connectStartedMicroseconds) / 1e6,
+		             fz_quic_session(bot.quic),
+		             (unsigned long long)bot.packetsIn);
+		fz_quic_free(bot.quic);
+		close(bot.socketDescriptor);
+		bot.packetsIn = 0;
+		if (!connectBot(r_run, bot, p_now)) {
+			bot.connectAttempts = CONNECT_ATTEMPTS;
+		}
+	}
+}
+
+bool openBots(LoadRun& r_run, uint64_t p_now) {
 	LoadOptions const& options = r_run.options;
 	r_run.bots.resize((size_t)options.sessions);
 	for (int index = 0; index < options.sessions; index++) {
 		BotSession& bot = r_run.bots[(size_t)index];
-		bot.socketDescriptor = openLoopbackSocket(0, bot.localPort);
-		if (bot.socketDescriptor < 0) {
-			return false;
-		}
-		bot.quic = fz_quic_new(
-		    0, p_leaves.clientCertificate.c_str(), p_leaves.clientKey.c_str(), p_leaves.root.c_str(), p_now);
-		if (bot.quic == nullptr ||
-		    fz_quic_connect(bot.quic, LOOPBACK_ADDRESS, options.serverPort, options.serverName.c_str(), p_now) != 0) {
+		if (!connectBot(r_run, bot, p_now)) {
 			return false;
 		}
 		bot.player = options.playerBase + (uint32_t)index;
@@ -520,7 +567,6 @@ bool openBots(LoadRun& r_run, netphys::LeafSet const& p_leaves, uint64_t p_now) 
 			bot.entities[(size_t)entityIndex].gid =
 			    options.firstGid + (uint32_t)(index * options.entitiesPerSession + entityIndex);
 		}
-		flushBot(bot, p_now);
 	}
 	return true;
 }
@@ -572,6 +618,7 @@ void advancePhase(LoadRun& r_run, uint64_t p_now) {
 			}
 			allUp = allUp && bot.up;
 		}
+		reconnectStalledBots(r_run, p_now);
 		if (allUp || p_now >= r_run.phaseDeadlineMicroseconds) {
 			r_run.phase = r_run.options.resetWorld ? Phase::Reset : Phase::Grab;
 			r_run.phaseDeadlineMicroseconds = p_now + GRAB_TIMEOUT_MICROSECONDS;
@@ -695,6 +742,7 @@ LoadSummary summarize(LoadRun& r_run) {
 			summary.grabsRefused += bot.grabOutcomes[outcome];
 		}
 		summary.requestTimeouts += bot.requestTimeouts;
+		summary.reconnects += (uint64_t)(bot.connectAttempts - 1);
 		summary.statesSent += bot.statesSent;
 		summary.slotsMissed += bot.slotsMissed;
 		summary.feedDatagrams += bot.feedDatagrams;
@@ -736,7 +784,8 @@ bool runLoad(LoadOptions const& p_options, netphys::LeafSet const& p_leaves, Loa
 	run.periodMicroseconds = (uint64_t)std::llround(1e6 / p_options.hertz);
 	run.startMicroseconds = monotonicMicroseconds();
 	run.phaseDeadlineMicroseconds = run.startMicroseconds + CONNECT_TIMEOUT_MICROSECONDS;
-	if (!openBots(run, p_leaves, run.startMicroseconds)) {
+	run.leaves = &p_leaves;
+	if (!openBots(run, run.startMicroseconds)) {
 		std::fprintf(stderr, "netphys_loadclient: cannot open %d sessions\n", p_options.sessions);
 		return false;
 	}
@@ -749,6 +798,9 @@ bool runLoad(LoadOptions const& p_options, netphys::LeafSet const& p_leaves, Loa
 		uint64_t now = monotonicMicroseconds();
 		advancePhase(run, now);
 		retryRequests(run, now);
+		for (size_t index = 0; index < run.bots.size(); index++) {
+			polls[index].fd = run.bots[index].socketDescriptor;
+		}
 		waitForTraffic(run, polls, now);
 	}
 	r_summary = summarize(run);
