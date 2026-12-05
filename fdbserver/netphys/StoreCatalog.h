@@ -172,7 +172,8 @@ public:
 			return &metaSchema();
 		}
 		EntryKey key(catalogSpace(p_space, p_relation), p_relation, p_version);
-		return layouts.count(key) == 0 ? nullptr : &layouts.at(key);
+		auto found = layouts.find(key);
+		return found == layouts.end() ? nullptr : &found->second;
 	}
 
 	// The catalog with the entry added, or nothing when the entry would make a version ambiguous, change
