@@ -1,8 +1,9 @@
 name: netphys
 
 # Builds the netphysd sidecar and runs every netphys gate that needs no live FoundationDB, on each PR,
-# merge-queue entry and push to main. magic-nix-cache keeps the store paths built here in the GitHub
-# Actions cache, so a run whose sources match an earlier run on this ref or on main substitutes them.
+# merge-queue entry, push to main and manual dispatch. flakehub-cache-action keeps the store paths built
+# here in FlakeHub Cache, shared by every branch; when FlakeHub refuses this repository's OIDC identity
+# it falls back to the GitHub Actions cache, so a run whose sources match an earlier run substitutes them.
 
 on:
   pull_request:
@@ -38,10 +39,10 @@ jobs:
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
       - name: Install Nix
-        uses: DeterminateSystems/determinate-nix-action@v3
+        uses: DeterminateSystems/determinate-nix-action@d807decd753207f0fad037e6bef17ded35c92b04 # v3.24.5
 
       - name: Nix store cache (FlakeHub Cache)
-        uses: DeterminateSystems/flakehub-cache-action@main
+        uses: DeterminateSystems/flakehub-cache-action@208b5513a5ebfdf1a10edbd6024fab3b403b66da # v3.24.5
         with:
           diagnostic-endpoint: ""
 
@@ -121,10 +122,10 @@ jobs:
           python3 .github/scripts/check_netphys_vendor_names.py
 
       - name: Install Nix
-        uses: DeterminateSystems/determinate-nix-action@v3
+        uses: DeterminateSystems/determinate-nix-action@d807decd753207f0fad037e6bef17ded35c92b04 # v3.24.5
 
       - name: Nix store cache (FlakeHub Cache)
-        uses: DeterminateSystems/flakehub-cache-action@main
+        uses: DeterminateSystems/flakehub-cache-action@208b5513a5ebfdf1a10edbd6024fab3b403b66da # v3.24.5
         with:
           diagnostic-endpoint: ""
 
