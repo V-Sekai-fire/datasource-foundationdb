@@ -82,6 +82,7 @@ bool SpaceFeed::receive(const uint8_t* p_bytes,
 		fz_quic_set_require_client_cert(session.quic, p_credentials.requireClientCertificate ? 1 : 0);
 		fz_quic_set_datagram_receiver(session.quic, &SpaceFeed::collectDatagram, this);
 		found = sessions.emplace(key, session).first;
+		fz_quic_set_datagram_source(found->second.quic, &SpaceFeed::pullDatagram, &found->second);
 		created = true;
 	}
 	receivingKey = key;
@@ -133,14 +134,16 @@ std::vector<SessionDatagram> SpaceFeed::takeDatagrams() {
 }
 
 void SessionOutbox::putState(Entity const& p_entity, const uint8_t* p_bytes, size_t p_count) {
-	replies.clear();
-	states.clear();
+	for (PendingState& pending : states) {
+		if (pending.entity == p_entity) {
+			pending.bytes.assign(p_bytes, p_bytes + p_count);
+			return;
+		}
+	}
 	states.push_back(PendingState{ p_entity, std::vector<uint8_t>(p_bytes, p_bytes + p_count) });
 }
 
 void SessionOutbox::putReply(const uint8_t* p_bytes, size_t p_count, uint64_t p_nowUs) {
-	states.clear();
-	replies.clear();
 	replies.push_back(PendingReply{ p_nowUs, std::vector<uint8_t>(p_bytes, p_bytes + p_count) });
 }
 
@@ -205,12 +208,15 @@ void SpaceFeed::sendTo(SpaceSession& p_session, const uint8_t* p_bytes, size_t p
 	flushSession(p_session, p_nowUs);
 }
 
-void SpaceFeed::offer(SpaceSession& p_session, uint64_t p_nowUs) {
-	uint8_t datagram[FZ_WT_DATAGRAM_MAX];
-	size_t count = p_session.outbox.take(datagram, sizeof datagram, p_nowUs);
-	if (count > 0) {
-		fz_quic_send_datagram(p_session.quic, datagram, count);
-	}
+void SpaceFeed::offer(SpaceSession& p_session, uint64_t /*p_nowUs*/) {
+	fz_quic_datagram_ready(p_session.quic);
+}
+
+size_t SpaceFeed::pullDatagram(void* p_session, uint64_t p_nowUs, uint8_t* r_out, size_t p_capacity, int* r_more) {
+	SessionOutbox& outbox = static_cast<SpaceSession*>(p_session)->outbox;
+	size_t count = outbox.take(r_out, p_capacity, p_nowUs);
+	*r_more = outbox.empty() ? 0 : 1;
+	return count;
 }
 
 void SpaceFeed::flush(uint64_t p_nowUs) {

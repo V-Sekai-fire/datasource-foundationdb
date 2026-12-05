@@ -186,6 +186,8 @@ private:
 	void publishState(SessionOutbox::Entity const& p_entity, const uint8_t* p_bytes, size_t p_count, uint64_t p_nowUs);
 	// The session's outbox has a datagram for its connection.
 	static void offer(SpaceSession& p_session, uint64_t p_nowUs);
+	// fz's source: the next datagram of the session's outbox, as its connection sends.
+	static size_t pullDatagram(void* p_session, uint64_t p_nowUs, uint8_t* r_out, size_t p_capacity, int* r_more);
 	void flushSession(SpaceSession& p_session, uint64_t p_nowUs);
 
 	uint32_t localIp = 0;
