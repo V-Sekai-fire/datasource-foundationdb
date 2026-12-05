@@ -1578,12 +1578,11 @@ int main(int argc, char** argv) {
 			for (netphys::WorldOp const& op : ghost.standingOps) {
 				HeldHand hand;
 				for (int a = 0; a < 3; a++) {
-					hand.pos[a] = hand.prevPos[a] = op.p[a];
+					hand.pos[a] = op.p[a];
 				}
 				for (int a = 0; a < 4; a++) {
 					hand.quat[a] = op.p[3 + a];
 				}
-				hand.havePrev = true;
 				island.held[op.gid] = hand;
 			}
 			std::fprintf(stderr,

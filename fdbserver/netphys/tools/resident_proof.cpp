@@ -126,6 +126,7 @@ constexpr uint32_t SILENT_GID = 2;
 constexpr double RELEASED_HAND[3] = { -0.6, 1.0, 0.0 };
 constexpr double SILENT_HAND[3] = { 0.6, 1.0, 0.0 };
 constexpr double IDENTITY[4] = { 1, 0, 0, 0 };
+constexpr double STILL[3] = { 0, 0, 0 }; // the hands do not move
 constexpr uint32_t KEYFRAME_PERIOD_TICKS = 16; // a still hand's keyframe push, as a send-on-divergence client
 
 struct Script {
@@ -159,10 +160,10 @@ void addTickOps(uint32_t p_tick, TickRec const& p_record, std::vector<uint8_t>& 
 	}
 	bool pushTick = p_tick > GRAB_TICK && (p_tick - GRAB_TICK) % PUSH_PERIOD_TICKS == 0;
 	if (pushTick && p_tick < LATE_PUSHES_END_TICK) {
-		netphys::moveHand(script.held, RELEASED_GID, playerOf(RELEASED_GID), RELEASED_HAND, IDENTITY);
+		netphys::moveHand(script.held, RELEASED_GID, playerOf(RELEASED_GID), RELEASED_HAND, IDENTITY, STILL);
 	}
 	if (pushTick && p_tick < SILENT_TICK) {
-		netphys::moveHand(script.held, SILENT_GID, playerOf(SILENT_GID), SILENT_HAND, IDENTITY);
+		netphys::moveHand(script.held, SILENT_GID, playerOf(SILENT_GID), SILENT_HAND, IDENTITY, STILL);
 		script.lastSilentPushTick = p_tick;
 	}
 	if (p_tick == RELEASE_TICK) {
@@ -235,7 +236,7 @@ bool holdOutlastsLostKeyframes(uint32_t p_lost) {
 	for (uint32_t tick = 0; tick <= (p_lost + 1) * KEYFRAME_PERIOD_TICKS; tick++) {
 		bool keyframe = tick > 0 && tick % KEYFRAME_PERIOD_TICKS == 0;
 		if (keyframe && tick / KEYFRAME_PERIOD_TICKS > p_lost) {
-			netphys::moveHand(held, SILENT_GID, playerOf(SILENT_GID), SILENT_HAND, IDENTITY);
+			netphys::moveHand(held, SILENT_GID, playerOf(SILENT_GID), SILENT_HAND, IDENTITY, STILL);
 		}
 		if (!netphys::lapsedHolds(held).empty()) {
 			return false;
