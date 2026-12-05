@@ -57,9 +57,18 @@
       ];
 
       # Files no build step reads stay out of src, so CI-, flake- and docs-only changes keep every
-      # derivation hash (and so its binary-cache entry).
+      # derivation hash (and so its binary-cache entry). packaging/fdb-runtime reaches only the
+      # derivations that name it.
       fdbFileset = pkgs.lib.fileset.difference ./. (
-        pkgs.lib.fileset.unions [ ./.github ./flake.nix ./flake.lock ./design ./AGENTS.md ./nix-dev.md ]
+        pkgs.lib.fileset.unions [
+          ./.github
+          ./flake.nix
+          ./flake.lock
+          ./design
+          ./AGENTS.md
+          ./nix-dev.md
+          ./packaging/fdb-runtime
+        ]
       );
       fdbSource = pkgs.lib.fileset.toSource {
         root = ./.;
@@ -169,6 +178,39 @@
           runHook postInstall
         '';
       });
+
+      # .#fdb-runtime — the Flow runtime for C++ programs built outside this tree: the flow, fdbrpc and
+      # fdbclient archives with every archive and header they need, and lib/cmake/FdbRuntime, whose IMPORTED
+      # target fdb::client carries the flags and defines the archives were compiled with. The build adds
+      # packaging/fdb-runtime/export, a main() that links fdbclient, and export_runtime.py copies what
+      # ninja's commands for it name. Same netphys-free source as .#libfdb_c.
+      fdbRuntimeExport = ./packaging/fdb-runtime/export;
+      fdbRuntime = fdb.overrideAttrs (old: {
+        pname = "foundationdb-vsekai-fdb-runtime";
+        postPatch = old.postPatch + ''
+          echo 'add_subdirectory(${fdbRuntimeExport} fdb-runtime-export)' >> CMakeLists.txt
+        '';
+        ninjaFlags = [ "fdb_runtime_contract" ];
+        # The archives include openssl's headers and link its libraries.
+        propagatedBuildInputs = [ pkgs.openssl ];
+        installPhase = ''
+          runHook preInstall
+          python3 ${fdbRuntimeExport}/export_runtime.py --prefix "$out" --target fdb_runtime_contract \
+            --template ${fdbRuntimeExport}/FdbRuntimeConfig.cmake.in
+          runHook postInstall
+        '';
+      });
+
+      # .#fdb-runtime-probe — a NativeAPI and Net2 program built apart from the tree, the way another
+      # repository builds against .#fdb-runtime: its own CMake project, find_package(FdbRuntime CONFIG)
+      # and fdb::client. CI runs it; it needs no cluster.
+      fdbRuntimeProbe = pkgs.stdenv.mkDerivation {
+        pname = "fdb-runtime-probe";
+        version = "8.0.1";
+        src = ./packaging/fdb-runtime/probe;
+        nativeBuildInputs = [ pkgs.cmake pkgs.ninja ];
+        buildInputs = [ self.packages.${system}.fdb-runtime ];
+      };
 
       # ================================================================================================
       # Plan I Stage 7 (sketch) — the layer-seal outputs. The CLOSURES are the machine-checked proof the
@@ -621,6 +663,8 @@ EOF
         foundationdb = fdb;
         libfdb_c = fdb;
         fdbserver = fdbserverDrv;
+        fdb-runtime = fdbRuntime;
+        fdb-runtime-probe = fdbRuntimeProbe;
         # Plan I layer outputs (sketch; see the derivations in the let block).
         mujoco-guest = mujocoGuestDrv;
         libnetphys = libnetphysDrv;
