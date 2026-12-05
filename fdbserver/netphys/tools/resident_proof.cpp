@@ -9,7 +9,7 @@
 // the compute path. Build with the host toolchain; it needs only FlowRV.h + the guest ELF.
 //
 //   resident_proof <guest.elf> <scenario>
-//   scenarios: collision | toss | grab | scale | wake | determinism | broadcast | holdlease
+//   scenarios: collision | toss | grab | scale | wake | determinism | broadcast | holdlease | release
 #include "fdbserver/netphys/FlowRV.h"
 #include "fdbserver/netphys/IIoDriver.h"
 #include "fdbserver/netphys/NetphysHold.h"
@@ -558,7 +558,7 @@ struct Broadcast {
 };
 
 // A request served as netphysd serves it: rebacApply over the store, keeping the rows a commit reports.
-void serveRequest(std::map<std::string, std::string>& r_store, int p_action, netphys::CubeAuthority& r_authority) {
+int serveRequest(std::map<std::string, std::string>& r_store, int p_action, netphys::CubeAuthority& r_authority) {
 	MemTxn transaction(&r_store);
 	netphys::CubeAuthority committed;
 	int outcome =
@@ -566,6 +566,7 @@ void serveRequest(std::map<std::string, std::string>& r_store, int p_action, net
 	if (outcome == netphys::OUT_COMMITTED) {
 		r_authority = committed;
 	}
+	return outcome;
 }
 
 Broadcast broadcast(std::vector<TickRec> const& p_record, Builder p_builder) {
@@ -720,6 +721,51 @@ int run(std::vector<uint8_t> const& p_elf) {
 
 } // namespace broadcast_frames
 
+// A RELEASE hands back the controls with the hold. A player grabs a cube, pushes its hand pose and releases
+// it, each served as netphysd serves it. The frame every watcher gets next must name no owner, the store must
+// hold no controls, and a push after the RELEASE must be denied, so it cannot move the cube.
+namespace release_controls {
+
+using broadcast_frames::GID;
+using broadcast_frames::PLAYER;
+using broadcast_frames::ZONE;
+const char* const OUTCOME_NAMES[] = { "COMMITTED", "DENIED", "CONFLICT", "ERR" };
+
+const char* outcomeName(int p_outcome) {
+	return OUTCOME_NAMES[p_outcome & 3];
+}
+
+int run() {
+	std::map<std::string, std::string> store;
+	netphys::CubeAuthority authority;
+	int grab = broadcast_frames::serveRequest(store, netphys::ACTION_GRAB, authority);
+	int push = broadcast_frames::serveRequest(store, netphys::ACTION_STATE, authority);
+	int release = broadcast_frames::serveRequest(store, netphys::ACTION_RELEASE, authority);
+	netphys::CubePose pose;
+	netphys::EntityPacket frame = netphys::frameOfCube(ZONE, GID, netphys::motionSample(pose, pose), authority);
+	uint32_t frameOwner = frame.classOwner & 0xffffff;
+	MemTxn audit(&store);
+	uint32_t storedOwner =
+	    valueOr(netphys::readCubeAuthority(audit, ZONE, GID), std::vector<netphys::CubeAuthority>(GID))[GID - 1].owner;
+	int pushAfterRelease = broadcast_frames::serveRequest(store, netphys::ACTION_STATE, authority);
+	bool committed =
+	    grab == netphys::OUT_COMMITTED && push == netphys::OUT_COMMITTED && release == netphys::OUT_COMMITTED;
+	bool noOwner = frameOwner == 0 && storedOwner == 0;
+	bool denied = pushAfterRelease == netphys::OUT_DENIED;
+	printf("RELEASE-CONTROLS (player %u grabs cube %u, pushes, releases it, then pushes again)\n", PLAYER, GID);
+	printf("  GRAB -> %s, push -> %s, RELEASE -> %s\n", outcomeName(grab), outcomeName(push), outcomeName(release));
+	printf("  the next frame names owner %u, the store's controls name %u -> %s\n",
+	       frameOwner,
+	       storedOwner,
+	       noOwner ? "no owner" : "STILL OWNED");
+	printf("  a push after the RELEASE -> %s -> %s\n", outcomeName(pushAfterRelease), denied ? "denied" : "NOT DENIED");
+	bool pass = committed && noOwner && denied;
+	printf("  RESULT: %s\n", pass ? "a RELEASE hands back the controls with the hold" : "FAIL");
+	return pass ? 0 : 1;
+}
+
+} // namespace release_controls
+
 int main(int argc, char** argv) {
 	if (argc < 3) {
 		printf("usage: resident_proof <guest.elf> <scenario>\n");
@@ -732,6 +778,10 @@ int main(int argc, char** argv) {
 
 	if (scn == "broadcast") {
 		return broadcast_frames::run(elf);
+	}
+
+	if (scn == "release") {
+		return release_controls::run();
 	}
 
 	if (scn == "determinism") {

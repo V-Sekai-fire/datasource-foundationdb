@@ -184,6 +184,10 @@ jobs:
         timeout-minutes: 10
         run: result-tools/bin/resident_proof resident-guest/mjc_world_guest.elf holdlease
 
+      - name: resident_proof release (a RELEASE hands back the controls with the hold)
+        timeout-minutes: 10
+        run: result-tools/bin/resident_proof resident-guest/mjc_world_guest.elf release
+
       # Last, and run even when a step above failed, so one run reports the feed's gate and the resident ones.
       - name: space_feed_proof
         if: ${{ !cancelled() }}
