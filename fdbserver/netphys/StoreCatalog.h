@@ -111,6 +111,7 @@ inline std::optional<Column> columnOfElement(const Element& p_element) {
 
 inline std::optional<std::vector<Column>> columnsOfElements(const std::vector<Element>& p_elements) {
 	std::vector<Column> columns;
+	columns.reserve(p_elements.size());
 	for (const Element& element : p_elements) {
 		std::optional<Column> column = columnOfElement(element);
 		if (!column.has_value()) {
@@ -123,10 +124,12 @@ inline std::optional<std::vector<Column>> columnsOfElements(const std::vector<El
 
 inline std::vector<Element> layoutValues(const Layout& p_layout) {
 	std::vector<Element> keyColumns;
+	keyColumns.reserve(p_layout.keyColumns.size());
 	for (const Column& column : p_layout.keyColumns) {
 		keyColumns.push_back(columnElement(column));
 	}
 	std::vector<Element> valueColumns;
+	valueColumns.reserve(p_layout.valueColumns.size());
 	for (const Column& column : p_layout.valueColumns) {
 		valueColumns.push_back(columnElement(column));
 	}
@@ -168,20 +171,33 @@ public:
 		if (p_relation == SCHEMA_RELATION && p_version == 0) {
 			return &metaSchema();
 		}
-		std::map<EntryKey, Layout>::const_iterator found =
-		    layouts.find(EntryKey(catalogSpace(p_space, p_relation), p_relation, p_version));
-		return found == layouts.end() ? nullptr : &found->second;
+		EntryKey key(catalogSpace(p_space, p_relation), p_relation, p_version);
+		return layouts.count(key) == 0 ? nullptr : &layouts.at(key);
 	}
 
 	// The catalog with the entry added, or nothing when the entry would make a version ambiguous, change
 	// a relation's key columns, catalog a pinned layout outside space 0, or drop a root column of `schema`.
 	std::optional<Catalog> add(const Entry& p_entry) const {
-		(void)p_entry;
-		return std::nullopt;
+		if (p_entry.space != catalogSpace(p_entry.space, p_entry.relation) ||
+		    lookup(p_entry.space, p_entry.relation, p_entry.version) != nullptr) {
+			return std::nullopt;
+		}
+		if (p_entry.relation == SCHEMA_RELATION && !extendsMetaSchema(p_entry.layout)) {
+			return std::nullopt;
+		}
+		for (const std::pair<const EntryKey, Layout>& sibling : layouts) {
+			if (std::get<0>(sibling.first) == p_entry.space && std::get<1>(sibling.first) == p_entry.relation &&
+			    sibling.second.keyColumns != p_entry.layout.keyColumns) {
+				return std::nullopt;
+			}
+		}
+		Catalog next = *this;
+		next.layouts.emplace(EntryKey(p_entry.space, p_entry.relation, p_entry.version), p_entry.layout);
+		return next;
 	}
 
 private:
-	typedef std::tuple<uint64_t, StoreInteger, uint64_t> EntryKey; // (catalog space, relation, version)
+	using EntryKey = std::tuple<uint64_t, StoreInteger, uint64_t>; // (catalog space, relation, version)
 
 	static bool extendsMetaSchema(const Layout& p_layout) {
 		const Layout& root = metaSchema();
