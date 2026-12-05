@@ -57,9 +57,18 @@
       ];
 
       # Files no build step reads stay out of src, so CI-, flake- and docs-only changes keep every
-      # derivation hash (and so its binary-cache entry).
+      # derivation hash (and so its binary-cache entry). packaging/fdb-runtime reaches only the
+      # derivations that name it.
       fdbFileset = pkgs.lib.fileset.difference ./. (
-        pkgs.lib.fileset.unions [ ./.github ./flake.nix ./flake.lock ./design ./AGENTS.md ./nix-dev.md ]
+        pkgs.lib.fileset.unions [
+          ./.github
+          ./flake.nix
+          ./flake.lock
+          ./design
+          ./AGENTS.md
+          ./nix-dev.md
+          ./packaging/fdb-runtime
+        ]
       );
       fdbSource = pkgs.lib.fileset.toSource {
         root = ./.;
@@ -169,6 +178,17 @@
           runHook postInstall
         '';
       });
+
+      # .#fdb-runtime-probe — a NativeAPI and Net2 program built apart from the tree, the way another
+      # repository builds against .#fdb-runtime: its own CMake project, find_package(FdbRuntime CONFIG)
+      # and fdb::client. CI runs it; it needs no cluster.
+      fdbRuntimeProbe = pkgs.stdenv.mkDerivation {
+        pname = "fdb-runtime-probe";
+        version = "8.0.1";
+        src = ./packaging/fdb-runtime/probe;
+        nativeBuildInputs = [ pkgs.cmake pkgs.ninja ];
+        buildInputs = [ self.packages.${system}.fdb-runtime ];
+      };
 
       # ================================================================================================
       # Plan I Stage 7 (sketch) — the layer-seal outputs. The CLOSURES are the machine-checked proof the
@@ -621,6 +641,7 @@ EOF
         foundationdb = fdb;
         libfdb_c = fdb;
         fdbserver = fdbserverDrv;
+        fdb-runtime-probe = fdbRuntimeProbe;
         # Plan I layer outputs (sketch; see the derivations in the let block).
         mujoco-guest = mujocoGuestDrv;
         libnetphys = libnetphysDrv;
