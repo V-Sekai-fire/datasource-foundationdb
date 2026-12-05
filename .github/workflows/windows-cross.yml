@@ -44,15 +44,20 @@ jobs:
   windows-cross:
     name: nix build the Windows cross toolchain + deps (+ FDB outputs, non-blocking)
     runs-on: ubuntu-24.04
+    permissions:
+      id-token: write # authenticate to FlakeHub Cache via OIDC
+      contents: read
     steps:
       - name: Checkout code
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
       - name: Install Nix
-        uses: cachix/install-nix-action@526118121621777ccd86f79b04685a9319637641 # v31
+        uses: DeterminateSystems/determinate-nix-action@d807decd753207f0fad037e6bef17ded35c92b04 # v3.24.5
+
+      - name: Nix store cache (FlakeHub Cache)
+        uses: DeterminateSystems/flakehub-cache-action@208b5513a5ebfdf1a10edbd6024fab3b403b66da # v3.24.5
         with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
+          diagnostic-endpoint: ""
 
       # --- Blocking: the toolchain and every cross dependency build and are Windows COFF ------------
       - name: Build the llvm-mingw toolchain and cross deps
