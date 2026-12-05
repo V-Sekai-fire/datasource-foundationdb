@@ -118,7 +118,14 @@ static std::string joined(std::vector<std::string> const& p_items) {
 	}
 	return out + "]";
 }
+static bool g_planted = false; // a planted control runs: a broken check is what it must show
+static int g_caught = 0;
 static void expectLoop(const char* p_what, bool p_ok, std::string const& p_detail) {
+	if (g_planted) {
+		std::printf("  %-52s %-40s %s\n", p_what, p_detail.c_str(), p_ok ? "MISSED" : "CAUGHT");
+		g_caught += p_ok ? 0 : 1;
+		return;
+	}
 	std::printf("  %-52s %-40s %s\n", p_what, p_detail.c_str(), p_ok ? "OK" : "DIVERGED");
 	if (!p_ok) {
 		g_fail++;
@@ -194,7 +201,8 @@ static void claimIsland(OwnerLoopRig& p_rig, OwnerNode& p_node, uint64_t p_now) 
 // netphysd's renew pass drops the island when this is true, its runToCompletion default included.
 static bool renewDropsIsland(OwnerLoopRig& p_rig, OwnerNode const& p_node, uint64_t p_now) {
 	MemTxn txn{ &p_rig.store, {}, &p_rig.faults };
-	return !valueOr(netphys::leaseRenew(txn, ZONE, p_node.id, p_node.chain.epoch, p_now, TTL), false);
+	return valueOr(netphys::leaseRenew(txn, ZONE, p_node.id, p_node.chain.epoch, p_now, TTL),
+	               (int)netphys::LEASE_CONFLICT) == netphys::LEASE_FENCED;
 }
 
 static void ownerLoopSchedules() {
@@ -264,6 +272,22 @@ static void ownerLoopSchedules() {
 		expectLoop("moved lease: A's attempt in flight dies", !landInFlight(rig.faults, rig.store, 0), "");
 		ownerTurn(rig, a, TTL, "moved lease: A's next turn");
 	}
+	{
+		// Planted control: recognizing a fresh attempt is unsound. B1 applied, then timed out; a loop that
+		// stepped B2 and sent it as a resend would believe B2 at the tick B1 wrote. The commit check must
+		// catch it.
+		OwnerLoopRig rig;
+		OwnerNode b{ 9, 'B' };
+		claimIsland(rig, b, 0);
+		rig.faults.armed = { CommitFault::TIMEOUT_APPLIED };
+		ownerTurn(rig, b, 0, "planted: B1 applies, then times out");
+		b.world.push_back("B2");
+		b.chain.staged = netphys::StagedTick{ { { opLogKey(b.chain.tick), "B2" } }, true };
+		g_planted = true;
+		sendStaged(rig, b, 0, "planted: B2 sent as a resend of B1");
+		g_planted = false;
+		expectLoop("planted: the commit check catches it", g_caught == 1, "");
+	}
 }
 
 int main() {
@@ -283,7 +307,7 @@ int main() {
 	{
 		seed(store, r0);
 		MemTxn tx{ &store, {} };
-		bool w = netphys::leaseRenew(tx, ZONE, 8, 1, 0, 1000).get();
+		bool w = netphys::leaseRenew(tx, ZONE, 8, 1, 0, 1000).get() == netphys::LEASE_COMMITTED;
 		expectRec("renew(8) by non-owner: rejected",
 		          readRec(store),
 		          refRenew(r0, 8, 1, 0, 1000).first,
@@ -293,7 +317,7 @@ int main() {
 	{
 		seed(store, r0);
 		MemTxn tx{ &store, {} };
-		bool w = netphys::leaseRenew(tx, ZONE, 7, 1, 0, 1000).get();
+		bool w = netphys::leaseRenew(tx, ZONE, 7, 1, 0, 1000).get() == netphys::LEASE_COMMITTED;
 		expectRec("renew(7) by owner: accepted",
 		          readRec(store),
 		          refRenew(r0, 7, 1, 0, 1000).first,

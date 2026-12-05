@@ -1096,17 +1096,17 @@ int main(int argc, char** argv) {
 
 	// Stage C: renew every held island's lease on a cadence INDEPENDENT of the 64 Hz tick. A renew that is
 	// fenced out means another node claimed the island (bumping the epoch past ours): stop its world and
-	// drop it from the leased set.
+	// drop it from the leased set. A conflict or a timeout is no fence: the next pass renews again.
 	auto leaseRenewPass = [&]() {
 		std::vector<uint32_t> lost;
 		for (std::pair<const uint32_t, Island>& entry : islands) {
 			FDBTransaction* t = freshTxn();
 			FdbCTxn txn{ t };
-			CTask<bool> renew =
+			CTask<int> renew =
 			    netphys::leaseRenew(txn, entry.second.zone, nodeId, entry.second.chain.epoch, nowMs(), leaseTtlMs);
-			bool ok = runToCompletion(loop, epollFd, renew, false);
+			int outcome = runToCompletion(loop, epollFd, renew, (int)netphys::LEASE_CONFLICT);
 			fdb_transaction_destroy(t);
-			if (!ok) {
+			if (outcome == netphys::LEASE_FENCED) {
 				lost.push_back(entry.second.zone);
 			}
 		}
@@ -2057,11 +2057,13 @@ int main(int argc, char** argv) {
 
 				if (leaseMode) {
 					island.chain.stage(std::move(stateWrites));
-					if (commitStagedTick(island) == netphys::LEASE_FENCED) {
+					int outcome = commitStagedTick(island);
+					if (outcome == netphys::LEASE_FENCED) {
 						fencedOut.push_back(island.zone);
-						continue; // do not broadcast a tick we did not commit; the island is being dropped
 					}
-					// LEASE_CONFLICT: a transient serializable conflict; this tick is retried next loop turn.
+					if (outcome != netphys::LEASE_COMMITTED) {
+						continue; // broadcast only a committed tick; a LEASE_CONFLICT sends this attempt again
+					}
 				} else {
 					FDBTransaction* t3 = freshTxn();
 					for (std::pair<netphys::ByteString, std::optional<netphys::ByteString>> const& write :

@@ -116,15 +116,16 @@ typename Txn::template Result<ClaimResult> leaseClaim(Txn& p_txn,
 	}
 }
 
-// renew — the owner extends its expiry; epoch UNCHANGED; FENCED. false == we were fenced out (another
-// node claimed, bumping the epoch past ours) -> the driver drops the island.
+// renew — the owner extends its expiry; epoch UNCHANGED; FENCED. LEASE_FENCED == we were fenced out
+// (another node claimed, bumping the epoch past ours) -> the driver drops the island. A conflict or a
+// timeout saw no move of the lease: LEASE_CONFLICT, and the next pass renews again.
 template <class Txn>
-typename Txn::template Result<bool> leaseRenew(Txn& p_txn,
-                                               uint32_t p_zone,
-                                               uint64_t p_me,
-                                               uint64_t p_epoch,
-                                               uint64_t p_nowMs,
-                                               uint64_t p_ttlMs) {
+typename Txn::template Result<int> leaseRenew(Txn& p_txn,
+                                              uint32_t p_zone,
+                                              uint64_t p_me,
+                                              uint64_t p_epoch,
+                                              uint64_t p_nowMs,
+                                              uint64_t p_ttlMs) {
 	for (;;) {
 		int transient = 0;
 		try {
@@ -132,19 +133,22 @@ typename Txn::template Result<bool> leaseRenew(Txn& p_txn,
 			std::optional<keys::LeaseRecord> cur = raw.has_value() ? keys::parseLease(*raw) : std::nullopt;
 			if (!cur.has_value() || cur->owner != p_me || cur->epoch != p_epoch) {
 				p_txn.reset();
-				co_return false; // FENCED: (owner == me AND epoch == my_epoch) failed
+				co_return LEASE_FENCED; // (owner == me AND epoch == my_epoch) failed
 			}
 			p_txn.set(keys::authKey(keys::LEASE_TAG, p_zone, 0), keys::leaseValue(p_me, p_epoch, p_nowMs + p_ttlMs));
 			co_await p_txn.commit();
 			p_txn.reset();
-			co_return true;
+			co_return LEASE_COMMITTED;
 		} catch (TxnError& error) {
-			if (error.code == TXN_OPERATION_CANCELLED) {
+			switch (error.code) {
+			case TXN_OPERATION_CANCELLED:
 				throw;
-			}
-			if (error.code == TXN_NOT_COMMITTED) {
+			case TXN_NOT_COMMITTED:
+			case TXN_TIMED_OUT:
 				p_txn.reset();
-				co_return false;
+				co_return LEASE_CONFLICT;
+			default:
+				break;
 			}
 			transient = error.code;
 		}
@@ -233,6 +237,12 @@ typename Txn::template Result<bool> leaseRelease(Txn& p_txn, uint32_t p_zone, ui
  * commit is rejected having written NOTHING -- this plus the monotone epoch is the split-brain proof.
  * `p_stateWrites` are the island's state mutations (nullopt value == a clear), applied only inside the
  * fence, exactly as doGuardedCommit replays its `pending` buffer.
+ *
+ * Only this node commits under its epoch. So when the tick is one past prevTick under (me, epoch), an
+ * earlier send of these same writes landed: on a resend (`p_resend`, the same bytes as an earlier send
+ * from prevTick) or on a replay after a 1021, that is LEASE_COMMITTED, not a fence. A 1031 timeout
+ * returns LEASE_CONFLICT, as a 1020 does: the commit may still land, and the caller sends the same
+ * writes again (IslandTickChain).
  */
 template <class Txn>
 typename Txn::template Result<int> leaseCommitTick(
@@ -243,7 +253,9 @@ typename Txn::template Result<int> leaseCommitTick(
     uint64_t p_prevTick,
     uint64_t p_nowMs,
     uint64_t p_ttlMs,
-    std::vector<std::pair<ByteString, std::optional<ByteString>>> const& p_stateWrites) {
+    std::vector<std::pair<ByteString, std::optional<ByteString>>> const& p_stateWrites,
+    bool p_resend = false) {
+	bool unknownResult = false;
 	for (;;) {
 		int transient = 0;
 		try {
@@ -257,6 +269,9 @@ typename Txn::template Result<int> leaseCommitTick(
 			uint64_t curTick = sraw.has_value() ? keys::parseU64(*sraw) : 0;
 			if (curTick != p_prevTick) {
 				p_txn.reset();
+				if (curTick == p_prevTick + 1 && (p_resend || unknownResult)) {
+					co_return LEASE_COMMITTED; // an earlier send of these writes landed
+				}
 				co_return LEASE_FENCED; // stale tick: another writer advanced it (no double-apply)
 			}
 			for (std::pair<ByteString, std::optional<ByteString>> const& staged : p_stateWrites) {
@@ -272,12 +287,18 @@ typename Txn::template Result<int> leaseCommitTick(
 			p_txn.reset();
 			co_return LEASE_COMMITTED;
 		} catch (TxnError& error) {
-			if (error.code == TXN_OPERATION_CANCELLED) {
+			switch (error.code) {
+			case TXN_OPERATION_CANCELLED:
 				throw;
-			}
-			if (error.code == TXN_NOT_COMMITTED) {
+			case TXN_NOT_COMMITTED:
+			case TXN_TIMED_OUT:
 				p_txn.reset();
-				co_return LEASE_CONFLICT; // 1020: terminal, the observed serializable conflict
+				co_return LEASE_CONFLICT; // 1020 is terminal; a 1031 commit may still land
+			case TXN_COMMIT_UNKNOWN_RESULT:
+				unknownResult = true; // the replay may find this commit landed
+				break;
+			default:
+				break;
 			}
 			transient = error.code;
 		}
@@ -304,21 +325,27 @@ struct IslandTickChain {
 	uint64_t tick = 0;
 	std::optional<StagedTick> staged;
 
-	bool stepsWorld() const { return true; }
+	// The world steps only when no attempt is staged, so it is always the durable log plus at most this
+	// one attempt (#138's appliedMatchesLog, strict reading).
+	bool stepsWorld() const { return !staged.has_value(); }
 	void stage(std::vector<std::pair<ByteString, std::optional<ByteString>>> p_stateWrites) {
 		staged = StagedTick{ std::move(p_stateWrites), false };
 	}
-	// A commit advances the tick. Any other outcome drops the attempt too, so after a LEASE_CONFLICT the
-	// world steps again and stages new writes from the same tick.
+	// A commit advances the tick. Any other outcome keeps the attempt: after a LEASE_CONFLICT (a 1020, or a
+	// commit that timed out and may still land) the same writes go again, so a tick one past ours under our
+	// epoch can only be this attempt landing. A fenced island keeps it with its world.
 	void resolve(int p_outcome) {
 		switch (p_outcome) {
 		case LEASE_COMMITTED:
 			tick++;
+			staged.reset();
 			break;
 		default:
+			if (staged.has_value()) {
+				staged->sent = true;
+			}
 			break;
 		}
-		staged.reset();
 	}
 };
 
@@ -330,8 +357,15 @@ typename Txn::template Result<int> leaseCommitStaged(Txn& p_txn,
                                                      IslandTickChain const& p_chain,
                                                      uint64_t p_nowMs,
                                                      uint64_t p_ttlMs) {
-	co_return co_await leaseCommitTick(
-	    p_txn, p_zone, p_me, p_chain.epoch, p_chain.tick, p_nowMs, p_ttlMs, p_chain.staged->stateWrites);
+	co_return co_await leaseCommitTick(p_txn,
+	                                   p_zone,
+	                                   p_me,
+	                                   p_chain.epoch,
+	                                   p_chain.tick,
+	                                   p_nowMs,
+	                                   p_ttlMs,
+	                                   p_chain.staged->stateWrites,
+	                                   p_chain.staged->sent);
 }
 
 /*
