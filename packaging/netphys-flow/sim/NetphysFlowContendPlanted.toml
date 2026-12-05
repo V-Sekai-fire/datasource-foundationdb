@@ -1,0 +1,11 @@
+# The contention twin's planted control: an adapter that throws netphys::TxnError inside its own Flow coroutine.
+# The run must fail.
+[[test]]
+testTitle = 'NetphysFlowContendPlanted'
+
+    [[test.workload]]
+    testName = 'NetphysFlowContend'
+    zone = 7778
+    rounds = 4
+    ticksPerRound = 4
+    planted = true
