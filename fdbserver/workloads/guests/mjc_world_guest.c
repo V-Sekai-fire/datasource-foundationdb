@@ -553,13 +553,14 @@ static void applyHoldSample(int i, const unsigned char* payload) {
 	}
 }
 
-// The hand this tick: where its last push put it.
+// The hand this tick, dead-reckoned in whole micrometres; only the pose handed to MuJoCo is floating point.
 static void holdOnTrack(int i) {
-	const NetphysHandTrack* track = &g_handTrack[i];
+	NetphysMotionSample hand;
+	netphys_hand_track_predict(&g_handTrack[i], &hand);
 	double posGodot[3], quatGodot[4];
 	for (int c = 0; c < 3; c++)
-		posGodot[c] = (double)track->positionMicrometres[c] / 1e6;
-	netphys_rotation_codes_to_quaternion(track->rotationCodes, quatGodot);
+		posGodot[c] = (double)hand.positionMicrometres[c] / 1e6;
+	netphys_rotation_codes_to_quaternion(hand.rotationCodes, quatGodot);
 	setHandTarget(i, posGodot, quatGodot);
 }
 
