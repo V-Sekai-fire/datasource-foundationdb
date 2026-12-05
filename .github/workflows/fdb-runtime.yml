@@ -4,7 +4,9 @@ name: fdb-runtime
 # archives and flags they need) that other repositories build NativeAPI and Net2 programs with, and runs it.
 # The probe is its own CMake project and finds the runtime only through find_package(FdbRuntime CONFIG), as
 # those repositories do. The fdb-runtime-asan job does the same against .#fdb-runtime-asan, the runtime
-# compiled with AddressSanitizer, and checks that a planted read of freed memory is caught.
+# compiled with AddressSanitizer, and checks that a planted read of freed memory is caught. The fdbserver-lib
+# job builds a simulation program against .#fdbserver-lib, fdbserver as a static library without the hidama
+# code, through find_package(FdbServer CONFIG), and runs that program's own workload under the simulator.
 
 on:
   # Not a required check. On a pull request the ~10-19 min cold build runs only when a path that can
@@ -100,3 +102,40 @@ jobs:
             cat asan.log; echo "the probe exited normally after reading freed memory"; exit 1
           fi
           grep -m1 'ERROR: AddressSanitizer: heap-use-after-free' asan.log
+
+  fdbserver-lib:
+    name: fdbserver-lib
+    runs-on: ubuntu-24.04
+    # A cold build compiles all of fdbserver, about 300 translation units more than .#fdb-runtime.
+    timeout-minutes: 240
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@526118121621777ccd86f79b04685a9319637641 # v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            # Some fdbserver translation units (ClusterController among them) each need several GB to compile;
+            # four at once exhaust the 16 GB runner and it is killed with a shutdown signal. ninja builds at
+            # NIX_BUILD_CORES, so hold it to two parallel compilers and run one derivation at a time.
+            cores = 2
+            max-jobs = 1
+
+      - name: Nix store cache (GitHub Actions cache)
+        uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
+        with:
+          use-flakehub: false
+          diagnostic-endpoint: ""
+
+      - name: Build the simulation probe against .#fdbserver-lib (.#fdbserver-lib-probe)
+        run: nix build --print-build-logs '.#fdbserver-lib-probe' -o result-sim-probe
+
+      - name: The probe's own workload passes under the simulator
+        run: |
+          probe="$GITHUB_WORKSPACE/result-sim-probe"
+          mkdir -p "$RUNNER_TEMP/simulation" && cd "$RUNNER_TEMP/simulation"
+          timeout 900 "$probe/bin/fdbserver_lib_probe" -r simulation -s 1 -b off \
+            -f "$probe/share/fdbserver-lib-probe/FdbServerLibProbe.toml" | tee simulation.log
+          grep -F '1 tests passed; 0 tests failed.' simulation.log

@@ -124,9 +124,10 @@ jobs:
               # clang-tidy TUs -- they are built by their own clang cross-compile, not this build.
               fdbserver/workloads/guests/* ) continue ;;
 
-              # Built by their own CMake projects against the exported runtime (.#fdb-runtime), or added to
-              # the build only by that export, so this build's compile database has no entry for them.
-              packaging/fdb-runtime/* ) continue ;;
+              # Built by their own CMake projects against the exported runtime (.#fdb-runtime) or fdbserver
+              # (.#fdbserver-lib), or added to the build only by that export, so this build's compile
+              # database has no entry for them.
+              packaging/fdb-runtime/* | packaging/fdbserver-lib/* ) continue ;;
             esac
 
             # only c++ source files

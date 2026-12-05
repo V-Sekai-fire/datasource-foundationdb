@@ -1,0 +1,7 @@
+# Runs FdbServerLibProbe, the workload that fdbserver_lib_probe compiles apart from the fork:
+#   fdbserver_lib_probe -r simulation -f FdbServerLibProbe.toml -s <seed> -b off
+[[test]]
+testTitle = 'FdbServerLibProbe'
+
+    [[test.workload]]
+    testName = 'FdbServerLibProbe'

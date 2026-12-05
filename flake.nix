@@ -57,8 +57,8 @@
       ];
 
       # Files no build step reads stay out of src, so CI-, flake- and docs-only changes keep every
-      # derivation hash (and so its binary-cache entry). packaging/fdb-runtime reaches only the
-      # derivations that name it.
+      # derivation hash (and so its binary-cache entry). packaging/fdb-runtime and packaging/fdbserver-lib
+      # reach only the derivations that name them.
       fdbFileset = pkgs.lib.fileset.difference ./. (
         pkgs.lib.fileset.unions [
           ./.github
@@ -68,6 +68,7 @@
           ./AGENTS.md
           ./nix-dev.md
           ./packaging/fdb-runtime
+          ./packaging/fdbserver-lib
         ]
       );
       fdbSource = pkgs.lib.fileset.toSource {
@@ -195,8 +196,11 @@
         propagatedBuildInputs = [ pkgs.openssl ];
         installPhase = ''
           runHook preInstall
-          python3 ${fdbRuntimeExport}/export_runtime.py --prefix "$out" --target fdb_runtime_contract \
-            --template ${fdbRuntimeExport}/FdbRuntimeConfig.cmake.in
+          python3 ${fdbRuntimeExport}/export_runtime.py --prefix "$out" \
+            --package FdbRuntime --target-name fdb::client \
+            --compile-object fdb-runtime-export/CMakeFiles/fdb_runtime_contract.dir/contract.cpp.o \
+            --link-output bin/fdb_runtime_contract \
+            --template ${fdbRuntimeExport}/package-config.cmake.in
           runHook postInstall
         '';
       });
@@ -207,6 +211,87 @@
       fdbRuntimeAsan = fdbRuntime.overrideAttrs (old: {
         pname = "foundationdb-vsekai-fdb-runtime-asan";
         cmakeFlags = old.cmakeFlags ++ [ "-DUSE_ASAN=ON" ];
+      });
+
+      # The hidama code in this tree, named once: fz, netphys, and the workloads, test files and guests of
+      # FlowQuicUdp, FlowRVStore, HidamaWt, NetphysCompute, NetphysServer and RelEngine. The cut moves it to
+      # the hidama-* repositories. Until then only .#fdbserver-lib leaves it out.
+      hidamaPaths = [
+        ./contrib/fz
+        ./fdbserver/netphys
+        ./fdbserver/workloads/guests
+        ./fdbserver/workloads/flowrvstore_guest.h
+        ./fdbserver/workloads/FlowQuicUdp.cpp
+        ./fdbserver/workloads/FlowQuicUdp.toml
+        ./fdbserver/workloads/FlowRVStore.cpp
+        ./fdbserver/workloads/FlowRVStore-netphys.toml
+        ./fdbserver/workloads/FlowRVStoreByteSmoke.toml
+        ./fdbserver/workloads/FlowRVStoreCtype.toml
+        ./fdbserver/workloads/FlowRVStoreElf.toml
+        ./fdbserver/workloads/FlowRVStoreFloat.toml
+        ./fdbserver/workloads/FlowRVStoreQuery.toml
+        ./fdbserver/workloads/FlowRVStoreRebac.toml
+        ./fdbserver/workloads/HidamaWt.cpp
+        ./fdbserver/workloads/HidamaWt.toml
+        ./fdbserver/workloads/NetphysCompute.cpp
+        ./fdbserver/workloads/NetphysCompute.toml
+        ./fdbserver/workloads/NetphysServer.cpp
+        ./fdbserver/workloads/NetphysServer.toml
+        ./fdbserver/workloads/RelEngine.cpp
+        ./fdbserver/workloads/RelEngine.h
+      ];
+
+      # .#fdbserver-lib — fdbserver as a static library, for simulation programs built outside this tree:
+      # libfdbserver_main.a (the objects of the fdbserver executable, main() included), every archive the
+      # fdbserver link names, the headers a workload compiles with, and lib/cmake/FdbServer, whose IMPORTED
+      # target fdb::server carries that compile and link. It is the .#fdbserver build over the tree without
+      # hidamaPaths. The tree does not change: export_runtime.py reads ninja's commands for one upstream
+      # workload and for the fdbserver link.
+      fdbServerLibGate = ./packaging/fdbserver-lib/gate;
+      fdbServerLib = fdbserverDrv.overrideAttrs (old: {
+        pname = "foundationdb-vsekai-fdbserver-lib";
+        src = pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = pkgs.lib.fileset.difference fdbFileset (pkgs.lib.fileset.unions hidamaPaths);
+        };
+        # The two lines that name the hidama code; after them the link list is upstream's. --replace-fail stops
+        # the build if either line changes or moves, so this output can never link hidama code unnoticed.
+        postPatch = old.postPatch + ''
+          substituteInPlace CMakeLists.txt --replace-fail \
+            'add_subdirectory(contrib/fz)  # spike 5014: fz WebTransport/QUIC libs for the HidamaWt in-sim workload' ""
+          substituteInPlace fdbserver/workloads/CMakeLists.txt --replace-fail \
+            $'  fdbserver_mocks3\n  fz_ca    # spike 5014: HidamaWt in-sim CA + QUIC (headers propagate PUBLIC from these targets)\n  fz_quic\n  netphys) # Plan I Stage 2: the ONE sanctioned place libnetphys meets fdbserver internals (the gate)' \
+            '  fdbserver_mocks3)'
+        '';
+        # The archives include openssl's headers, and the link names openssl's and jemalloc's libraries.
+        propagatedBuildInputs = [ pkgs.openssl pkgs.jemalloc ];
+        installPhase = ''
+          runHook preInstall
+          python3 ${fdbRuntimeExport}/export_runtime.py --prefix "$out" \
+            --package FdbServer --target-name fdb::server \
+            --compile-object fdbserver/workloads/CMakeFiles/fdbserver_workloads.dir/Cycle.cpp.o \
+            --link-output bin/fdbserver --main-archive libfdbserver_main.a \
+            --template ${fdbRuntimeExport}/package-config.cmake.in
+          runHook postInstall
+        '';
+        # The nm gate runs over the archives as fixup left them. Its planted control runs first: the same check
+        # over an archive that holds netphys::plantedSymbol() must catch it, or a pass would prove nothing.
+        doInstallCheck = true;
+        installCheckPhase = ''
+          runHook preInstallCheck
+          $CXX -c ${fdbServerLibGate}/planted_hidama_symbol.cpp -o planted_hidama_symbol.o
+          $AR rcs libplanted_hidama_symbol.a planted_hidama_symbol.o
+          status=0
+          bash ${fdbServerLibGate}/check_no_hidama_symbols.sh libplanted_hidama_symbol.a > planted.log 2>&1 || status=$?
+          if [ "$status" -ne 1 ] || ! grep -qF 'netphys::plantedSymbol()' planted.log; then
+            cat planted.log
+            echo "planted control: the gate did not catch netphys::plantedSymbol() (exit status $status)"
+            exit 1
+          fi
+          echo "planted control: the gate caught netphys::plantedSymbol() in libplanted_hidama_symbol.a"
+          bash ${fdbServerLibGate}/check_no_hidama_symbols.sh "$out"/lib/*.a
+          runHook postInstallCheck
+        '';
       });
 
       # .#fdb-runtime-probe — a NativeAPI and Net2 program built apart from the tree, the way another
@@ -226,6 +311,17 @@
         pname = "fdb-runtime-asan-probe";
         buildInputs = [ self.packages.${system}.fdb-runtime-asan ];
       });
+
+      # .#fdbserver-lib-probe — a simulation program built apart from the tree, the way hidama-netphysd
+      # builds against .#fdbserver-lib: find_package(FdbServer CONFIG), fdb::server, and a workload of its
+      # own. Its main() is fdbserver's. CI runs the workload under the simulator.
+      fdbServerLibProbe = pkgs.stdenv.mkDerivation {
+        pname = "fdbserver-lib-probe";
+        version = "8.0.1";
+        src = ./packaging/fdbserver-lib/probe;
+        nativeBuildInputs = [ pkgs.cmake pkgs.ninja ];
+        buildInputs = [ self.packages.${system}.fdbserver-lib ];
+      };
 
       # ================================================================================================
       # Plan I Stage 7 (sketch) — the layer-seal outputs. The CLOSURES are the machine-checked proof the
@@ -686,6 +782,8 @@ EOF
         fdb-runtime-asan = fdbRuntimeAsan;
         fdb-runtime-probe = fdbRuntimeProbe;
         fdb-runtime-asan-probe = fdbRuntimeAsanProbe;
+        fdbserver-lib = fdbServerLib;
+        fdbserver-lib-probe = fdbServerLibProbe;
         # Plan I layer outputs (sketch; see the derivations in the let block).
         mujoco-guest = mujocoGuestDrv;
         libnetphys = libnetphysDrv;
