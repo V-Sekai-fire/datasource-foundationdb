@@ -42,6 +42,9 @@ struct fz_quic {
 	uint8_t incoming[FZ_WT_DATAGRAM_MAX];
 	size_t incoming_count;
 	uint64_t received;
+	// Set once the connection is gone. A server's connection is deleted by picoquic, so cnx is dropped too.
+	int closed;
+	uint64_t close_error;
 };
 
 namespace {
@@ -58,8 +61,31 @@ bool tls_ready() {
 	return s_ready == 1;
 }
 
+void mark_closed(fz_quic *p_quic, picoquic_cnx_t *p_live_cnx) {
+	if (p_live_cnx != nullptr) {
+		uint64_t local = picoquic_get_local_error(p_live_cnx);
+		p_quic->close_error = local != 0 ? local : picoquic_get_remote_error(p_live_cnx);
+	}
+	p_quic->closed = 1;
+	p_quic->cnx = nullptr;
+}
+
+// picoquic deletes a server connection when it closes; then cnx is no longer in the context's list.
+void drop_deleted_connection(fz_quic *p_quic) {
+	if (p_quic->cnx == nullptr) {
+		return;
+	}
+	for (picoquic_cnx_t *listed = picoquic_get_first_cnx(p_quic->quic); listed != nullptr;
+			listed = picoquic_get_next_cnx(listed)) {
+		if (listed == p_quic->cnx) {
+			return;
+		}
+	}
+	mark_closed(p_quic, nullptr);
+}
+
 // The WebTransport session on FZ_WT_PATH: the server accepts a CONNECT and binds its stream prefix; both
-// ends then trade datagrams on it.
+// ends then trade datagrams on it. A server's prefix is deregistered as its connection is deleted.
 int on_session_event(picoquic_cnx_t *p_cnx, uint8_t *p_bytes, size_t p_length, picohttp_call_back_event_t p_event,
 		h3zero_stream_ctx_t *p_stream, void *p_app) {
 	fz_quic *self = static_cast<fz_quic *>(p_app);
@@ -86,6 +112,9 @@ int on_session_event(picoquic_cnx_t *p_cnx, uint8_t *p_bytes, size_t p_length, p
 				self->incoming_count = p_length;
 				self->received += 1;
 			}
+			return 0;
+		case picohttp_callback_deregister:
+			mark_closed(self, p_cnx);
 			return 0;
 		case picohttp_callback_provide_datagram:
 			if (self->outgoing_count > 0 && self->outgoing_count <= p_length) {
@@ -161,6 +190,8 @@ extern "C" fz_quic *fz_quic_new(int p_is_server, const char *p_cert_pem, const c
 	self->outgoing_count = 0;
 	self->incoming_count = 0;
 	self->received = 0;
+	self->closed = 0;
+	self->close_error = 0;
 	self->path.path = FZ_WT_PATH;
 	self->path.path_length = strlen(FZ_WT_PATH);
 	self->path.path_callback = on_session_event;
@@ -226,7 +257,8 @@ extern "C" int fz_quic_incoming(fz_quic *p_quic, const uint8_t *p_bytes, size_t 
 	to_sockaddr(p_to_ip, p_to_port, &to);
 	int ret = picoquic_incoming_packet(p_quic->quic, const_cast<uint8_t *>(p_bytes), p_count,
 			reinterpret_cast<struct sockaddr *>(&from), reinterpret_cast<struct sockaddr *>(&to), 0, 0, p_now_us);
-	if (p_quic->is_server && p_quic->cnx == nullptr) {
+	drop_deleted_connection(p_quic);
+	if (p_quic->is_server && p_quic->cnx == nullptr && !p_quic->closed) {
 		p_quic->cnx = picoquic_get_first_cnx(p_quic->quic);
 	}
 	return ret;
@@ -244,6 +276,7 @@ extern "C" int fz_quic_prepare(fz_quic *p_quic, uint64_t p_now_us, uint8_t *r_ou
 	*r_count = 0;
 	int ret = picoquic_prepare_next_packet(p_quic->quic, p_now_us, r_out, p_capacity, r_count, &to, &from, &if_index,
 			&log_cid, &last);
+	drop_deleted_connection(p_quic);
 	if (ret == 0 && *r_count > 0 && to.ss_family == AF_INET) {
 		const struct sockaddr_in *in = reinterpret_cast<const struct sockaddr_in *>(&to);
 		*r_to_ip = ntohl(in->sin_addr.s_addr);
@@ -259,6 +292,9 @@ extern "C" void fz_quic_set_require_client_cert(fz_quic *p_quic, int p_require) 
 }
 
 extern "C" int fz_quic_state(const fz_quic *p_quic) {
+	if (p_quic->closed) {
+		return FZ_QUIC_CLOSED;
+	}
 	if (p_quic->cnx == nullptr) {
 		return FZ_QUIC_IDLE;
 	}
@@ -273,6 +309,9 @@ extern "C" int fz_quic_state(const fz_quic *p_quic) {
 }
 
 extern "C" uint64_t fz_quic_error(const fz_quic *p_quic) {
+	if (p_quic->closed) {
+		return p_quic->close_error;
+	}
 	if (p_quic->cnx == nullptr) {
 		return 0;
 	}
@@ -286,11 +325,11 @@ extern "C" uint64_t fz_quic_next_wake(fz_quic *p_quic, uint64_t p_now_us) {
 }
 
 extern "C" int fz_quic_session(const fz_quic *p_quic) {
-	return p_quic->session;
+	return fz_quic_state(p_quic) == FZ_QUIC_CLOSED ? FZ_WT_CLOSED : p_quic->session;
 }
 
 extern "C" int fz_quic_send_datagram(fz_quic *p_quic, const uint8_t *p_bytes, size_t p_count) {
-	if (p_quic->session != FZ_WT_UP || p_count == 0 || p_count > sizeof p_quic->outgoing) {
+	if (fz_quic_session(p_quic) != FZ_WT_UP || p_count == 0 || p_count > sizeof p_quic->outgoing) {
 		return -1;
 	}
 	memcpy(p_quic->outgoing, p_bytes, p_count);
