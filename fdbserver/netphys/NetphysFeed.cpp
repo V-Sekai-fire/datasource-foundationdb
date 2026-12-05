@@ -100,6 +100,21 @@ size_t SpaceFeed::reapClosed() {
 	return freed;
 }
 
+std::vector<SessionDatagram> SpaceFeed::takeDatagrams() {
+	std::vector<SessionDatagram> datagrams;
+	for (std::pair<const uint64_t, SpaceSession>& entry : sessions) {
+		if (fz_quic_session(entry.second.quic) != FZ_WT_UP) {
+			continue;
+		}
+		uint8_t bytes[FZ_WT_DATAGRAM_MAX];
+		size_t count = fz_quic_take_datagram(entry.second.quic, bytes, sizeof bytes);
+		if (count > 0) {
+			datagrams.push_back(SessionDatagram{ &entry.second, std::vector<uint8_t>(bytes, bytes + count) });
+		}
+	}
+	return datagrams;
+}
+
 void SpaceFeed::publish(const uint8_t* p_bytes, size_t p_count, uint64_t p_nowUs) {
 	for (std::pair<const uint64_t, SpaceSession>& entry : sessions) {
 		if (fz_quic_session(entry.second.quic) == FZ_WT_UP) {

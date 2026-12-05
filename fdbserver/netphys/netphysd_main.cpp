@@ -1840,14 +1840,10 @@ int main(int argc, char** argv) {
 		size_t freedSessions = peers.reapClosed();
 		if (freedSessions > 0)
 			std::fprintf(stderr, "netphysd: freed %zu closed sessions (%zu live)\n", freedSessions, peers.size());
-		for (auto& kv : peers) {
-			netphys::SpaceSession& p = kv.second;
-			if (fz_quic_session(p.quic) != FZ_WT_UP)
-				continue;
-			uint8_t got[2048];
-			size_t n = fz_quic_take_datagram(p.quic, got, sizeof got);
-			if (n == 0)
-				continue;
+		for (netphys::SessionDatagram& datagram : peers.takeDatagrams()) {
+			netphys::SpaceSession& p = *datagram.session;
+			const uint8_t* got = datagram.bytes.data();
+			size_t n = datagram.bytes.size();
 			if (n >= (size_t)netphys::WIRE_REQUEST_BYTES && n < (size_t)netphys::ENTITY_PACKET_BYTES) {
 				uint8_t rawAction = got[0];
 				uint32_t rzone = ((uint32_t)got[1] << 24) | ((uint32_t)got[2] << 16) | ((uint32_t)got[3] << 8) | got[4];

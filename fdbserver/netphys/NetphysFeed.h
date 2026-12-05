@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <vector>
 
 namespace netphys {
 
@@ -50,6 +51,12 @@ struct SpaceSession {
 	uint16_t port = 0;
 };
 
+// A datagram a session that is up received, for the host to serve.
+struct SessionDatagram {
+	SpaceSession* session = nullptr;
+	std::vector<uint8_t> bytes;
+};
+
 using DatagramSender = std::function<void(uint32_t p_toIp, uint16_t p_toPort, const uint8_t* p_bytes, size_t p_count)>;
 
 class SpaceFeed {
@@ -70,6 +77,10 @@ public:
 	// Free the sessions whose connection has closed, and return how many. Call once per loop turn,
 	// outside every loop over the sessions: nothing else frees a session.
 	size_t reapClosed();
+
+	// The datagrams the sessions that are up received since the last call, in the order they arrived. Call
+	// after reapClosed: each names a session that is held.
+	std::vector<SessionDatagram> takeDatagrams();
 
 	// To every session that is up.
 	void publish(const uint8_t* p_bytes, size_t p_count, uint64_t p_nowUs);
