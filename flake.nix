@@ -352,8 +352,14 @@
         fileset = ./fdbserver/netphys;
       };
 
+      netphysFlowFz = pkgs.lib.fileset.toSource {
+        root = ./contrib/fz;
+        fileset = ./contrib/fz;
+      };
+
       # .#netphysd-flow — the NativeAPI and Net2 programs of the port, built against .#fdb-runtime
-      # (find_package(FdbRuntime CONFIG), fdb::client, no fdbserver). Today the bug-A twin.
+      # (find_package(FdbRuntime CONFIG), fdb::client, no fdbserver): netphysd_flow, the server, whose
+      # WebTransport edge (fz and libnetphys) compiles from the tree, and the bug-A twin.
       netphysFlow = pkgs.stdenv.mkDerivation {
         pname = "netphysd-flow";
         version = "8.0.1";
@@ -363,7 +369,10 @@
         };
         nativeBuildInputs = [ pkgs.cmake pkgs.ninja ];
         buildInputs = [ self.packages.${system}.fdb-runtime ];
-        cmakeFlags = [ "-DNETPHYS_INCLUDE_ROOT=${netphysFlowHeaders}" ];
+        cmakeFlags = [
+          "-DNETPHYS_INCLUDE_ROOT=${netphysFlowHeaders}"
+          "-DNETPHYS_FZ_ROOT=${netphysFlowFz}"
+        ];
       };
 
       # .#netphysd-flow-asan — the same programs against .#fdb-runtime-asan, so they run under AddressSanitizer.
