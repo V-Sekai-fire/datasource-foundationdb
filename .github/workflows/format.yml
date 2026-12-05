@@ -1,13 +1,24 @@
 name: clang-format
 
 on:
+  # Only C/C++ changes can fail clang-format, so skip the run on a PR that touches none.
   pull_request:
     branches:
       - main
       - release-8.0
+    paths:
+      - '**/*.c'
+      - '**/*.cpp'
+      - '**/*.h'
+      - '**/*.hpp'
+      - '.github/workflows/format.yml'
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   clang-format:
