@@ -63,6 +63,16 @@ size_t fz_quic_take_datagram(fz_quic *p_quic, uint8_t *r_out, size_t p_capacity)
 typedef void (*fz_datagram_receiver)(void *p_context, const uint8_t *p_bytes, size_t p_count);
 void fz_quic_set_datagram_receiver(fz_quic *p_quic, fz_datagram_receiver p_receiver, void *p_context);
 
+// Outgoing datagrams pulled when the connection can send them, so none waits in fz to be overwritten: once
+// set, each packet that may carry a datagram, and has none from fz_quic_send_datagram, asks p_source for
+// one of at most p_capacity bytes. The source writes it to r_out and returns its length (0: none that
+// fits), and sets *r_more while it holds another. One datagram goes in each packet, as on the slot path.
+typedef size_t (*fz_datagram_source)(void *p_context, uint64_t p_now_us, uint8_t *r_out, size_t p_capacity,
+		int *r_more);
+void fz_quic_set_datagram_source(fz_quic *p_quic, fz_datagram_source p_source, void *p_context);
+// The source holds a datagram: the connection asks for it, and for the next, as fast as it may send.
+int fz_quic_datagram_ready(fz_quic *p_quic);
+
 #ifdef __cplusplus
 }
 #endif

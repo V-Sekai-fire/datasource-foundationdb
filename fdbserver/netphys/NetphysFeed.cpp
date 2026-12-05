@@ -3,6 +3,7 @@
  */
 #include "fdbserver/netphys/NetphysFeed.h"
 
+#include <cstring>
 #include <utility>
 
 namespace netphys {
@@ -81,6 +82,7 @@ bool SpaceFeed::receive(const uint8_t* p_bytes,
 		fz_quic_set_require_client_cert(session.quic, p_credentials.requireClientCertificate ? 1 : 0);
 		fz_quic_set_datagram_receiver(session.quic, &SpaceFeed::collectDatagram, this);
 		found = sessions.emplace(key, session).first;
+		fz_quic_set_datagram_source(found->second.quic, &SpaceFeed::pullDatagram, &found->second);
 		created = true;
 	}
 	receivingKey = key;
@@ -131,10 +133,50 @@ std::vector<SessionDatagram> SpaceFeed::takeDatagrams() {
 	return datagrams;
 }
 
-void SpaceFeed::publish(const uint8_t* p_bytes, size_t p_count, uint64_t p_nowUs) {
+void SessionOutbox::putState(Entity const& p_entity, const uint8_t* p_bytes, size_t p_count) {
+	for (PendingState& pending : states) {
+		if (pending.entity == p_entity) {
+			pending.bytes.assign(p_bytes, p_bytes + p_count);
+			return;
+		}
+	}
+	states.push_back(PendingState{ p_entity, std::vector<uint8_t>(p_bytes, p_bytes + p_count) });
+}
+
+void SessionOutbox::putReply(const uint8_t* p_bytes, size_t p_count, uint64_t p_nowUs) {
+	replies.push_back(PendingReply{ p_nowUs, std::vector<uint8_t>(p_bytes, p_bytes + p_count) });
+}
+
+size_t SessionOutbox::take(uint8_t* r_out, size_t p_capacity, uint64_t p_nowUs) {
+	while (!replies.empty() && p_nowUs - replies.front().queuedUs >= REPLY_LIFETIME_US) {
+		replies.pop_front();
+	}
+	bool reply = !replies.empty();
+	if (!reply && states.empty()) {
+		return 0;
+	}
+	std::vector<uint8_t> const& next = reply ? replies.front().bytes : states.front().bytes;
+	if (next.size() > p_capacity) {
+		return 0;
+	}
+	size_t count = next.size();
+	std::memcpy(r_out, next.data(), count);
+	if (reply) {
+		replies.pop_front();
+	} else {
+		states.pop_front();
+	}
+	return count;
+}
+
+void SpaceFeed::publishState(SessionOutbox::Entity const& p_entity,
+                             const uint8_t* p_bytes,
+                             size_t p_count,
+                             uint64_t p_nowUs) {
 	for (std::pair<const uint64_t, SpaceSession>& entry : sessions) {
 		if (fz_quic_session(entry.second.quic) == FZ_WT_UP) {
-			fz_quic_send_datagram(entry.second.quic, p_bytes, p_count);
+			entry.second.outbox.putState(p_entity, p_bytes, p_count);
+			offer(entry.second, p_nowUs);
 		}
 	}
 	flush(p_nowUs);
@@ -143,7 +185,10 @@ void SpaceFeed::publish(const uint8_t* p_bytes, size_t p_count, uint64_t p_nowUs
 void SpaceFeed::publishPacket(EntityPacket const& p_packet, uint64_t p_nowUs) {
 	uint8_t bytes[ENTITY_PACKET_BYTES];
 	encodeEntityPacket(p_packet, bytes);
-	publish(bytes, ENTITY_PACKET_BYTES, p_nowUs);
+	publishState(SessionOutbox::Entity{ p_packet.classOwner >> 24, p_packet.subIndex, p_packet.gid },
+	             bytes,
+	             ENTITY_PACKET_BYTES,
+	             p_nowUs);
 }
 
 bool SpaceFeed::beatIsland(IslandHeartbeat const& p_heartbeat, uint64_t& r_sentUs, uint64_t p_nowUs) {
@@ -152,14 +197,26 @@ bool SpaceFeed::beatIsland(IslandHeartbeat const& p_heartbeat, uint64_t& r_sentU
 	}
 	uint8_t bytes[ENTITY_PACKET_BYTES];
 	encodeIslandHeartbeat(p_heartbeat, bytes);
-	publish(bytes, ENTITY_PACKET_BYTES, p_nowUs);
+	publishState(SessionOutbox::Entity{ CLASS_COMMAND, p_heartbeat.zone, 0 }, bytes, ENTITY_PACKET_BYTES, p_nowUs);
 	r_sentUs = p_nowUs;
 	return true;
 }
 
 void SpaceFeed::sendTo(SpaceSession& p_session, const uint8_t* p_bytes, size_t p_count, uint64_t p_nowUs) {
-	fz_quic_send_datagram(p_session.quic, p_bytes, p_count);
+	p_session.outbox.putReply(p_bytes, p_count, p_nowUs);
+	offer(p_session, p_nowUs);
 	flushSession(p_session, p_nowUs);
+}
+
+void SpaceFeed::offer(SpaceSession& p_session, uint64_t /*p_nowUs*/) {
+	fz_quic_datagram_ready(p_session.quic);
+}
+
+size_t SpaceFeed::pullDatagram(void* p_session, uint64_t p_nowUs, uint8_t* r_out, size_t p_capacity, int* r_more) {
+	SessionOutbox& outbox = static_cast<SpaceSession*>(p_session)->outbox;
+	size_t count = outbox.take(r_out, p_capacity, p_nowUs);
+	*r_more = outbox.empty() ? 0 : 1;
+	return count;
 }
 
 void SpaceFeed::flush(uint64_t p_nowUs) {

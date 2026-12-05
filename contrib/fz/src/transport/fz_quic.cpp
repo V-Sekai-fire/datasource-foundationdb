@@ -44,6 +44,9 @@ struct fz_quic {
 	fz_datagram_receiver receiver;
 	void *receiver_context;
 	uint64_t received;
+	fz_datagram_source source;
+	void *source_context;
+	int source_has_more;
 	// Set once the connection is gone. A server's connection is deleted by picoquic, so cnx is dropped too.
 	int closed;
 	uint64_t close_error;
@@ -84,6 +87,26 @@ void drop_deleted_connection(fz_quic *p_quic) {
 		}
 	}
 	mark_closed(p_quic, nullptr);
+}
+
+// One datagram from the host's source into the packet picoquic is filling. The session is not left ready,
+// so the packet carries one; fz_quic_prepare marks it ready again for the next packet while the source has
+// more.
+int provide_pulled(fz_quic *p_quic, uint8_t *p_context, size_t p_room) {
+	uint8_t pulled[FZ_WT_DATAGRAM_MAX];
+	int more = 0;
+	size_t count = p_quic->source(p_quic->source_context, p_quic->now_us, pulled,
+			p_room < sizeof pulled ? p_room : sizeof pulled, &more);
+	p_quic->source_has_more = more;
+	if (count == 0) {
+		return 0;
+	}
+	uint8_t *buffer = h3zero_provide_datagram_buffer(p_context, count, 0);
+	if (buffer == nullptr) {
+		return -1;
+	}
+	memcpy(buffer, pulled, count);
+	return 0;
 }
 
 // The WebTransport session on FZ_WT_PATH: the server accepts a CONNECT and binds its stream prefix; both
@@ -129,8 +152,9 @@ int on_session_event(picoquic_cnx_t *p_cnx, uint8_t *p_bytes, size_t p_length, p
 				}
 				memcpy(buffer, self->outgoing, self->outgoing_count);
 				self->outgoing_count = 0;
+				return 0;
 			}
-			return 0;
+			return self->source != nullptr ? provide_pulled(self, p_bytes, p_length) : 0;
 		default:
 			return 0;
 	}
@@ -197,6 +221,9 @@ extern "C" fz_quic *fz_quic_new(int p_is_server, const char *p_cert_pem, const c
 	self->receiver = nullptr;
 	self->receiver_context = nullptr;
 	self->received = 0;
+	self->source = nullptr;
+	self->source_context = nullptr;
+	self->source_has_more = 0;
 	self->closed = 0;
 	self->close_error = 0;
 	self->path.path = FZ_WT_PATH;
@@ -274,6 +301,9 @@ extern "C" int fz_quic_incoming(fz_quic *p_quic, const uint8_t *p_bytes, size_t 
 extern "C" int fz_quic_prepare(fz_quic *p_quic, uint64_t p_now_us, uint8_t *r_out, size_t p_capacity, size_t *r_count,
 		uint32_t *r_to_ip, uint16_t *r_to_port) {
 	p_quic->now_us = p_now_us;
+	if (p_quic->source_has_more && fz_quic_session(p_quic) == FZ_WT_UP) {
+		h3zero_set_datagram_ready(p_quic->cnx, p_quic->control_stream_id);
+	}
 	struct sockaddr_storage to;
 	struct sockaddr_storage from;
 	memset(&to, 0, sizeof to);
@@ -347,6 +377,19 @@ extern "C" int fz_quic_send_datagram(fz_quic *p_quic, const uint8_t *p_bytes, si
 extern "C" void fz_quic_set_datagram_receiver(fz_quic *p_quic, fz_datagram_receiver p_receiver, void *p_context) {
 	p_quic->receiver = p_receiver;
 	p_quic->receiver_context = p_context;
+}
+
+extern "C" void fz_quic_set_datagram_source(fz_quic *p_quic, fz_datagram_source p_source, void *p_context) {
+	p_quic->source = p_source;
+	p_quic->source_context = p_context;
+}
+
+extern "C" int fz_quic_datagram_ready(fz_quic *p_quic) {
+	if (p_quic->source == nullptr || fz_quic_session(p_quic) != FZ_WT_UP) {
+		return -1;
+	}
+	p_quic->source_has_more = 1;
+	return h3zero_set_datagram_ready(p_quic->cnx, p_quic->control_stream_id);
 }
 
 extern "C" size_t fz_quic_take_datagram(fz_quic *p_quic, uint8_t *r_out, size_t p_capacity) {

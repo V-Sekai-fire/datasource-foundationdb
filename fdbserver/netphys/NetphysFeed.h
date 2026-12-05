@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <set>
@@ -48,10 +49,53 @@ struct SessionCredentials {
 	bool requireClientCertificate = true;
 };
 
+// The page stops waiting for a reply REPLY_TIMEOUT_MS after its request (hidama-fdb net/transport.mjs), so a
+// reply that has not gone by then is dropped.
+inline constexpr uint64_t REPLY_LIFETIME_US = 1500000;
+
+// What a session still owes its peer, taken one datagram at a time as its connection sends.
+//
+// A state is latest-wins. The outbox holds at most one datagram per entity (a cube by its zone and gid, an
+// island's heartbeat by its zone), a newer one replaces it in place, and the entity that has waited longest
+// goes first. So it never holds more datagrams than there are entities, and never sends a state that a
+// newer one replaced. A reply goes ahead of every state, in the order of the replies, and is dropped once
+// it is REPLY_LIFETIME_US old.
+class SessionOutbox {
+public:
+	struct Entity {
+		uint32_t kind = 0; // the class byte
+		uint32_t zone = 0;
+		uint32_t gid = 0;
+		bool operator==(Entity const&) const = default;
+	};
+
+	void putState(Entity const& p_entity, const uint8_t* p_bytes, size_t p_count);
+	void putReply(const uint8_t* p_bytes, size_t p_count, uint64_t p_nowUs);
+	// The next datagram into r_out when it fits in p_capacity: its length, or 0.
+	size_t take(uint8_t* r_out, size_t p_capacity, uint64_t p_nowUs);
+	size_t pendingStates() const { return states.size(); }
+	size_t pendingReplies() const { return replies.size(); }
+	bool empty() const { return states.empty() && replies.empty(); }
+
+private:
+	struct PendingState {
+		Entity entity;
+		std::vector<uint8_t> bytes;
+	};
+	struct PendingReply {
+		uint64_t queuedUs = 0;
+		std::vector<uint8_t> bytes;
+	};
+
+	std::deque<PendingState> states; // the entity that has waited longest first
+	std::deque<PendingReply> replies; // in the order they were put
+};
+
 struct SpaceSession {
 	fz_quic* quic = nullptr;
 	uint32_t ip = 0;
 	uint16_t port = 0;
+	SessionOutbox outbox;
 };
 
 // A datagram a session that is up received, for the host to serve.
@@ -111,9 +155,9 @@ public:
 	// after reapClosed: each names a session that is held.
 	std::vector<SessionDatagram> takeDatagrams();
 
-	// To every session that is up.
-	void publish(const uint8_t* p_bytes, size_t p_count, uint64_t p_nowUs);
+	// A cube's state, to every session that is up.
 	void publishPacket(EntityPacket const& p_packet, uint64_t p_nowUs);
+	// A reply, to one session.
 	void sendTo(SpaceSession& p_session, const uint8_t* p_bytes, size_t p_count, uint64_t p_nowUs);
 	// An island's heartbeat, to every session that is up, when one is due: none since the island came up
 	// (r_sentUs 0) or the last ISLAND_HEARTBEAT_PERIOD_US ago. Call it after the frames of each tick the
@@ -138,6 +182,12 @@ private:
 
 	// fz's receiver: every datagram the session in receive() takes, appended in arrival order.
 	static void collectDatagram(void* p_feed, const uint8_t* p_bytes, size_t p_count);
+	// An entity's state, into the outbox of every session that is up.
+	void publishState(SessionOutbox::Entity const& p_entity, const uint8_t* p_bytes, size_t p_count, uint64_t p_nowUs);
+	// The session's outbox has a datagram for its connection.
+	static void offer(SpaceSession& p_session, uint64_t p_nowUs);
+	// fz's source: the next datagram of the session's outbox, as its connection sends.
+	static size_t pullDatagram(void* p_session, uint64_t p_nowUs, uint8_t* r_out, size_t p_capacity, int* r_more);
 	void flushSession(SpaceSession& p_session, uint64_t p_nowUs);
 
 	uint32_t localIp = 0;
