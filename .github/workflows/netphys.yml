@@ -136,6 +136,9 @@ jobs:
       - name: predict_differential (the position predictor against Predict.lean's vectors)
         run: result-tools/bin/predict_differential fdbserver/netphys/tools/predict_golden.csv
 
+      - name: store_tuple_differential (the store v1 tuple codec against the spec's corpus)
+        run: result-tools/bin/store_tuple_differential fdbserver/netphys/tools/store-tuple-v1.txt
+
       - name: Build the bring-up binaries (.#seed, .#netphys-wtclient) and start each
         run: |
           nix build --print-build-logs '.#seed' -o result-seed

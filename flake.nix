@@ -403,6 +403,7 @@
         "resident_proof"
         "space_feed_proof"
         "predict_differential"
+        "store_tuple_differential"
       ];
       netphysToolsDrv = fdbTree.overrideAttrs (old: {
         pname = "foundationdb-vsekai-netphys-tools";

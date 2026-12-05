@@ -139,6 +139,14 @@ add_executable(predict_differential tools/predict_differential.cpp)
 target_include_directories(predict_differential PRIVATE ${CMAKE_SOURCE_DIR})
 set_target_properties(predict_differential PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
+# ---- store_tuple_differential: the store v1 tuple codec against the Lean spec's corpus (a test driver) ----
+# Reads the codec corpus (tools/store-tuple-v1.txt, generated from domain/spec/Hidama/Tuple.lean in
+# hidama-fdb) and requires StoreTuple.h to pack, unpack and order every case, reject every non-canonical
+# form, and a planted 0x02->0x01 control to then unpack. Header-only; links nothing. Built explicitly.
+add_executable(store_tuple_differential tools/store_tuple_differential.cpp)
+target_include_directories(store_tuple_differential PRIVATE ${CMAKE_SOURCE_DIR})
+set_target_properties(store_tuple_differential PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
 # ---- space_feed_proof: netphysd's session table over real fz engines (a test driver, NOT deployed) ----
 # An in-memory network and a virtual clock: no FDB, no sockets. Links libnetphys. Built explicitly.
 add_executable(space_feed_proof tools/space_feed_proof.cpp)
