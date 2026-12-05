@@ -198,8 +198,7 @@ Future<Void> runEdge(ServerConfig p_config, netphys::SessionLeaves const* p_leav
 	}
 	TraceEvent("NetphysdFlowStopping")
 	    .detail("DatagramsReceived", service.received)
-	    .detail("SessionsUp", service.sessionsUp)
-	    .detail("SendsDropped", edge->droppedSends);
+	    .detail("SessionsUp", service.sessionsUp);
 }
 
 Future<Void> serve(int* r_exitCode) {
