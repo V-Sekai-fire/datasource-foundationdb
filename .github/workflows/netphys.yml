@@ -86,6 +86,28 @@ jobs:
             timeout 60 result-netphysd/bin/netphysd 2>&1 | tee netphysd.log
           grep -q 'serving WebTransport' netphysd.log
 
+      - name: netphysd takes its node id from NETPHYSD_MACHINE_ID
+        run: |
+          state="$RUNNER_TEMP/netphysd-machine-id"
+          mkdir -p "$state"
+          head -c 32 /dev/urandom | base64 -w0 > "$state/ca-seed.b64"
+          run_netphysd() {
+            NETPHYSD_RUN_SECONDS=3 NETPHYSD_CLUSTER_FILE="$state/absent.cluster" \
+              NETPHYSD_CERT_DIR="$state" NETPHYSD_CA_SEED_FILE="$state/ca-seed.b64" \
+              timeout 60 result-netphysd/bin/netphysd "$@" 2>&1
+          }
+          # With a machine id and no node id, the node id comes from the machine id.
+          env NETPHYSD_LEASE=1 NETPHYSD_MACHINE_ID=ci-runner "$(command -v bash)" -c \
+            "$(declare -f run_netphysd); state='$state'; run_netphysd" | tee machine-id.log || true
+          grep -q 'netphysd: node id [0-9]* from NETPHYSD_MACHINE_ID' machine-id.log
+          # Planted control: lease mode with neither variable must name the error and exit non-zero.
+          status=0
+          env NETPHYSD_LEASE=1 "$(command -v bash)" -c \
+            "$(declare -f run_netphysd); state='$state'; run_netphysd" > control.log 2>&1 || status=$?
+          cat control.log
+          if [ "$status" -eq 0 ]; then echo "control: lease mode without a node id exited 0"; exit 1; fi
+          grep -q 'netphysd: lease mode (NETPHYSD_LEASE=1) needs a node id' control.log
+
   netphys-tools:
     name: netphys-tools
     runs-on: ubuntu-24.04

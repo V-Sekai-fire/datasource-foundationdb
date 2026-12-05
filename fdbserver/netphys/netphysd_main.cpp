@@ -25,6 +25,7 @@
 #include "fdbserver/netphys/INetphysTxn.h"
 #include "fdbserver/netphys/NetphysCore.h"
 #include "fdbserver/netphys/NetphysFeed.h"
+#include "fdbserver/netphys/NetphysNodeId.h"
 #include "fdbserver/netphys/NetphysHold.h"
 #include "fdbserver/netphys/NetphysIncoming.h"
 #include "fdbserver/netphys/NetphysMerge.h" // Stage D: the predictive merge/split broad-phase (pure)
@@ -745,23 +746,30 @@ int main(int argc, char** argv) {
 	g_positionalKeys = atoi(envOr("NETPHYS_POSITIONAL_KEYS", "0").c_str()) != 0;
 	// The owner id is the island-lease owner AND the anti-affinity key: one netphysd == one machine, so a
 	// distinct node id is a distinct machine. NETPHYSD_NODE_ID is authoritative; when it is unset we hash
-	// FLY_MACHINE_ID (FNV-1a) into a stable per-machine id so the Fly deploy never needs to assign one by
+	// NETPHYSD_MACHINE_ID (FNV-1a) into a stable per-machine id so a deploy never needs to assign one by
 	// hand and two machines never collide -- this is the owner-and-ghost-on-different-machines guarantee.
-	std::string flyMachineId = envOr("FLY_MACHINE_ID", "");
-	uint64_t nodeId = strtoull(envOr("NETPHYSD_NODE_ID", "0").c_str(), nullptr, 10);
-	if (nodeId == 0 && !flyMachineId.empty()) {
-		uint64_t hash = 1469598103934665603ull;
-		for (char character : flyMachineId) {
-			hash = (hash ^ (uint8_t)character) * 1099511628211ull;
-		}
-		nodeId = hash == 0 ? 1 : hash;
+	const netphys::ResolvedNodeId resolvedNodeId =
+	    netphys::resolveNodeId(envOr("NETPHYSD_NODE_ID", ""), envOr("NETPHYSD_MACHINE_ID", ""));
+	const uint64_t nodeId = resolvedNodeId.nodeId;
+	switch (resolvedNodeId.source) {
+	case netphys::NodeIdSource::NodeIdVariable:
+		std::fprintf(stderr, "netphysd: node id %llu from NETPHYSD_NODE_ID\n", (unsigned long long)nodeId);
+		break;
+	case netphys::NodeIdSource::MachineIdVariable:
+		std::fprintf(stderr, "netphysd: node id %llu from NETPHYSD_MACHINE_ID\n", (unsigned long long)nodeId);
+		break;
+	case netphys::NodeIdSource::None:
+		break;
 	}
 	const uint64_t leaseTtlMs = strtoull(envOr("NETPHYSD_LEASE_TTL_MS", "3000").c_str(), nullptr, 10);
 	uint64_t leaseRenewMs = strtoull(envOr("NETPHYSD_LEASE_RENEW_MS", "0").c_str(), nullptr, 10);
 	if (leaseRenewMs == 0)
 		leaseRenewMs = leaseTtlMs / 3 > 0 ? leaseTtlMs / 3 : 1; // renew well before expiry
 	if (leaseMode && nodeId == 0) {
-		std::fprintf(stderr, "netphysd: NETPHYSD_LEASE=1 requires NETPHYSD_NODE_ID > 0\n");
+		std::fprintf(stderr,
+		             "netphysd: lease mode (NETPHYSD_LEASE=1) needs a node id. Set NETPHYSD_NODE_ID to a number "
+		             "above 0, or set NETPHYSD_MACHINE_ID to an id that is stable for this machine and different "
+		             "from every other machine's.\n");
 		return 1;
 	}
 	// Stage D: predictive merge/split (requires lease mode). When two leased islands' bodies are within
@@ -775,8 +783,8 @@ int main(int argc, char** argv) {
 	// this node shadows (empty == no ghost, so Stage C/D behaviour is byte-for-byte unchanged). The ghost
 	// needs the owner to fold its per-tick WorldOp log into the fenced commit: NETPHYS_GHOST_OPLOG=1 turns
 	// that on for the islands THIS node owns (so a neighbour's ghost can replay them). Anti-affinity is the
-	// distinct node id (one netphysd == one machine); FLY_MACHINE_ID is logged and, when NETPHYSD_NODE_ID
-	// is unset, hashed into the node id so two machines never collide. NETPHYS_GHOST_MISS_MS is the
+	// distinct node id (one netphysd == one machine); when NETPHYSD_NODE_ID is unset, NETPHYSD_MACHINE_ID
+	// is hashed into the node id so two machines never collide. NETPHYS_GHOST_MISS_MS is the
 	// missed-beat death threshold on the ghost's own clock; NETPHYS_GHOST_OP_WINDOW bounds the op-log.
 	std::vector<uint32_t> ghostZones;
 	{
