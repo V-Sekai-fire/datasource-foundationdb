@@ -124,16 +124,30 @@ inline double getF64(const uint8_t* p) {
 inline void putWorldOp(uint8_t* r_record, WorldOp const& p_op) {
 	putU32(r_record, p_op.opcode);
 	putU32(r_record + 4, p_op.gid);
-	for (int c = 0; c < 7; c++) {
-		putF64(r_record + 8 + (size_t)c * 8, p_op.p[c]);
+	switch (p_op.opcode) {
+	case WORLD_HOLD_SAMPLE:
+		netphys_hold_sample_write(r_record + 8, p_op.sampleKind, &p_op.sample);
+		break;
+	default:
+		for (int c = 0; c < 7; c++) {
+			putF64(r_record + 8 + (size_t)c * 8, p_op.p[c]);
+		}
+		break;
 	}
 }
 inline WorldOp getWorldOp(const uint8_t* p_record) {
 	WorldOp op;
 	op.opcode = getU32(p_record);
 	op.gid = getU32(p_record + 4);
-	for (int c = 0; c < 7; c++) {
-		op.p[c] = getF64(p_record + 8 + (size_t)c * 8);
+	switch (op.opcode) {
+	case WORLD_HOLD_SAMPLE:
+		op.sampleKind = netphys_hold_sample_read(p_record + 8, &op.sample);
+		break;
+	default:
+		for (int c = 0; c < 7; c++) {
+			op.p[c] = getF64(p_record + 8 + (size_t)c * 8);
+		}
+		break;
 	}
 	return op;
 }

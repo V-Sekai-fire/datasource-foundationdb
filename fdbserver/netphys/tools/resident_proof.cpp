@@ -893,7 +893,7 @@ int run() {
 //   - pushed every tick, the cube is where the hand was a tick before, less gravity's g dt^2, and turned as
 //     it was; so is a cube held by a HOLD op every tick, which shows the tracker turns it in its own frame;
 //   - pushed thinned, the cube takes the every-tick path within epsilon; a planted server that holds the
-//     hand at the last push, as netphysd's per-tick HOLD op does, does not;
+//     hand at the last push, as netphysd's per-tick HOLD op did, does not;
 //   - the thinned run, made twice with different seeds, is bit-identical.
 namespace hold_samples {
 

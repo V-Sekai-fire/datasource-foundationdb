@@ -691,7 +691,7 @@ struct Ghost {
 	bool worldUp = false;
 
 	uint64_t shadowTick = 0; // the absolute tick the shadow has stepped to (so digests line up with the owner)
-	std::vector<netphys::WorldOp> standingOps; // the last tick's HOLD ops, re-applied through the detect gap
+	netphys::HeldHands held; // the holds of the replayed log, kept as the owner keeps them
 	std::vector<netphys::CubePose> poses; // the last read-back shadow pose set
 	uint64_t lastDigest = 0; // the shadow digest at shadowTick (the gate matches this to the owner's)
 
@@ -1490,13 +1490,7 @@ int main(int argc, char** argv) {
 				}
 				ghost.shadowTick++;
 				ghost.lastDigest = digest;
-				// Retain only the HOLD ops as the standing set stepped through a future detection gap.
-				ghost.standingOps.clear();
-				for (netphys::WorldOp const& op : ops) {
-					if (op.opcode == netphys::WORLD_HOLD) {
-						ghost.standingOps.push_back(op);
-					}
-				}
+				netphys::replayHoldOps(ghost.held, ops);
 			}
 			if (faulted) {
 				continue;
@@ -1522,14 +1516,15 @@ int main(int argc, char** argv) {
 				ghost.tLastChangeUs = ioDriver.now_us();
 				continue;
 			}
-			// Step the shadow to the real-time-current tick over the detection gap, with the standing holds.
-			// The owner is silent, so no unseen input can exist -- this is bit-identical to the trajectory the
-			// owner would itself have produced, which is why the one-shot adopt below is sound.
+			// Step the shadow to the real-time-current tick over the detection gap, as the owner steps a tick
+			// with no input: its holds age, and the guest dead-reckons each held hand. The owner is silent, so
+			// no unseen input can exist -- this is bit-identical to the trajectory the owner would itself have
+			// produced, which is why the one-shot adopt below is sound.
 			uint64_t sinceBeatUs = tClaimUs > ghost.tLastChangeUs ? tClaimUs - ghost.tLastChangeUs : 0;
 			uint64_t wantTick = durableBefore + sinceBeatUs / netphys::TICK_PERIOD_US;
 			while (ghost.shadowTick < wantTick) {
 				uint64_t digest = 0;
-				int awake = ghost.core.stepWorldTick(ghost.standingOps, ghost.poses, digest);
+				int awake = ghost.core.stepWorldTick(netphys::islandTickOps(ghost.held, {}), ghost.poses, digest);
 				if (awake < 0) {
 					break;
 				}
@@ -1566,8 +1561,8 @@ int main(int argc, char** argv) {
 				continue;
 			}
 			// Promote: hand the warm world to a new owned island (no genesis replay). The sim loop steps and
-			// renews it from here exactly as any claimed island; reconstruct held cubes from the standing
-			// holds so a grabbed cube stays driven after the failover.
+			// renews it from here exactly as any claimed island, with the holds the shadow replayed, so a
+			// grabbed cube stays held after the failover.
 			Island& island = islandSlot(ghost.zone);
 			island.core.attachWorld(ghost.core.detachWorld());
 			island.worldUp = true;
@@ -1575,16 +1570,7 @@ int main(int argc, char** argv) {
 			island.poses = ghost.poses;
 			island.lastSimTickUs = ioDriver.now_us() - netphys::TICK_PERIOD_US;
 			island.forceBroadcast = true;
-			for (netphys::WorldOp const& op : ghost.standingOps) {
-				HeldHand hand;
-				for (int a = 0; a < 3; a++) {
-					hand.pos[a] = op.p[a];
-				}
-				for (int a = 0; a < 4; a++) {
-					hand.quat[a] = op.p[3 + a];
-				}
-				island.held[op.gid] = hand;
-			}
+			island.held = std::move(ghost.held);
 			std::fprintf(stderr,
 			             "netphysd: node %llu FAILOVER island zone=%u: owner missed beat; claimed epoch=%llu, "
 			             "adopted shadow tick=%llu (durable was %llu, gap=%llu ticks, cold-replay avoided); "
@@ -1938,10 +1924,9 @@ int main(int argc, char** argv) {
 					island.authority[gid - 1] = committed;
 				}
 				if (outcome == netphys::OUT_COMMITTED) {
-					// Update this cube's STORED hand target (Godot-frame metres + quat). The sim tick re-emits
-					// a HOLD op for every held cube EACH tick from this stored target, so the cube is held
-					// authoritatively even when the client streams poses slower than 64 Hz -- and the guest's
-					// velocity-limited tracker drives qpos to the drag position (no more snap-back on release).
+					// The hand takes the push, and the guest takes it as the sample of the next tick. Between
+					// samples the guest dead-reckons the hand as the page's model of it does, so the cube is held
+					// authoritatively along the hand's path while the page pushes only when that model misses.
 					netphys::moveHandToPush(island.held, push);
 					netphys::appendPushOps(island.held, push, island.pendingOps);
 				}
@@ -1980,10 +1965,8 @@ int main(int argc, char** argv) {
 					continue;
 				}
 			}
-			// Re-emit a HOLD op for every currently-held cube from its stored target, so a grabbed cube is
-			// driven to the drag position EVERY tick (not only on push ticks). These go FIRST; the committed
-			// grab/throw/release/reset ops follow in commit order (a RELEASE already erased its cube from
-			// `held`, so a throw is never overwritten by a stale hold).
+			// The tick feeds the guest the committed grab, push, throw, release and reset ops in commit order; the
+			// guest dead-reckons each held hand between its samples, so a hold needs no op of its own.
 			// A hold with no accepted push and no GRAB for HOLD_LEASE_TICKS lapses: the node clears it and drops
 			// the cube. After a conflict or an error the hold stays, and the next tick tries again.
 			for (uint32_t gid : netphys::lapsedHolds(island.held)) {
