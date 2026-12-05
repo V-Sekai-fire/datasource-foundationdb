@@ -1,15 +1,23 @@
 /*
  * space_feed_proof.cpp — netphysd's session table (NetphysFeed.h) over real fz engines, with no FDB and
  * no sockets: an in-memory network with 10 ms one way, and a virtual clock that steps 1 ms. A node turn
- * runs in netphysd's order: receive, flush, reap, then the island tick that streams awake cubes.
+ * runs in netphysd's order: receive, flush, reap, serve the datagrams the sessions took, then the 64 Hz
+ * island ticks that stream the awake cubes.
  *
  * The lab crash (exit 139 after a RESET, two live sessions plus stale ones): node A serves one island to
  * two live clients, which push a hand pose every 100 ms as a window holding a cube does, and to one stale
  * client. The stale client leaves, and its connection idles out, so picoquic deletes it. Then a world
- * reset wakes every cube for ten ticks, and A streams each awake cube to every session that reports up. A session whose
- * connection is gone must report closed from its own record, refuse datagrams without touching the deleted connection,
- * and be freed in the turn it closed; the live sessions must get every cube of the reset. Freed memory is filled with a
- * fixed byte, so a read of a deleted connection faults here every time instead of by chance.
+ * reset wakes every cube for ten ticks, and A streams each awake cube to every session that reports up.
+ * A session whose connection is gone must report closed from its own record, refuse datagrams without
+ * touching the deleted connection, and be freed in the turn it closed; the live sessions must get every
+ * cube of the reset. Freed memory is filled with a fixed byte, so a read of a deleted connection faults
+ * here every time instead of by chance.
+ *
+ * Datagrams that arrive together (lost grabs on the page): a page sends a hand-pose push in every frame
+ * right after a GRAB, so a GRAB and its first pushes reach the node in one pass of its UDP drain. fz's
+ * client puts one datagram in each packet, so the client here sends the GRAB and two pushes as three
+ * packets in one turn, which the node drains together as it drains frames bundled in one packet. netphysd
+ * must serve all three, in order.
  */
 #include "fdbserver/netphys/NetphysFeed.h"
 
@@ -21,6 +29,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <map>
 #include <set>
 #include <utility>
 #include <vector>
@@ -40,17 +49,24 @@ constexpr uint64_t ISLAND_TICK_US = SECOND_US / 64; // netphysd's 64 Hz island t
 constexpr uint32_t NODE_IP = 0x7f000001;
 constexpr uint16_t NODE_A_PORT = 7443;
 constexpr uint32_t CLIENT_IP = 0x7f000002;
-constexpr uint32_t ZONE = 1;
+constexpr uint32_t FIRST_ZONE = 1;
+constexpr uint32_t SECOND_ZONE = 2;
 constexpr uint32_t CUBES = 16;
 
-// The stale client leaves here. picoquic's default idle timeout (30 s) then closes A's end of it.
+// The lab crash. The stale client leaves here, and picoquic's default idle timeout (30 s) then closes A's
+// end of it.
 constexpr uint64_t STALE_LEAVES_US = START_US + 500 * MILLISECOND_US;
 constexpr uint64_t STALE_CLOSED_LIMIT_US = 31 * SECOND_US;
 constexpr uint64_t HAND_POSE_PERIOD_US = 100 * MILLISECOND_US;
 // The reset comes once the stale connection is gone, and wakes every cube for about ten ticks.
 constexpr uint64_t RESET_US = STALE_LEAVES_US + STALE_CLOSED_LIMIT_US;
 constexpr int RESET_AWAKE_TICKS = 10;
-constexpr uint64_t END_US = RESET_US + SECOND_US;
+constexpr uint64_t LAB_CRASH_END_US = RESET_US + SECOND_US;
+
+// Datagrams together: the client sends them once its session has been up for a while.
+constexpr uint64_t TOGETHER_US = START_US + SECOND_US;
+constexpr uint64_t TOGETHER_END_US = TOGETHER_US + 100 * MILLISECOND_US;
+constexpr uint32_t GRABBING_PLAYER = 7;
 
 uint64_t g_entropyState = 0x5eedf00dULL;
 
@@ -70,6 +86,25 @@ void feedEntropy() {
 			break;
 		}
 	}
+}
+
+int g_failures = 0;
+
+void report(bool p_passed, const char* p_check, const char* p_detail) {
+	std::printf("space_feed_proof: %s  %s: %s\n", p_passed ? "PASS" : "FAIL", p_check, p_detail);
+	if (!p_passed) {
+		g_failures++;
+	}
+}
+
+// "<n> ms" after p_originUs, or "never" for an event that did not happen (time 0).
+const char* millisecondsAfter(uint64_t p_timeUs, uint64_t p_originUs, char (&r_text)[32]) {
+	if (p_timeUs == 0 || p_timeUs < p_originUs) {
+		std::snprintf(r_text, sizeof r_text, "never");
+	} else {
+		std::snprintf(r_text, sizeof r_text, "%llu ms", (unsigned long long)((p_timeUs - p_originUs) / MILLISECOND_US));
+	}
+	return r_text;
 }
 
 struct Datagram {
@@ -103,24 +138,57 @@ struct Network {
 	}
 };
 
-netphys::EntityPacket cubeFrame(uint32_t p_gid) {
+netphys::EntityPacket cubeFrame(uint32_t p_zone, uint32_t p_gid) {
 	netphys::EntityPacket packet;
 	packet.gid = p_gid;
 	packet.classOwner = (uint32_t)netphys::CLASS_PROP << 24;
-	packet.subIndex = ZONE;
+	packet.subIndex = p_zone;
 	return packet;
 }
+
+struct Arrival {
+	uint64_t atUs = 0;
+	uint32_t zone = 0;
+	uint32_t gid = 0;
+};
 
 // A browser-like client session. It keeps fz's defaults, so only the node can bound its lifetime.
 struct Client {
 	uint16_t localPort = 0;
-	bool stale = false; // leaves at STALE_LEAVES_US
+	uint64_t leavesUs = 0; // 0: stays to the end
+	bool pushesHandPose = false;
 	fz_quic* quic = nullptr;
 	uint64_t upUs = 0;
 	uint64_t lastHandPoseUs = 0;
-	std::set<uint32_t> cubesAfterReset;
+	std::vector<Arrival> arrivals; // every cube frame it took
 
-	bool running(uint64_t p_nowUs) const { return !stale || p_nowUs < STALE_LEAVES_US; }
+	bool connect(netphys::SessionLeaves const& p_leaves, uint64_t p_nowUs) {
+		quic = fz_quic_new(0, p_leaves.clientCertificate, p_leaves.clientKey, p_leaves.root, p_nowUs);
+		return quic != nullptr &&
+		       fz_quic_connect(quic, NODE_IP, NODE_A_PORT, netphys::SESSION_SERVER_NAME, p_nowUs) == 0;
+	}
+
+	bool running(uint64_t p_nowUs) const { return quic != nullptr && (leavesUs == 0 || p_nowUs < leavesUs); }
+
+	// Send p_bytes at once: fz holds one outgoing datagram, so it leaves in its own packet.
+	void sendNow(Network& p_network, std::vector<uint8_t> const& p_bytes, uint64_t p_nowUs) {
+		fz_quic_send_datagram(quic, p_bytes.data(), p_bytes.size());
+		flush(p_network, p_nowUs);
+	}
+
+	void flush(Network& p_network, uint64_t p_nowUs) {
+		uint8_t buffer[2048];
+		for (int round = 0; round < 64; round++) {
+			size_t count = 0;
+			uint32_t toIp = 0;
+			uint16_t toPort = 0;
+			fz_quic_prepare(quic, p_nowUs, buffer, sizeof buffer, &count, &toIp, &toPort);
+			if (count == 0) {
+				break;
+			}
+			p_network.post(CLIENT_IP, localPort, toIp, toPort, buffer, count);
+		}
+	}
 
 	void receive(Datagram const& p_datagram, uint64_t p_nowUs) {
 		fz_quic_incoming(quic,
@@ -134,34 +202,128 @@ struct Client {
 		uint8_t bytes[FZ_WT_DATAGRAM_MAX];
 		netphys::EntityPacket packet;
 		if (fz_quic_take_datagram(quic, bytes, sizeof bytes) == netphys::ENTITY_PACKET_BYTES &&
-		    netphys::decodeEntityPacket(bytes, packet) && packet.subIndex == ZONE && p_nowUs >= RESET_US) {
-			cubesAfterReset.insert(packet.gid);
+		    netphys::decodeEntityPacket(bytes, packet) && (packet.classOwner >> 24) == netphys::CLASS_PROP) {
+			arrivals.push_back(Arrival{ p_nowUs, packet.subIndex, packet.gid });
 		}
 	}
 
 	void send(Network& p_network, uint64_t p_nowUs) {
-		if (!stale && upUs != 0 && p_nowUs - lastHandPoseUs >= HAND_POSE_PERIOD_US) {
+		if (pushesHandPose && upUs != 0 && p_nowUs - lastHandPoseUs >= HAND_POSE_PERIOD_US) {
 			uint8_t handPose[netphys::ENTITY_PACKET_BYTES];
-			netphys::encodeEntityPacket(cubeFrame(5), handPose);
+			netphys::encodeEntityPacket(cubeFrame(FIRST_ZONE, 5), handPose);
 			fz_quic_send_datagram(quic, handPose, sizeof handPose);
 			lastHandPoseUs = p_nowUs;
 		}
-		uint8_t buffer[2048];
-		for (int round = 0; round < 64; round++) {
-			size_t count = 0;
-			uint32_t toIp = 0;
-			uint16_t toPort = 0;
-			fz_quic_prepare(quic, p_nowUs, buffer, sizeof buffer, &count, &toIp, &toPort);
-			if (count == 0) {
-				break;
-			}
-			p_network.post(CLIENT_IP, localPort, toIp, toPort, buffer, count);
-		}
+		flush(p_network, p_nowUs);
 		if (upUs == 0 && fz_quic_session(quic) == FZ_WT_UP) {
 			upUs = p_nowUs;
 		}
 	}
+
+	// The cubes of p_zone that arrived from p_fromUs through p_toUs, each counted once.
+	size_t cubesBetween(uint32_t p_zone, uint64_t p_fromUs, uint64_t p_toUs) const {
+		std::set<uint32_t> gids;
+		for (Arrival const& arrival : arrivals) {
+			if (arrival.zone == p_zone && arrival.atUs >= p_fromUs && arrival.atUs <= p_toUs) {
+				gids.insert(arrival.gid);
+			}
+		}
+		return gids.size();
+	}
 };
+
+// A datagram netphysd served, and the client port of the session that took it.
+struct Served {
+	uint64_t atUs = 0;
+	uint16_t clientPort = 0;
+	std::vector<uint8_t> bytes;
+};
+
+// One island as netphysd hosts it.
+struct HostedIsland {
+	int awakeTicksLeft = 0; // every cube is awake for this many ticks
+};
+
+// Node A: its feed and islands, and the part of netphysd's loop turn after the UDP drain.
+struct Node {
+	explicit Node(Network& p_network)
+	  : feed(NODE_IP,
+	         NODE_A_PORT,
+	         [&p_network](uint32_t p_toIp, uint16_t p_toPort, const uint8_t* p_bytes, size_t p_count) {
+		         p_network.post(NODE_IP, NODE_A_PORT, p_toIp, p_toPort, p_bytes, p_count);
+	         }) {}
+
+	netphys::SpaceFeed feed;
+	std::map<uint32_t, HostedIsland> islands; // keyed by zone
+	uint64_t lastTickUs = START_US;
+	std::vector<Served> served;
+
+	// Every datagram the sessions took since the last turn, as netphysd serves its requests and pushes.
+	void serve(uint64_t p_nowUs) {
+		for (netphys::SessionDatagram& datagram : feed.takeDatagrams()) {
+			served.push_back(Served{ p_nowUs, datagram.session->port, std::move(datagram.bytes) });
+		}
+	}
+
+	// The island ticks when one is due: each awake cube goes to every session that is up.
+	void streamIslands(uint64_t p_nowUs) {
+		if (p_nowUs - lastTickUs < ISLAND_TICK_US) {
+			return;
+		}
+		lastTickUs = p_nowUs;
+		for (std::pair<const uint32_t, HostedIsland>& entry : islands) {
+			HostedIsland& island = entry.second;
+			if (island.awakeTicksLeft == 0) {
+				continue;
+			}
+			island.awakeTicksLeft--;
+			for (uint32_t gid = 1; gid <= CUBES; gid++) {
+				feed.publishPacket(cubeFrame(entry.first, gid), p_nowUs);
+			}
+		}
+	}
+};
+
+void deliver(Network& r_network,
+             Node& r_node,
+             std::vector<Client>& r_clients,
+             netphys::SessionCredentials const& p_credentials,
+             uint64_t p_nowUs) {
+	while (!r_network.inFlight.empty() && r_network.inFlight.front().deliverUs <= p_nowUs) {
+		Datagram datagram = std::move(r_network.inFlight.front());
+		r_network.inFlight.pop_front();
+		if (datagram.toIp == NODE_IP && datagram.toPort == NODE_A_PORT) {
+			r_node.feed.receive(datagram.bytes.data(),
+			                    datagram.bytes.size(),
+			                    datagram.fromIp,
+			                    datagram.fromPort,
+			                    p_credentials,
+			                    p_nowUs);
+			continue;
+		}
+		for (Client& client : r_clients) {
+			if (datagram.toPort == client.localPort && client.running(p_nowUs)) {
+				client.receive(datagram, p_nowUs);
+			}
+		}
+	}
+}
+
+void sendFromClients(Network& r_network, std::vector<Client>& r_clients, uint64_t p_nowUs) {
+	for (Client& client : r_clients) {
+		if (client.running(p_nowUs)) {
+			client.send(r_network, p_nowUs);
+		}
+	}
+}
+
+void freeClients(std::vector<Client>& r_clients) {
+	for (Client& client : r_clients) {
+		if (client.quic != nullptr) {
+			fz_quic_free(client.quic);
+		}
+	}
+}
 
 // What the gate sees of node A's session for one client.
 struct NodeSessionWatch {
@@ -222,23 +384,161 @@ size_t sessionsReportingUp(netphys::SpaceFeed& p_feed) {
 	return up;
 }
 
-int g_failures = 0;
-
-void report(bool p_passed, const char* p_check, const char* p_detail) {
-	std::printf("space_feed_proof: %s  %s: %s\n", p_passed ? "PASS" : "FAIL", p_check, p_detail);
-	if (!p_passed) {
-		g_failures++;
+void proveLabCrash(netphys::SessionCredentials const& p_credentials, netphys::SessionLeaves const& p_leaves) {
+	std::printf("space_feed_proof: the lab crash: a world reset after a stale session idles out\n");
+	Network network;
+	Node node(network);
+	node.islands[FIRST_ZONE] = HostedIsland{};
+	std::vector<Client> clients(3);
+	std::vector<NodeSessionWatch> watches(clients.size());
+	for (size_t index = 0; index < clients.size(); index++) {
+		Client& client = clients[index];
+		client.localPort = (uint16_t)(50001 + index);
+		client.leavesUs = index == 2 ? STALE_LEAVES_US : 0;
+		client.pushesHandPose = index != 2;
+		watches[index].clientPort = client.localPort;
+		if (!client.connect(p_leaves, START_US)) {
+			report(false, "clients connect", "an fz client could not connect");
+			freeClients(clients);
+			return;
+		}
 	}
+
+	for (uint64_t nowUs = START_US; nowUs <= LAB_CRASH_END_US; nowUs += STEP_US) {
+		network.nowUs = nowUs;
+		feedEntropy();
+		deliver(network, node, clients, p_credentials, nowUs);
+		node.feed.flush(nowUs);
+		observeBeforeReap(node.feed, watches, nowUs);
+		node.feed.reapClosed();
+		observeAfterReap(node.feed, watches, nowUs);
+		node.serve(nowUs);
+		if (nowUs == STALE_LEAVES_US) {
+			std::printf("space_feed_proof: the stale client leaves at %llu ms\n",
+			            (unsigned long long)((nowUs - START_US) / MILLISECOND_US));
+		}
+		if (nowUs == RESET_US) {
+			std::printf("space_feed_proof: world reset at %llu ms: every cube streams to the %zu sessions that report "
+			            "up\n",
+			            (unsigned long long)((nowUs - START_US) / MILLISECOND_US),
+			            sessionsReportingUp(node.feed));
+			std::fflush(stdout);
+			node.islands[FIRST_ZONE].awakeTicksLeft = RESET_AWAKE_TICKS;
+		}
+		node.streamIslands(nowUs);
+		sendFromClients(network, clients, nowUs);
+	}
+
+	char detail[256];
+	char when[32];
+	bool allUp = true;
+	for (size_t index = 0; index < clients.size(); index++) {
+		allUp = allUp && clients[index].upUs != 0 && watches[index].upUs != 0;
+	}
+	report(allUp, "sessions come up", "three clients, each up on both ends");
+	bool liveKept = true;
+	size_t resetCubes[2] = { 0, 0 };
+	for (size_t index = 0; index < 2; index++) {
+		liveKept = liveKept && watches[index].upUs != 0 && watches[index].closedUs == 0 && watches[index].freedUs == 0;
+		resetCubes[index] = clients[index].cubesBetween(FIRST_ZONE, RESET_US, LAB_CRASH_END_US);
+	}
+	report(liveKept, "live sessions kept", "both live sessions stay up on the node to the end");
+	NodeSessionWatch const& stale = watches[2];
+	std::snprintf(detail,
+	              sizeof detail,
+	              "closed %s after the client left (limit %llu ms)",
+	              millisecondsAfter(stale.closedUs, STALE_LEAVES_US, when),
+	              (unsigned long long)(STALE_CLOSED_LIMIT_US / MILLISECOND_US));
+	report(stale.closedUs != 0 && stale.closedUs - STALE_LEAVES_US <= STALE_CLOSED_LIMIT_US,
+	       "stale session reports closed",
+	       detail);
+	std::snprintf(detail,
+	              sizeof detail,
+	              "state %s, datagram %s",
+	              stale.closedStateReported ? "closed" : "not checked or not closed",
+	              stale.closedSendRefused ? "refused" : "not checked or accepted");
+	report(stale.closedStateReported && stale.closedSendRefused, "closed session touches no connection", detail);
+	std::snprintf(detail,
+	              sizeof detail,
+	              "freed %s after the client left, %s the turn it closed",
+	              millisecondsAfter(stale.freedUs, STALE_LEAVES_US, when),
+	              stale.freedUs != 0 && stale.freedUs == stale.closedUs ? "in" : "not in");
+	report(stale.freedUs != 0 && stale.freedUs == stale.closedUs, "closed session freed", detail);
+	std::snprintf(detail, sizeof detail, "%zu and %zu of %u cubes", resetCubes[0], resetCubes[1], CUBES);
+	report(resetCubes[0] == CUBES && resetCubes[1] == CUBES, "reset reaches every live session", detail);
+	freeClients(clients);
 }
 
-// "<n> ms" after p_originUs, or "never" for an event that did not happen (time 0).
-const char* millisecondsAfter(uint64_t p_timeUs, uint64_t p_originUs, char (&r_text)[32]) {
-	if (p_timeUs == 0 || p_timeUs < p_originUs) {
-		std::snprintf(r_text, sizeof r_text, "never");
-	} else {
-		std::snprintf(r_text, sizeof r_text, "%llu ms", (unsigned long long)((p_timeUs - p_originUs) / MILLISECOND_US));
+// A GRAB request for cube 5, then two hand-pose pushes that drag it, as the page sends them.
+std::vector<std::vector<uint8_t>> grabThenPushes() {
+	std::vector<std::vector<uint8_t>> datagrams;
+	netphys::WireRequest grab;
+	grab.action = netphys::OP_GRAB;
+	grab.zone = FIRST_ZONE;
+	grab.gid = 5;
+	grab.player = GRABBING_PLAYER;
+	datagrams.emplace_back(netphys::WIRE_REQUEST_BYTES);
+	netphys::encodeRequest(grab, datagrams.back().data());
+	for (int64_t heightUm : { 500000, 600000 }) {
+		netphys::EntityPacket push = cubeFrame(FIRST_ZONE, 5);
+		push.classOwner |= GRABBING_PLAYER;
+		push.posUm[1] = heightUm;
+		datagrams.emplace_back(netphys::ENTITY_PACKET_BYTES);
+		netphys::encodeEntityPacket(push, datagrams.back().data());
 	}
-	return r_text;
+	return datagrams;
+}
+
+void proveDatagramsTogether(netphys::SessionCredentials const& p_credentials, netphys::SessionLeaves const& p_leaves) {
+	std::printf("space_feed_proof: datagrams together: a GRAB and two hand-pose pushes in one pass\n");
+	Network network;
+	Node node(network);
+	node.islands[FIRST_ZONE] = HostedIsland{};
+	std::vector<Client> clients(1);
+	clients[0].localPort = 50031;
+	if (!clients[0].connect(p_leaves, START_US)) {
+		report(false, "clients connect", "an fz client could not connect");
+		freeClients(clients);
+		return;
+	}
+
+	std::vector<std::vector<uint8_t>> sent = grabThenPushes();
+	for (uint64_t nowUs = START_US; nowUs <= TOGETHER_END_US; nowUs += STEP_US) {
+		network.nowUs = nowUs;
+		feedEntropy();
+		deliver(network, node, clients, p_credentials, nowUs);
+		node.feed.flush(nowUs);
+		node.feed.reapClosed();
+		node.serve(nowUs);
+		node.streamIslands(nowUs);
+		if (nowUs == TOGETHER_US) {
+			for (std::vector<uint8_t> const& datagram : sent) {
+				clients[0].sendNow(network, datagram, nowUs);
+			}
+		}
+		sendFromClients(network, clients, nowUs);
+	}
+
+	size_t taken = 0;
+	size_t inOrder = 0;
+	for (Served const& datagram : node.served) {
+		if (datagram.clientPort != clients[0].localPort) {
+			continue;
+		}
+		inOrder += taken < sent.size() && datagram.bytes == sent[taken] ? 1 : 0;
+		taken++;
+	}
+	char detail[256];
+	std::snprintf(detail,
+	              sizeof detail,
+	              "%zu datagrams served for %zu sent, %zu of them in the order sent",
+	              taken,
+	              sent.size(),
+	              inOrder);
+	report(clients[0].upUs != 0 && taken == sent.size() && inOrder == sent.size(),
+	       "a GRAB and the pushes after it in one pass all reach netphysd",
+	       detail);
+	freeClients(clients);
 }
 
 } // namespace
@@ -269,130 +569,9 @@ int main() {
 	credentials.rootPem = leaves.root;
 	credentials.requireClientCertificate = false; // the browser posture
 
-	Network network;
-	netphys::SpaceFeed nodeA(
-	    NODE_IP, NODE_A_PORT, [&network](uint32_t p_toIp, uint16_t p_toPort, const uint8_t* p_bytes, size_t p_count) {
-		    network.post(NODE_IP, NODE_A_PORT, p_toIp, p_toPort, p_bytes, p_count);
-	    });
-	std::vector<Client> clients(3);
-	std::vector<NodeSessionWatch> watches(clients.size());
-	for (size_t index = 0; index < clients.size(); index++) {
-		Client& client = clients[index];
-		client.localPort = (uint16_t)(50001 + index);
-		client.stale = index == 2;
-		client.quic = fz_quic_new(0, leaves.clientCertificate, leaves.clientKey, leaves.root, START_US);
-		if (client.quic == nullptr ||
-		    fz_quic_connect(client.quic, NODE_IP, NODE_A_PORT, netphys::SESSION_SERVER_NAME, START_US) != 0) {
-			std::printf("space_feed_proof: FAIL  client %zu could not connect\n", index);
-			return 1;
-		}
-		watches[index].clientPort = client.localPort;
-	}
+	proveLabCrash(credentials, leaves);
+	proveDatagramsTogether(credentials, leaves);
 
-	uint64_t lastTickUs = START_US;
-	int awakeTicksLeft = 0;
-	for (uint64_t nowUs = START_US; nowUs <= END_US; nowUs += STEP_US) {
-		network.nowUs = nowUs;
-		feedEntropy();
-		while (!network.inFlight.empty() && network.inFlight.front().deliverUs <= nowUs) {
-			Datagram datagram = std::move(network.inFlight.front());
-			network.inFlight.pop_front();
-			if (datagram.toIp == NODE_IP && datagram.toPort == NODE_A_PORT) {
-				nodeA.receive(datagram.bytes.data(),
-				              datagram.bytes.size(),
-				              datagram.fromIp,
-				              datagram.fromPort,
-				              credentials,
-				              nowUs);
-				continue;
-			}
-			for (Client& client : clients) {
-				if (datagram.toPort == client.localPort && client.running(nowUs)) {
-					client.receive(datagram, nowUs);
-				}
-			}
-		}
-		nodeA.flush(nowUs);
-		observeBeforeReap(nodeA, watches, nowUs);
-		nodeA.reapClosed();
-		observeAfterReap(nodeA, watches, nowUs);
-		if (nowUs == STALE_LEAVES_US) {
-			std::printf("space_feed_proof: the stale client leaves at %llu ms\n",
-			            (unsigned long long)((nowUs - START_US) / MILLISECOND_US));
-		}
-		if (nowUs == RESET_US) {
-			std::printf("space_feed_proof: world reset at %llu ms: every cube streams to the %zu sessions that report "
-			            "up\n",
-			            (unsigned long long)((nowUs - START_US) / MILLISECOND_US),
-			            sessionsReportingUp(nodeA));
-			std::fflush(stdout);
-			awakeTicksLeft = RESET_AWAKE_TICKS;
-		}
-		if (nowUs - lastTickUs >= ISLAND_TICK_US) {
-			lastTickUs = nowUs;
-			if (awakeTicksLeft > 0) {
-				awakeTicksLeft--;
-				for (uint32_t gid = 1; gid <= CUBES; gid++) {
-					nodeA.publishPacket(cubeFrame(gid), nowUs);
-				}
-			}
-		}
-		for (Client& client : clients) {
-			if (client.running(nowUs)) {
-				client.send(network, nowUs);
-			}
-		}
-	}
-
-	char detail[256];
-	char when[32];
-	bool allUp = true;
-	for (size_t index = 0; index < clients.size(); index++) {
-		allUp = allUp && clients[index].upUs != 0 && watches[index].upUs != 0;
-	}
-	report(allUp, "sessions come up", "three clients, each up on both ends");
-	bool liveKept = true;
-	bool resetDelivered = true;
-	for (size_t index = 0; index < clients.size(); index++) {
-		if (!clients[index].stale) {
-			liveKept =
-			    liveKept && watches[index].upUs != 0 && watches[index].closedUs == 0 && watches[index].freedUs == 0;
-			resetDelivered = resetDelivered && clients[index].cubesAfterReset.size() == CUBES;
-		}
-	}
-	report(liveKept, "live sessions kept", "both live sessions stay up on the node to the end");
-	NodeSessionWatch const& stale = watches[2];
-	std::snprintf(detail,
-	              sizeof detail,
-	              "closed %s after the client left (limit %llu ms)",
-	              millisecondsAfter(stale.closedUs, STALE_LEAVES_US, when),
-	              (unsigned long long)(STALE_CLOSED_LIMIT_US / MILLISECOND_US));
-	report(stale.closedUs != 0 && stale.closedUs - STALE_LEAVES_US <= STALE_CLOSED_LIMIT_US,
-	       "stale session reports closed",
-	       detail);
-	std::snprintf(detail,
-	              sizeof detail,
-	              "state %s, datagram %s",
-	              stale.closedStateReported ? "closed" : "not checked or not closed",
-	              stale.closedSendRefused ? "refused" : "not checked or accepted");
-	report(stale.closedStateReported && stale.closedSendRefused, "closed session touches no connection", detail);
-	std::snprintf(detail,
-	              sizeof detail,
-	              "freed %s after the client left, %s the turn it closed",
-	              millisecondsAfter(stale.freedUs, STALE_LEAVES_US, when),
-	              stale.freedUs != 0 && stale.freedUs == stale.closedUs ? "in" : "not in");
-	report(stale.freedUs != 0 && stale.freedUs == stale.closedUs, "closed session freed", detail);
-	std::snprintf(detail,
-	              sizeof detail,
-	              "%zu and %zu of %u cubes",
-	              clients[0].cubesAfterReset.size(),
-	              clients[1].cubesAfterReset.size(),
-	              CUBES);
-	report(resetDelivered, "reset reaches every live session", detail);
-
-	for (Client& client : clients) {
-		fz_quic_free(client.quic);
-	}
 	fz_ca_free(ca);
 	std::printf("space_feed_proof: %s (%d failed)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
 	return g_failures == 0 ? 0 : 1;

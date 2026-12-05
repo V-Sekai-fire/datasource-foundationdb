@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <vector>
 
 namespace netphys {
 
@@ -50,6 +51,12 @@ struct SpaceSession {
 	uint16_t port = 0;
 };
 
+// A datagram a session that is up received, for the host to serve.
+struct SessionDatagram {
+	SpaceSession* session = nullptr;
+	std::vector<uint8_t> bytes;
+};
+
 using DatagramSender = std::function<void(uint32_t p_toIp, uint16_t p_toPort, const uint8_t* p_bytes, size_t p_count)>;
 
 class SpaceFeed {
@@ -71,6 +78,10 @@ public:
 	// outside every loop over the sessions: nothing else frees a session.
 	size_t reapClosed();
 
+	// The datagrams the sessions that are up received since the last call, in the order they arrived. Call
+	// after reapClosed: each names a session that is held.
+	std::vector<SessionDatagram> takeDatagrams();
+
 	// To every session that is up.
 	void publish(const uint8_t* p_bytes, size_t p_count, uint64_t p_nowUs);
 	void publishPacket(EntityPacket const& p_packet, uint64_t p_nowUs);
@@ -87,12 +98,21 @@ public:
 	std::map<uint64_t, SpaceSession>::iterator end() { return sessions.end(); }
 
 private:
+	struct Arrival {
+		uint64_t sessionKey = 0;
+		std::vector<uint8_t> bytes;
+	};
+
+	// fz's receiver: every datagram the session in receive() takes, appended in arrival order.
+	static void collectDatagram(void* p_feed, const uint8_t* p_bytes, size_t p_count);
 	void flushSession(SpaceSession& p_session, uint64_t p_nowUs);
 
 	uint32_t localIp = 0;
 	uint16_t localPort = 0;
 	DatagramSender send;
 	std::map<uint64_t, SpaceSession> sessions; // keyed by the peer's ip:port
+	std::vector<Arrival> arrivals;
+	uint64_t receivingKey = 0; // the session fz_quic_incoming is feeding
 };
 
 } // namespace netphys

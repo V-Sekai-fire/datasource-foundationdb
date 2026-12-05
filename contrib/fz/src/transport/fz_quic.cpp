@@ -41,6 +41,8 @@ struct fz_quic {
 	size_t outgoing_count;
 	uint8_t incoming[FZ_WT_DATAGRAM_MAX];
 	size_t incoming_count;
+	fz_datagram_receiver receiver;
+	void *receiver_context;
 	uint64_t received;
 	// Set once the connection is gone. A server's connection is deleted by picoquic, so cnx is dropped too.
 	int closed;
@@ -107,7 +109,10 @@ int on_session_event(picoquic_cnx_t *p_cnx, uint8_t *p_bytes, size_t p_length, p
 			self->session = FZ_WT_REFUSED;
 			return 0;
 		case picohttp_callback_post_datagram:
-			if (p_length <= sizeof self->incoming) {
+			if (self->receiver != nullptr) {
+				self->receiver(self->receiver_context, p_bytes, p_length);
+				self->received += 1;
+			} else if (p_length <= sizeof self->incoming) {
 				memcpy(self->incoming, p_bytes, p_length);
 				self->incoming_count = p_length;
 				self->received += 1;
@@ -189,6 +194,8 @@ extern "C" fz_quic *fz_quic_new(int p_is_server, const char *p_cert_pem, const c
 	self->session = FZ_WT_NONE;
 	self->outgoing_count = 0;
 	self->incoming_count = 0;
+	self->receiver = nullptr;
+	self->receiver_context = nullptr;
 	self->received = 0;
 	self->closed = 0;
 	self->close_error = 0;
@@ -335,6 +342,11 @@ extern "C" int fz_quic_send_datagram(fz_quic *p_quic, const uint8_t *p_bytes, si
 	memcpy(p_quic->outgoing, p_bytes, p_count);
 	p_quic->outgoing_count = p_count;
 	return h3zero_set_datagram_ready(p_quic->cnx, p_quic->control_stream_id);
+}
+
+extern "C" void fz_quic_set_datagram_receiver(fz_quic *p_quic, fz_datagram_receiver p_receiver, void *p_context) {
+	p_quic->receiver = p_receiver;
+	p_quic->receiver_context = p_context;
 }
 
 extern "C" size_t fz_quic_take_datagram(fz_quic *p_quic, uint8_t *r_out, size_t p_capacity) {

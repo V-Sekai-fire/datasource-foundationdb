@@ -57,6 +57,12 @@ int fz_quic_session(const fz_quic *p_quic);
 int fz_quic_send_datagram(fz_quic *p_quic, const uint8_t *p_bytes, size_t p_count);
 size_t fz_quic_take_datagram(fz_quic *p_quic, uint8_t *r_out, size_t p_capacity);
 
+// Every incoming datagram to the host, in the order of its frames: once set, fz_quic_incoming calls
+// p_receiver for each DATAGRAM frame, so frames that arrive together are not overwritten, and
+// fz_quic_take_datagram has nothing to take.
+typedef void (*fz_datagram_receiver)(void *p_context, const uint8_t *p_bytes, size_t p_count);
+void fz_quic_set_datagram_receiver(fz_quic *p_quic, fz_datagram_receiver p_receiver, void *p_context);
+
 #ifdef __cplusplus
 }
 #endif
