@@ -148,6 +148,13 @@ jobs:
             if [ "$status" = 126 ] || [ "$status" = 127 ]; then exit 1; fi
           done
 
+      - name: Build the load client (.#netphys-loadclient)
+        run: nix build --print-build-logs '.#netphys-loadclient' -o result-loadclient
+
+      - name: netphys_loadclient self-test (session count and pacing against a loopback stub)
+        timeout-minutes: 5
+        run: result-loadclient/bin/netphys_loadclient self-test
+
       - name: Restore the resident MuJoCo guest ELF
         id: resident-guest
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

@@ -233,6 +233,9 @@
       # .#netphys-wtclient — the headless two-session WebTransport client; links libnetphys only, no fdb_c.
       netphysWtclientDrv = mkNetphysBinary { pname = "foundationdb-vsekai-netphys-wtclient"; target = "netphys_wtclient"; linksFdbC = false; };
 
+      # .#netphys-loadclient — N bot sessions that grab cubes and stream STATE at a set rate; links libnetphys only.
+      netphysLoadclientDrv = mkNetphysBinary { pname = "foundationdb-vsekai-netphys-loadclient"; target = "netphys_loadclient"; linksFdbC = false; };
+
       # .#netphys-tools — the header-only netphys gates (differential checks against the Lean oracles and
       # the determinism proofs). No FDB, no network; built with netphysd's cmake flags; CI runs each per PR.
       netphysToolTargets = [
@@ -626,6 +629,7 @@ EOF
         netphysd = netphysdDrv;
         seed = seedDrv;
         netphys-wtclient = netphysWtclientDrv;
+        netphys-loadclient = netphysLoadclientDrv;
         netphys-tools = netphysToolsDrv;
         netphys-gate = netphysGateDrv;
 

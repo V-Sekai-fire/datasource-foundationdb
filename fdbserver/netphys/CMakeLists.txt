@@ -70,6 +70,14 @@ target_include_directories(netphys_wtclient PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(netphys_wtclient PRIVATE netphys)
 set_target_properties(netphys_wtclient PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
+# ---- netphys_loadclient: N bot sessions that grab cubes and stream STATE at a set rate (a load driver) ----
+# Links libnetphys only, like netphys_wtclient. `netphys_loadclient self-test` checks its session count and
+# pacing against a loopback stub of netphysd's edge, so it needs no FDB and no netphysd.
+add_executable(netphys_loadclient tools/netphys_loadclient.cpp)
+target_include_directories(netphys_loadclient PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(netphys_loadclient PRIVATE netphys)
+set_target_properties(netphys_loadclient PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
 # ---- resident_proof: the standalone determinism/physics proof harness (a test driver, NOT deployed) ----
 # It drives the real content-addressed guest ELF through the real carved FlowRV interpreter over the per-
 # tick NETPHYS_TICK protocol -- no FDB, no network -- so a double-run with a different entropy/clock seed
