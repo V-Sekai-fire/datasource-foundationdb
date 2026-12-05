@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <set>
 #include <vector>
 
 namespace netphys {
@@ -115,7 +116,7 @@ private:
 	DatagramSender send;
 	std::map<uint64_t, SpaceSession> sessions; // keyed by the peer's ip:port
 	std::vector<Arrival> arrivals;
-	size_t sessionsCreated = 0;
+	std::set<uint64_t> sessionsUp; // the sessions takeSessionsUp has counted
 	uint64_t receivingKey = 0; // the session fz_quic_incoming is feeding
 };
 
