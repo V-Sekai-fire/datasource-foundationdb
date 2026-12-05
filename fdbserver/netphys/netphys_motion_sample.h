@@ -96,6 +96,12 @@ static inline int16_t netphys_velocity_code_from_um_per_tick(int64_t p_micrometr
 	return (int16_t)code;
 }
 
+/* The velocity a code carries, in micrometres per tick: the inverse of netphys_velocity_code_from_um_per_tick,
+ * up to its rounding. */
+static inline double netphys_velocity_um_per_tick_from_code(int16_t p_code) {
+	return (double)p_code * NETPHYS_VELOCITY_FULL_SCALE_UM_PER_TICK / NETPHYS_VELOCITY_CODE_FULL_SCALE;
+}
+
 /* Predict.lean dispWith: the displacement of one axis p_lag ticks past sample L, in units of p_full_scale
  * per tick at code 32767, clamped to p_full_scale * p_lag. The samples are the codes at L-2, L-1, L and
  * L+lag. Every division but the last truncates toward zero. */

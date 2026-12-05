@@ -9,7 +9,7 @@
 // the compute path. Build with the host toolchain; it needs only FlowRV.h + the guest ELF.
 //
 //   resident_proof <guest.elf> <scenario>
-//   scenarios: collision | toss | grab | scale | wake | determinism | broadcast | holdlease | release
+//   scenarios: collision | toss | grab | scale | wake | determinism | broadcast | holdlease | release | throw
 #include "fdbserver/netphys/FlowRV.h"
 #include "fdbserver/netphys/IIoDriver.h"
 #include "fdbserver/netphys/NetphysHold.h"
@@ -126,6 +126,7 @@ constexpr uint32_t SILENT_GID = 2;
 constexpr double RELEASED_HAND[3] = { -0.6, 1.0, 0.0 };
 constexpr double SILENT_HAND[3] = { 0.6, 1.0, 0.0 };
 constexpr double IDENTITY[4] = { 1, 0, 0, 0 };
+constexpr double STILL[3] = { 0, 0, 0 }; // the hands do not move
 constexpr uint32_t KEYFRAME_PERIOD_TICKS = 16; // a still hand's keyframe push, as a send-on-divergence client
 
 struct Script {
@@ -159,10 +160,10 @@ void addTickOps(uint32_t p_tick, TickRec const& p_record, std::vector<uint8_t>& 
 	}
 	bool pushTick = p_tick > GRAB_TICK && (p_tick - GRAB_TICK) % PUSH_PERIOD_TICKS == 0;
 	if (pushTick && p_tick < LATE_PUSHES_END_TICK) {
-		netphys::moveHand(script.held, RELEASED_GID, playerOf(RELEASED_GID), RELEASED_HAND, IDENTITY);
+		netphys::moveHand(script.held, RELEASED_GID, playerOf(RELEASED_GID), RELEASED_HAND, IDENTITY, STILL);
 	}
 	if (pushTick && p_tick < SILENT_TICK) {
-		netphys::moveHand(script.held, SILENT_GID, playerOf(SILENT_GID), SILENT_HAND, IDENTITY);
+		netphys::moveHand(script.held, SILENT_GID, playerOf(SILENT_GID), SILENT_HAND, IDENTITY, STILL);
 		script.lastSilentPushTick = p_tick;
 	}
 	if (p_tick == RELEASE_TICK) {
@@ -235,7 +236,7 @@ bool holdOutlastsLostKeyframes(uint32_t p_lost) {
 	for (uint32_t tick = 0; tick <= (p_lost + 1) * KEYFRAME_PERIOD_TICKS; tick++) {
 		bool keyframe = tick > 0 && tick % KEYFRAME_PERIOD_TICKS == 0;
 		if (keyframe && tick / KEYFRAME_PERIOD_TICKS > p_lost) {
-			netphys::moveHand(held, SILENT_GID, playerOf(SILENT_GID), SILENT_HAND, IDENTITY);
+			netphys::moveHand(held, SILENT_GID, playerOf(SILENT_GID), SILENT_HAND, IDENTITY, STILL);
 		}
 		if (!netphys::lapsedHolds(held).empty()) {
 			return false;
@@ -766,6 +767,86 @@ int run() {
 
 } // namespace release_controls
 
+// A throw leaves the hand at the velocity its pushes carry. A page drags a cube at THROW_VELOCITY and sends
+// a hand-pose push at PUSH_HZ, as a page at 10 fps does, then releases the cube. Each push carries the
+// page's velocity codes, crosses the wire codec and reaches the hand through the function netphysd's push
+// branch calls. The THROW op netphysd feeds the guest, whose OP_THROW sets the cube's velocity to it, must
+// carry THROW_VELOCITY within one velocity code.
+namespace throw_velocity {
+
+using broadcast_frames::GID;
+using broadcast_frames::PLAYER;
+using broadcast_frames::ZONE;
+constexpr uint32_t PUSH_HZ = 10;
+constexpr uint32_t RELEASE_TICK = 40;
+constexpr double START[3] = { 0.0, 1.0, 0.0 };
+constexpr double THROW_VELOCITY[3] = { 1.0, 3.0, 0.0 }; // metres per second
+constexpr double IDENTITY[4] = { 1, 0, 0, 0 };
+
+// The page's velocity code: metres per second to the push's Int16 code, rounded as Math.round does.
+int16_t pageVelocityCode(double p_metresPerSecond) {
+	double micrometresPerTick = p_metresPerSecond * 1e6 / (double)netphys::TICK_HZ;
+	double code = std::floor(
+	    micrometresPerTick * NETPHYS_VELOCITY_CODE_FULL_SCALE / NETPHYS_VELOCITY_FULL_SCALE_UM_PER_TICK + 0.5);
+	return (int16_t)std::clamp(code, -32768.0, 32767.0);
+}
+
+// The push the page sends p_seconds into the drag, as netphysd decodes it off the wire.
+netphys::EntityPacket pagePush(double p_seconds) {
+	netphys::EntityPacket push;
+	push.gid = GID;
+	push.subIndex = ZONE;
+	push.classOwner = ((uint32_t)netphys::CLASS_PROP << 24) | PLAYER;
+	for (int axis = 0; axis < 3; axis++) {
+		push.posUm[axis] = (int64_t)std::llround((START[axis] + THROW_VELOCITY[axis] * p_seconds) * 1e6);
+		push.vel[axis] = pageVelocityCode(THROW_VELOCITY[axis]);
+	}
+	uint8_t bytes[netphys::ENTITY_PACKET_BYTES];
+	netphys::encodeEntityPacket(push, bytes);
+	netphys::EntityPacket received;
+	netphys::decodeEntityPacket(bytes, received);
+	return received;
+}
+
+// The THROW op of the RELEASE, after a GRAB on tick 0 and the pushes of the ticks before RELEASE_TICK. A push
+// leaves on the first tick at or after its frame.
+netphys::WorldOp throwOfDrag() {
+	netphys::HeldHands held;
+	netphys::beginHold(held, GID, PLAYER, START, IDENTITY);
+	uint32_t pushesSent = 0;
+	for (uint32_t tick = 0; tick < RELEASE_TICK; tick++) {
+		if ((uint64_t)pushesSent * netphys::TICK_HZ <= (uint64_t)tick * PUSH_HZ) {
+			netphys::moveHandToPush(held, pagePush((double)pushesSent / PUSH_HZ));
+			pushesSent++;
+		}
+	}
+	return netphys::releaseHold(held, GID);
+}
+
+int run() {
+	netphys::WorldOp throwOp = throwOfDrag();
+	double oneCode = netphys_velocity_um_per_tick_from_code(1) * (double)netphys::TICK_HZ / 1e6;
+	bool atPushVelocity = throwOp.opcode == netphys::WORLD_THROW;
+	for (int axis = 0; axis < 3; axis++) {
+		atPushVelocity = atPushVelocity && std::fabs(throwOp.p[axis] - THROW_VELOCITY[axis]) <= oneCode;
+	}
+	printf("THROW-VELOCITY (a hand dragged at (%.0f, %.0f, %.0f) m/s with a push at %u Hz, then released)\n",
+	       THROW_VELOCITY[0],
+	       THROW_VELOCITY[1],
+	       THROW_VELOCITY[2],
+	       PUSH_HZ);
+	printf("  THROW velocity (%.4f, %.4f, %.4f) m/s, one code is %.6f m/s -> %s\n",
+	       throwOp.p[0],
+	       throwOp.p[1],
+	       throwOp.p[2],
+	       oneCode,
+	       atPushVelocity ? "the pushes' velocity" : "WRONG");
+	printf("  RESULT: %s\n", atPushVelocity ? "a throw leaves the hand at the velocity its pushes carry" : "FAIL");
+	return atPushVelocity ? 0 : 1;
+}
+
+} // namespace throw_velocity
+
 int main(int argc, char** argv) {
 	if (argc < 3) {
 		printf("usage: resident_proof <guest.elf> <scenario>\n");
@@ -782,6 +863,10 @@ int main(int argc, char** argv) {
 
 	if (scn == "release") {
 		return release_controls::run();
+	}
+
+	if (scn == "throw") {
+		return throw_velocity::run();
 	}
 
 	if (scn == "determinism") {

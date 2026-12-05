@@ -1,13 +1,13 @@
 /*
  * NetphysHold.h — the cubes a player holds on one island, and the hold ops each island tick feeds the guest.
  *
- * A committed GRAB or TAKE starts a hold at the cube's pose. Each accepted hand-pose push moves the hand,
- * and every island tick drives each held cube toward its hand with a HOLD op. A committed RELEASE throws
- * the cube with the hand's last velocity. A push moves only a hand that holds its cube, so a push that
- * arrives after the RELEASE leaves the cube free. A hold with no accepted push and no GRAB for
- * HOLD_LEASE_TICKS lapses: the node clears it in FDB and lets the cube drop, so a client that goes silent
- * does not hold a cube forever. Plain functions over the island's held map, with no I/O, so a tool drives
- * them against the real guest, and one transaction that clears a lapsed hold.
+ * A committed GRAB or TAKE starts a hold at the cube's pose. Each accepted hand-pose push moves the hand
+ * and sets its velocity, and every island tick drives each held cube toward its hand with a HOLD op. A
+ * committed RELEASE throws the cube at the velocity of the hand's last push. A push moves only a hand that
+ * holds its cube, so a push that arrives after the RELEASE leaves the cube free. A hold with no accepted push and no
+ * GRAB for HOLD_LEASE_TICKS lapses: the node clears it in FDB and lets the cube drop, so a client that goes silent does
+ * not hold a cube forever. Plain functions over the island's held map, with no I/O, so a tool drives them against the
+ * real guest, and one transaction that clears a lapsed hold.
  */
 #ifndef FDBSERVER_NETPHYS_NETPHYSHOLD_H
 #define FDBSERVER_NETPHYS_NETPHYSHOLD_H
@@ -15,6 +15,8 @@
 
 #include "fdbserver/netphys/INetphysTxn.h"
 #include "fdbserver/netphys/NetphysCore.h"
+#include "fdbserver/netphys/NetphysWire.h"
+#include "fdbserver/netphys/netphys_motion_sample.h"
 
 #include <cstdint>
 #include <map>
@@ -31,8 +33,7 @@ struct HeldHand {
 	uint32_t player = 0;
 	double pos[3] = { 0, 0, 0 };
 	double quat[4] = { 1, 0, 0, 0 };
-	double prevPos[3] = { 0, 0, 0 };
-	bool havePrev = false;
+	double velocity[3] = { 0, 0, 0 }; // metres per second, from the last accepted push
 	uint32_t ticksSinceRenewed = 0; // island ticks since the last accepted push or GRAB
 };
 
@@ -48,7 +49,6 @@ inline void beginHold(HeldHands& r_held,
 	hand.player = p_player;
 	for (int axis = 0; axis < 3; axis++) {
 		hand.pos[axis] = p_pos[axis];
-		hand.prevPos[axis] = p_pos[axis];
 	}
 	for (int component = 0; component < 4; component++) {
 		hand.quat[component] = p_quat[component];
@@ -56,13 +56,15 @@ inline void beginHold(HeldHands& r_held,
 	r_held[p_gid] = hand;
 }
 
-// An accepted hand-pose push from p_player for cube p_gid: it moves the hand and renews the hold. The push
-// passed the controls check, so p_player also names the holder of a hold a promote rebuilt without one.
+// An accepted hand-pose push from p_player for cube p_gid: it moves the hand, sets its velocity in metres
+// per second and renews the hold. The push passed the controls check, so p_player also names the holder of
+// a hold a promote rebuilt without one.
 inline void moveHand(HeldHands& r_held,
                      uint32_t p_gid,
                      uint32_t p_player,
                      double const (&p_pos)[3],
-                     double const (&p_quat)[4]) {
+                     double const (&p_quat)[4],
+                     double const (&p_velocity)[3]) {
 	auto found = r_held.find(p_gid);
 	if (found == r_held.end()) {
 		return;
@@ -70,25 +72,39 @@ inline void moveHand(HeldHands& r_held,
 	HeldHand& hand = found->second;
 	hand.player = p_player;
 	for (int axis = 0; axis < 3; axis++) {
-		hand.prevPos[axis] = hand.pos[axis];
 		hand.pos[axis] = p_pos[axis];
+		hand.velocity[axis] = p_velocity[axis];
 	}
 	for (int component = 0; component < 4; component++) {
 		hand.quat[component] = p_quat[component];
 	}
-	hand.havePrev = true;
 	hand.ticksSinceRenewed = 0;
 }
 
-// A committed RELEASE: the cube leaves the hand with the velocity of the hand's last move.
+// An accepted hand-pose push: the hand of the push's player moves to the push's pose and takes its velocity.
+// A push carries its pose in micrometres and swing-twist codes, as the STATE feed does, and the hand's
+// velocity in velocity codes.
+inline void moveHandToPush(HeldHands& r_held, EntityPacket const& p_push) {
+	double pos[3];
+	double velocity[3];
+	for (int axis = 0; axis < 3; axis++) {
+		pos[axis] = (double)p_push.posUm[axis] / 1e6;
+		velocity[axis] = netphys_velocity_um_per_tick_from_code(p_push.vel[axis]) * (double)TICK_HZ / 1e6;
+	}
+	double quat[4];
+	decodeRotSwingTwist(p_push.rot, quat);
+	moveHand(r_held, p_push.gid, p_push.classOwner & 0xffffff, pos, quat, velocity);
+}
+
+// A committed RELEASE: the cube leaves the hand at the velocity of the hand's last push.
 inline WorldOp releaseHold(HeldHands& r_held, uint32_t p_gid) {
 	WorldOp throwOp;
 	throwOp.opcode = WORLD_THROW;
 	throwOp.gid = p_gid;
 	auto found = r_held.find(p_gid);
-	if (found != r_held.end() && found->second.havePrev) {
+	if (found != r_held.end()) {
 		for (int axis = 0; axis < 3; axis++) {
-			throwOp.p[axis] = (found->second.pos[axis] - found->second.prevPos[axis]) / ((double)TICK_PERIOD_US / 1e6);
+			throwOp.p[axis] = found->second.velocity[axis];
 		}
 	}
 	r_held.erase(p_gid);

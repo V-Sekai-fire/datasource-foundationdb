@@ -1578,12 +1578,11 @@ int main(int argc, char** argv) {
 			for (netphys::WorldOp const& op : ghost.standingOps) {
 				HeldHand hand;
 				for (int a = 0; a < 3; a++) {
-					hand.pos[a] = hand.prevPos[a] = op.p[a];
+					hand.pos[a] = op.p[a];
 				}
 				for (int a = 0; a < 4; a++) {
 					hand.quat[a] = op.p[3 + a];
 				}
-				hand.havePrev = true;
 				island.held[op.gid] = hand;
 			}
 			std::fprintf(stderr,
@@ -1942,12 +1941,7 @@ int main(int argc, char** argv) {
 					// a HOLD op for every held cube EACH tick from this stored target, so the cube is held
 					// authoritatively even when the client streams poses slower than 64 Hz -- and the guest's
 					// velocity-limited tracker drives qpos to the drag position (no more snap-back on release).
-					double targetPos[3];
-					for (int a = 0; a < 3; a++)
-						targetPos[a] = (double)push.posUm[a] / 1e6;
-					double quat[4];
-					netphys::decodeRotSwingTwist(push.rot, quat);
-					netphys::moveHand(island.held, gid, player, targetPos, quat);
+					netphys::moveHandToPush(island.held, push);
 				}
 			}
 		}
