@@ -27,6 +27,7 @@
 // the sim-gate DRIVER: it provides the gate's seam-A adapter (Flow `Transaction` -> the NetphysTxn
 // concept) and drives the carved layer, proving the carve is behaviour-identical under BUGGIFY.
 #include "fdbserver/netphys/INetphysTxn.h"
+#include "NetphysFlowTxn.h"
 #include "fdbserver/netphys/NetphysCore.h"
 #include "fdbserver/netphys/NetphysWire.h"
 #include "fdbserver/netphys/Sha256.h"
@@ -172,94 +173,7 @@ std::string certHashB64Url(const char* pem) {
 	return base64url(h, 32);
 }
 
-// ── seam A (gate): a Flow `Transaction` wrapped as the NetphysTxn concept ─────────────────────────
-// This is the ONE place the gate maps Flow's internal transaction onto the neutral seam the carved
-// layer runs behind. It names `Transaction`/`Future`/`Error` -- which is why it STAYS OUT of
-// libnetphys (CARVE_MAP: the gate txn adapter is driver glue). `Result<T>` is Flow `Future<T>`, so a
-// carved core coroutine instantiated over this adapter is itself a Flow coroutine and legally
-// co_awaits these futures; libnetphys.a never sees Flow (the template compiles into this TU).
-StringRef toStringRef(netphys::ByteView bytes) {
-	return StringRef((const uint8_t*)bytes.data(), bytes.size());
-}
-netphys::ByteString toByteString(StringRef s) {
-	return netphys::ByteString((const char*)s.begin(), s.size());
-}
-
-struct FlowTxnAdapter {
-	Transaction* transaction = nullptr;
-
-	template <class T>
-	using Result = Future<T>;
-
-	// Non-snapshot, conflict-tracked point read (seam A get). A failed read surfaces the raw FDB code
-	// as TxnError so the carved guarded commit / rebacApply can branch 1020; cancellation propagates.
-	Future<std::optional<netphys::ByteString>> get(netphys::ByteView key) {
-		Key copied = Key(toStringRef(key));
-		try {
-			Optional<Value> value = co_await transaction->get(copied);
-			if (value.present()) {
-				co_return std::optional<netphys::ByteString>(toByteString(value.get()));
-			}
-			co_return std::optional<netphys::ByteString>();
-		} catch (Error& error) {
-			if (error.code() == error_code_actor_cancelled) {
-				throw;
-			}
-			throw netphys::TxnError{ error.code() };
-		}
-	}
-
-	// Forward, key-ordered range [begin, end); `limit` caps rows. Only the carved RelEngine uses it.
-	Future<netphys::RangeResult> getRange(netphys::ByteView beginKey, netphys::ByteView endKey, int limit) {
-		Key beginCopied = Key(toStringRef(beginKey));
-		Key endCopied = Key(toStringRef(endKey));
-		try {
-			RangeResult rows = co_await transaction->getRange(KeyRangeRef(beginCopied, endCopied), limit);
-			netphys::RangeResult out;
-			out.reserve(rows.size());
-			for (KeyValueRef const& row : rows) {
-				out.push_back(netphys::KeyValue{ toByteString(row.key), toByteString(row.value) });
-			}
-			co_return out;
-		} catch (Error& error) {
-			if (error.code() == error_code_actor_cancelled) {
-				throw;
-			}
-			throw netphys::TxnError{ error.code() };
-		}
-	}
-
-	void set(netphys::ByteView key, netphys::ByteView value) {
-		transaction->set(Key(toStringRef(key)), Value(toStringRef(value)));
-	}
-	void clear(netphys::ByteView key) { transaction->clear(Key(toStringRef(key))); }
-
-	Future<netphys::Unit> commit() {
-		try {
-			co_await transaction->commit();
-			co_return netphys::Unit{};
-		} catch (Error& error) {
-			if (error.code() == error_code_actor_cancelled) {
-				throw;
-			}
-			throw netphys::TxnError{ error.code() }; // 1020 (not_committed) -> the caller's terminal CONFLICT
-		}
-	}
-
-	Future<netphys::Unit> onError(int code) {
-		try {
-			co_await transaction->onError(Error::fromCode(code));
-			co_return netphys::Unit{};
-		} catch (Error& error) {
-			if (error.code() == error_code_actor_cancelled) {
-				throw;
-			}
-			throw netphys::TxnError{ error.code() };
-		}
-	}
-
-	void reset() { transaction->reset(); }
-};
+using netphys::gate::FlowTxnAdapter;
 } // namespace
 
 struct NetphysServerWorkload : TestWorkload {
