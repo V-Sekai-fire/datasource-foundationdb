@@ -1,0 +1,29 @@
+name: Publish the flake to FlakeHub
+
+# Rolling (Go-pseudo-version) publishing: every push to main publishes a version
+# 0.1.<commit-count>+rev-<sha>, derived from the commit, with no manual SemVer tags.
+# Authenticated to FlakeHub by GitHub OIDC (id-token), so no secret is needed for a public flake.
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch: {}
+
+concurrency:
+  group: flakehub-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  flakehub-publish:
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write # authenticate to FlakeHub via OIDC
+      contents: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+      - uses: DeterminateSystems/determinate-nix-action@d807decd753207f0fad037e6bef17ded35c92b04 # v3.24.5
+      - uses: DeterminateSystems/flakehub-push@e001ee821cdb763ef120c01f1048bfb2f938bb9c # v7
+        with:
+          rolling: true
+          visibility: public
