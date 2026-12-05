@@ -201,6 +201,14 @@
         '';
       });
 
+      # .#fdb-runtime-asan — .#fdb-runtime compiled with AddressSanitizer (FDB's USE_ASAN). Under
+      # ADDRESS_SANITIZER FastAllocator hands its blocks to aligned_alloc and free, so ASan sees a freed
+      # coroutine frame, and fdb::client carries -fsanitize=address and the ASan defines to the consumer.
+      fdbRuntimeAsan = fdbRuntime.overrideAttrs (old: {
+        pname = "foundationdb-vsekai-fdb-runtime-asan";
+        cmakeFlags = old.cmakeFlags ++ [ "-DUSE_ASAN=ON" ];
+      });
+
       # .#fdb-runtime-probe — a NativeAPI and Net2 program built apart from the tree, the way another
       # repository builds against .#fdb-runtime: its own CMake project, find_package(FdbRuntime CONFIG)
       # and fdb::client. CI runs it; it needs no cluster.
@@ -211,6 +219,13 @@
         nativeBuildInputs = [ pkgs.cmake pkgs.ninja ];
         buildInputs = [ self.packages.${system}.fdb-runtime ];
       };
+
+      # .#fdb-runtime-asan-probe — the same probe against .#fdb-runtime-asan. CI also runs it with
+      # --touch-freed-memory, which AddressSanitizer must stop.
+      fdbRuntimeAsanProbe = fdbRuntimeProbe.overrideAttrs (old: {
+        pname = "fdb-runtime-asan-probe";
+        buildInputs = [ self.packages.${system}.fdb-runtime-asan ];
+      });
 
       # ================================================================================================
       # Plan I Stage 7 (sketch) — the layer-seal outputs. The CLOSURES are the machine-checked proof the
@@ -667,7 +682,9 @@ EOF
         libfdb_c = fdb;
         fdbserver = fdbserverDrv;
         fdb-runtime = fdbRuntime;
+        fdb-runtime-asan = fdbRuntimeAsan;
         fdb-runtime-probe = fdbRuntimeProbe;
+        fdb-runtime-asan-probe = fdbRuntimeAsanProbe;
         # Plan I layer outputs (sketch; see the derivations in the let block).
         mujoco-guest = mujocoGuestDrv;
         libnetphys = libnetphysDrv;
