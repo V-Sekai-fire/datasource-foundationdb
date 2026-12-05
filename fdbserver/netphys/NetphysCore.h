@@ -193,8 +193,10 @@ struct CubeAuthority {
 /*
  * rebacApply — the REBAC authority commit of Authority.lean (holds=9, owner/controls=4, clock=5), generic
  * over the seam-A Txn. The 1020 (not_committed) branch stays terminal CONFLICT -- never routed through
- * onError -- so the conflict is observable (the zero-forks proof). A commit reports the controls and the
- * clock it wrote through r_committed, so netphysd keeps the rows without reading them back.
+ * onError -- so the conflict is observable (the zero-forks proof). A RELEASE clears the controls with the
+ * hold, as releaseTxn hands them back to the server: netphysd simulates a thrown cube itself, so the
+ * thrower keeps no authority over it. A commit reports the controls and the clock it wrote through
+ * r_committed, so netphysd keeps the rows without reading them back.
  */
 template <class Txn>
 typename Txn::template Result<int> rebacApply(Txn& p_txn,
@@ -229,6 +231,8 @@ typename Txn::template Result<int> rebacApply(Txn& p_txn,
 				co_return OUT_DENIED;
 			}
 			p_txn.clear(detail::authKey(9, p_zone, p_gid));
+			p_txn.clear(detail::authKey(4, p_zone, p_gid)); // the controls go with the hold
+			controller = 0;
 		}
 		p_txn.set(detail::authKey(5, p_zone, p_gid), detail::valueU64(clockValue + 1));
 		co_await p_txn.commit();
