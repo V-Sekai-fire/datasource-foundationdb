@@ -22,6 +22,9 @@
  * island, and so must a session that is up when the node claims a second island or when an island's
  * epoch changes. A late joiner gets every cube of both islands, and the session that already has them
  * gets nothing more.
+ *
+ * In the burst and in each full state, an island tick asks for the frames of its cubes once: netphysd reads
+ * one transaction for each ask, so a tick that asks once per cube reads 16 transactions in a row.
  */
 #include "fdbserver/netphys/NetphysCore.h"
 #include "fdbserver/netphys/NetphysFeed.h"
@@ -31,6 +34,8 @@
 
 #include <malloc.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <deque>
@@ -265,6 +270,8 @@ struct Node {
 	std::map<uint32_t, HostedIsland> islands; // keyed by zone
 	uint64_t lastTickUs = START_US;
 	uint64_t ticks = 0;
+	size_t islandTicksThatAsked = 0;
+	size_t mostAsksInAnIslandTick = 0;
 
 	// The full-state pass, then the island ticks when one is due.
 	void streamIslands(uint64_t p_nowUs) {
@@ -286,12 +293,24 @@ struct Node {
 				poses[index].gid = index + 1;
 				poses[index].flags = island.awakeTicksLeft > 0 ? 0u : 1u; // bit 0: at rest
 			}
+			size_t asks = 0;
 			feed.streamIslandTick(
 			    zone,
 			    poses,
 			    island.fullState,
-			    [zone](netphys::CubePose const& p_pose) { return cubeFrame(zone, p_pose.gid); },
+			    [zone, &asks](std::vector<uint32_t> const& p_gids) {
+				    asks++;
+				    std::vector<netphys::EntityPacket> frames;
+				    for (uint32_t gid : p_gids) {
+					    frames.push_back(cubeFrame(zone, gid));
+				    }
+				    return frames;
+			    },
 			    p_nowUs);
+			if (asks > 0) {
+				islandTicksThatAsked++;
+				mostAsksInAnIslandTick = std::max(mostAsksInAnIslandTick, asks);
+			}
 			island.fullState = false;
 			island.awakeTicksLeft = island.awakeTicksLeft > 0 ? island.awakeTicksLeft - 1 : 0;
 		}
@@ -531,6 +550,14 @@ void proveBurst(netphys::SessionCredentials const& p_credentials, netphys::Sessi
 	report(clients[0].upUs != 0 && burstCubes[0] == CUBES && burstCubes[1] == CUBES,
 	       "a burst of two islands reaches a session that is up",
 	       detail);
+	std::snprintf(detail,
+	              sizeof detail,
+	              "at most %zu asks in one of the %zu island ticks that sent frames",
+	              node.mostAsksInAnIslandTick,
+	              node.islandTicksThatAsked);
+	report(node.islandTicksThatAsked > 0 && node.mostAsksInAnIslandTick == 1,
+	       "an island tick asks once for the frames of its awake cubes",
+	       detail);
 	freeClients(clients);
 }
 
@@ -608,6 +635,14 @@ void proveFullStateAtRest(netphys::SessionCredentials const& p_credentials, netp
 	size_t repeatedFrames = first.framesBetween(LATE_JOIN_US, AT_REST_END_US);
 	std::snprintf(detail, sizeof detail, "%zu frames to the first session after the late join", repeatedFrames);
 	report(repeatedFrames == 0, "a join sends nothing to a session that has the full state", detail);
+	std::snprintf(detail,
+	              sizeof detail,
+	              "at most %zu asks in one of the %zu island ticks that sent frames",
+	              node.mostAsksInAnIslandTick,
+	              node.islandTicksThatAsked);
+	report(node.islandTicksThatAsked > 0 && node.mostAsksInAnIslandTick == 1,
+	       "an island tick asks once for the frames of its full state",
+	       detail);
 	freeClients(clients);
 }
 

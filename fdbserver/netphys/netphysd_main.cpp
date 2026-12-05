@@ -28,6 +28,7 @@
 #include "fdbserver/netphys/NetphysMerge.h" // Stage D: the predictive merge/split broad-phase (pure)
 #include "fdbserver/netphys/NetphysMorton.h" // Stage F: the Z-order island placement key
 #include "fdbserver/netphys/NetphysRoute.h" // Stage F: node-endpoint + placement directory reads
+#include "fdbserver/netphys/NetphysSnapshot.h"
 #include "fdbserver/netphys/NetphysWire.h"
 #include "fdbserver/netphys/Sha256.h"
 extern "C" {
@@ -376,11 +377,9 @@ T runToCompletion(LoopState& loop, int epollFd, CTask<T>& task, T onTimeout) {
 	return onTimeout;
 }
 
-// ---- the authority keyspace, read side (NetphysServer.cpp snapshotPacket, over the prod CTask seam) --
-// The transform a STATE push stored, on its own authority tag (TF_TAG=10, 36 bytes: posUm[3] i64 LE +
-// vel[3] i16 LE @24 + rot[3] i16 LE @30), plus owner/clock, assembled into the 100-byte EntityPacket.
-constexpr uint8_t TF_TAG = 10;
-constexpr int TF_LEN = 36;
+// ---- the authority keyspace: the transform row and the frame reads are NetphysSnapshot.h's ----------
+using netphys::TF_LEN;
+using netphys::TF_TAG;
 // Stage F: a netphysd-level reply outcome ABOVE the carved OUT_ space (OUT_COMMITTED..OUT_ERR = 0..3).
 // A node that is not the island's owner answers a request with this so the client re-resolves the
 // owner endpoint from discovery and reconnects there -- the forward half of direct-or-forward.
@@ -394,69 +393,19 @@ constexpr uint8_t OUT_REDIRECT = 5;
 // keyspace is byte-identical, so the cube-sandbox sim and its per-tick digests are unchanged.
 bool g_positionalKeys = false;
 
-int64_t getI64LE(const uint8_t* p) {
-	uint64_t u = 0;
-	for (int i = 0; i < 8; i++)
-		u |= ((uint64_t)p[i]) << (8 * i);
-	return (int64_t)u;
-}
-int16_t getI16LE(const uint8_t* p) {
-	return (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-}
-
-CTask<std::optional<netphys::ByteString>> readTransform(FdbCTxn& txn, uint32_t zone, uint32_t gid) {
-	if (!g_positionalKeys) {
-		std::optional<netphys::ByteString> transform = co_await txn.get(netphys::detail::authKey(TF_TAG, zone, gid));
-		co_return transform;
-	}
-	std::optional<netphys::ByteString> codePtr =
-	    co_await txn.get(netphys::detail::authKey(netphys::keys::TF_PTR_TAG, zone, gid));
-	if (!codePtr.has_value()) {
-		co_return std::nullopt;
-	}
-	uint32_t code = netphys::detail::bigEndianU32(*codePtr);
-	std::optional<netphys::ByteString> transform = co_await txn.get(netphys::keys::posAuthKey(TF_TAG, zone, code, gid));
-	co_return transform;
-}
-
-CTask<netphys::EntityPacket> snapshotCube(FdbCTxn& txn, uint32_t zone, uint32_t gid) {
-	netphys::EntityPacket packet;
-	packet.gid = gid;
-	// Stage B: the union STATE feed carries every island's cubes to every client, so the packet names its
-	// island (zone) in subIndex (u32@52, previously unused). gids repeat across islands; (subIndex, gid)
-	// is the global key a client dedupes on. A single-island world sets subIndex to its one zone, so a
-	// client that ignores the field still behaves exactly as before.
-	packet.subIndex = zone;
-	std::optional<netphys::ByteString> owner = co_await txn.get(netphys::detail::authKey(4, zone, gid));
-	std::optional<netphys::ByteString> clock = co_await txn.get(netphys::detail::authKey(5, zone, gid));
-	std::optional<netphys::ByteString> transform = co_await readTransform(txn, zone, gid);
-	uint32_t own = owner.has_value() ? netphys::detail::bigEndianU32(*owner) : 0;
-	packet.classOwner = ((uint32_t)netphys::CLASS_PROP << 24) | (own & 0xffffff);
-	packet.hlc = clock.has_value() ? netphys::detail::bigEndianU64(*clock) : 0;
-	if (transform.has_value() && transform->size() >= TF_LEN) {
-		const uint8_t* b = (const uint8_t*)transform->data();
-		for (int a = 0; a < 3; a++) {
-			packet.posUm[a] = getI64LE(b + (size_t)a * 8);
-			packet.vel[a] = getI16LE(b + 24 + (size_t)a * 2);
-			packet.rot[a] = getI16LE(b + 30 + (size_t)a * 2);
-		}
-	}
-	co_return packet;
-}
-
 // Stage D: read a neighbour island's cube positions (committed transforms, TF_TAG) from FDB for the
 // merge broad-phase. Velocity is left 0 (the transform's vel field is unpopulated); the approaching
 // side supplies its finite-differenced velocity, which is what drives the swept-AABB prediction.
 CTask<std::vector<netphys::merge::Body>> readIslandBodies(FdbCTxn& txn, uint32_t zone, uint32_t cubeCount) {
 	std::vector<netphys::merge::Body> bodies;
 	for (uint32_t gid = 1; gid <= cubeCount; gid++) {
-		std::optional<netphys::ByteString> transform = co_await readTransform(txn, zone, gid);
+		std::optional<netphys::ByteString> transform = co_await netphys::readTransform(txn, zone, gid, g_positionalKeys);
 		if (transform.has_value() && transform->size() >= TF_LEN) {
 			const uint8_t* b = (const uint8_t*)transform->data();
 			netphys::merge::Body body;
 			body.gid = gid;
 			for (int a = 0; a < 3; a++) {
-				body.pos[a] = (double)getI64LE(b + (size_t)a * 8) / 1e6;
+				body.pos[a] = (double)netphys::getI64LE(b + (size_t)a * 8) / 1e6;
 			}
 			bodies.push_back(body);
 		}
@@ -1848,7 +1797,7 @@ int main(int argc, char** argv) {
 				if (outcome == netphys::OUT_COMMITTED && rawAction != 4) {
 					FDBTransaction* t3 = freshTxn();
 					FdbCTxn tx{ t3 };
-					CTask<netphys::EntityPacket> snap = snapshotCube(tx, rzone, rgid);
+					CTask<netphys::EntityPacket> snap = netphys::snapshotCube(tx, rzone, rgid, g_positionalKeys);
 					netphys::EntityPacket pkt = runToCompletion(loop, epollFd, snap, netphys::EntityPacket{});
 					fdb_transaction_destroy(t3);
 					peers.publishPacket(pkt, t);
@@ -2072,14 +2021,16 @@ int main(int argc, char** argv) {
 				    island.zone,
 				    island.poses,
 				    island.forceBroadcast,
-				    [&](netphys::CubePose const& pose) {
+				    [&](std::vector<uint32_t> const& gids) {
 					    FDBTransaction* ts = freshTxn();
-					    FdbCTxn tx2{ ts };
-					    CTask<netphys::EntityPacket> snap = snapshotCube(tx2, island.zone, pose.gid);
-					    netphys::EntityPacket pkt = runToCompletion(loop, epollFd, snap, netphys::EntityPacket{});
+					    FdbCTxn snapshotTxn{ ts };
+					    CTask<std::vector<netphys::EntityPacket>> read =
+					        netphys::snapshotCubes(snapshotTxn, island.zone, gids, g_positionalKeys);
+					    std::vector<netphys::EntityPacket> frames =
+					        runToCompletion(loop, epollFd, read, std::vector<netphys::EntityPacket>{});
 					    fdb_transaction_destroy(ts);
-					    broadcasts++;
-					    return pkt;
+					    broadcasts += frames.size();
+					    return frames;
 				    },
 				    t);
 				island.forceBroadcast = false; // the full state has now gone out

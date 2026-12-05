@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <vector>
 
 namespace netphys {
 
@@ -91,13 +92,13 @@ public:
 	bool fullStateOwed(uint32_t p_zone, uint64_t p_epoch);
 
 	// An island's tick on the feed: every session that is up gets the cubes awake this tick, and with
-	// p_fullState the sessions owed the island's full state also get the cubes at rest. p_frameOf(pose)
-	// builds the packet of a cube that goes out.
-	template <class Poses, class FrameOf>
+	// p_fullState the sessions owed the island's full state also get the cubes at rest. p_framesOf(gids)
+	// returns the frames of the cubes that go out, in the order of the gids.
+	template <class Poses, class FramesOf>
 	void streamIslandTick(uint32_t p_zone,
 	                      Poses const& p_poses,
 	                      bool p_fullState,
-	                      FrameOf&& p_frameOf,
+	                      FramesOf&& p_framesOf,
 	                      uint64_t p_nowUs) {
 		auto found = islandStreams.find(p_zone);
 		IslandStream* stream = found == islandStreams.end() ? nullptr : &found->second;
@@ -105,9 +106,13 @@ public:
 		if (!sessions.empty()) {
 			for (auto const& pose : p_poses) {
 				if ((pose.flags & 1u) == 0) {
-					publishPacket(p_frameOf(pose), p_nowUs);
+					for (EntityPacket const& frame : p_framesOf(std::vector<uint32_t>{ pose.gid })) {
+						publishPacket(frame, p_nowUs);
+					}
 				} else if (restingOwed) {
-					sendToOwed(*stream, p_frameOf(pose), p_nowUs);
+					for (EntityPacket const& frame : p_framesOf(std::vector<uint32_t>{ pose.gid })) {
+						sendToOwed(*stream, frame, p_nowUs);
+					}
 				}
 			}
 		}
