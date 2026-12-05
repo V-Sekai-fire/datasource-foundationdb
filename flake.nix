@@ -201,25 +201,37 @@
         '';
       });
 
-      # .#netphysd — the sealed sidecar binary. buildInputs = .#libnetphys + .#libfdb_c + fz, NOTHING
-      # from fdbserver internals. Plain add_executable (no add_flow_target) so no flow leaks.
-      netphysdDrv = fdbTree.overrideAttrs (old: {
-        pname = "foundationdb-vsekai-netphysd";
-        ninjaFlags = [ "netphysd" ]; # EXCLUDE_FROM_ALL target; built explicitly
-        # Link the prebuilt .#libfdb_c instead of compiling another one, so a netphys-only change builds
-        # netphysd alone.
-        cmakeFlags = old.cmakeFlags ++ [ "-DNETPHYS_LIBFDB_C_PREFIX=${fdb}" ];
-        # The RUNPATH names the libfdb_c store path. CMake's build-tree entries must go here, not in
-        # postFixup: the fixup audit that rejects build-directory references runs first.
+      # The executables built from fdbTree and run outside the fdbserver build: one builder for all of them.
+      # `linksFdbC` binaries link the prebuilt .#libfdb_c instead of compiling another one, so a netphys-only
+      # change builds the binary alone; the RUNPATH names the libfdb_c store path. CMake's build-tree entries
+      # must go here, not in postFixup: the fixup audit that rejects build-directory references runs first.
+      mkNetphysBinary = { pname, target, linksFdbC }:
+      let
+        fdbRunpath = pkgs.lib.optionalString linksFdbC "${fdb}/lib";
+        fdbRunpathJoin = pkgs.lib.optionalString linksFdbC ":";
+      in fdbTree.overrideAttrs (old: {
+        inherit pname;
+        ninjaFlags = [ target ]; # EXCLUDE_FROM_ALL target; built explicitly
+        cmakeFlags = old.cmakeFlags ++ pkgs.lib.optional linksFdbC "-DNETPHYS_LIBFDB_C_PREFIX=${fdb}";
         installPhase = ''
           runHook preInstall
           mkdir -p "$out/bin"
-          cp "$(find . -name netphysd -type f -executable | head -1)" "$out/bin/netphysd"
-          storeRunpath=$(patchelf --print-rpath "$out/bin/netphysd" | tr ':' '\n' | { grep "^$NIX_STORE/" || true; } | paste -sd: -)
-          patchelf --set-rpath "${fdb}/lib''${storeRunpath:+:$storeRunpath}" "$out/bin/netphysd"
+          cp "$(find . -name ${target} -type f -executable | head -1)" "$out/bin/${target}"
+          storeRunpath=$(patchelf --print-rpath "$out/bin/${target}" | tr ':' '\n' | { grep "^$NIX_STORE/" || true; } | paste -sd: -)
+          patchelf --set-rpath "${fdbRunpath}''${storeRunpath:+${fdbRunpathJoin}$storeRunpath}" "$out/bin/${target}"
           runHook postInstall
         '';
       });
+
+      # .#netphysd — the sealed sidecar binary. buildInputs = .#libnetphys + .#libfdb_c + fz, NOTHING
+      # from fdbserver internals. Plain add_executable (no add_flow_target) so no flow leaks.
+      netphysdDrv = mkNetphysBinary { pname = "foundationdb-vsekai-netphysd"; target = "netphysd"; linksFdbC = true; };
+
+      # .#seed — the local-cluster seeder; links the prebuilt .#libfdb_c like netphysd.
+      seedDrv = mkNetphysBinary { pname = "foundationdb-vsekai-seed"; target = "seed"; linksFdbC = true; };
+
+      # .#netphys-wtclient — the headless two-session WebTransport client; links libnetphys only, no fdb_c.
+      netphysWtclientDrv = mkNetphysBinary { pname = "foundationdb-vsekai-netphys-wtclient"; target = "netphys_wtclient"; linksFdbC = false; };
 
       # .#netphys-tools — the header-only netphys gates (differential checks against the Lean oracles and
       # the determinism proofs). No FDB, no network; built with netphysd's cmake flags; CI runs each per PR.
@@ -612,6 +624,8 @@ EOF
         mujoco-guest = mujocoGuestDrv;
         libnetphys = libnetphysDrv;
         netphysd = netphysdDrv;
+        seed = seedDrv;
+        netphys-wtclient = netphysWtclientDrv;
         netphys-tools = netphysToolsDrv;
         netphys-gate = netphysGateDrv;
 

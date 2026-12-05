@@ -133,10 +133,10 @@ set_target_properties(route_differential PROPERTIES EXCLUDE_FROM_ALL TRUE)
 # ---- seed: the local-cluster seeder (a bring-up helper, NOT deployed) ---------------------------
 # Writes the content-addressed guest ELF asset relation + the initial cube world + the REBAC facts into
 # a fresh local cluster over libfdb_c (the sealed seam), so run_local.sh can bring the world up without
-# a hand-built binary. Links ONLY fdb_c (the same seal as netphysd). Built explicitly, never in `all`.
+# a hand-built binary. Links ONLY libfdb_c (the same seal and prebuilt prefix as netphysd). Built explicitly, never in `all`.
 add_executable(seed tools/seed.cpp)
-target_include_directories(seed PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/bindings/c)
-target_link_libraries(seed PRIVATE fdb_c)
+target_include_directories(seed PRIVATE ${CMAKE_SOURCE_DIR} ${netphys_fdb_c_include_dirs})
+target_link_libraries(seed PRIVATE ${netphys_fdb_c_target})
 set_target_properties(seed PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
 # ---- conflict_probe: the zero-forks authority proof at the serializable-transaction level (NOT deployed)
