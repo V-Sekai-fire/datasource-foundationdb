@@ -19,7 +19,6 @@
 #include "fdbserver/netphys/NetphysKeys.h"
 #include "fdbserver/netphys/NetphysLease.h"
 
-#include <cstdio>
 #include <optional>
 #include <string>
 #include <utility>
@@ -69,10 +68,7 @@ struct NetphysFlowWorkload : TestWorkload {
 		if (clientId != 0) {
 			return true;
 		}
-		std::printf("netphys_flow owner loop: claimed=%d committed ticks=%llu\n",
-		            claimed ? 1 : 0,
-		            (unsigned long long)committedTicks);
-		std::fflush(stdout);
+		TraceEvent("NetphysFlowOwnerLoop").detail("Claimed", claimed).detail("CommittedTicks", committedTicks);
 		return ran && claimed && committedTicks > 0;
 	}
 
