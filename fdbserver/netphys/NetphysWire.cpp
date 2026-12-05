@@ -9,6 +9,7 @@
  * proves libnetphys has a flow-free closure.
  */
 #include "fdbserver/netphys/NetphysWire.h"
+#include "fdbserver/netphys/netphys_rotation_codes.h"
 
 #include <cmath>
 
@@ -75,9 +76,8 @@ bool isListedClassByte(uint8_t p_classByte) {
 }
 
 // HidamaRot.lean quantization: SWING_LSB_PER_RAD = 32767/pi, TWIST_LSB_PER_RAD = 65536/(2*pi).
-const double PI = 3.141592653589793;
-const double SWING_LSB_PER_RADIAN = 32767.0 / PI;
-const double TWIST_LSB_PER_RADIAN = 65536.0 / (2.0 * PI);
+const double SWING_LSB_PER_RADIAN = NETPHYS_SWING_CODES_PER_RADIAN;
+const double TWIST_LSB_PER_RADIAN = NETPHYS_TWIST_CODES_PER_RADIAN;
 
 // HidamaRot.lean swingCode: round to the nearest LSB, taken as an Int16 (wrapping, as Float.toInt16).
 int16_t swingCode(double p_radians) {
@@ -88,17 +88,6 @@ int16_t twistCode(double p_radians) {
 	int64_t raw = std::llround(p_radians * TWIST_LSB_PER_RADIAN);
 	int64_t wrapped = ((raw + 32768) % 65536 + 65536) % 65536 - 32768;
 	return (int16_t)wrapped;
-}
-
-// Hamilton product of two {w, x, y, z} quaternions (HidamaRot composes rotations; quaternions are the
-// f64 guest's native carrier for the same swing * twist).
-void quaternionMultiply(const double p_left[4], const double p_right[4], double r_out[4]) {
-	double leftW = p_left[0], leftX = p_left[1], leftY = p_left[2], leftZ = p_left[3];
-	double rightW = p_right[0], rightX = p_right[1], rightY = p_right[2], rightZ = p_right[3];
-	r_out[0] = leftW * rightW - leftX * rightX - leftY * rightY - leftZ * rightZ;
-	r_out[1] = leftW * rightX + leftX * rightW + leftY * rightZ - leftZ * rightY;
-	r_out[2] = leftW * rightY - leftX * rightZ + leftY * rightW + leftZ * rightX;
-	r_out[3] = leftW * rightZ + leftX * rightY - leftY * rightX + leftZ * rightW;
 }
 
 } // namespace
@@ -186,27 +175,7 @@ bool decodeReply(const uint8_t p_in[WIRE_REPLY_BYTES], uint8_t& r_outcome, uint3
 // ---- rot swing-twist (HidamaRot.lean codesToBasis / basisToCodes), on a unit quaternion ---------
 
 void decodeRotSwingTwist(const int16_t p_codes[3], double r_outQuat[4]) {
-	double swingVectorX = (double)p_codes[0] / SWING_LSB_PER_RADIAN;
-	double swingVectorZ = (double)p_codes[1] / SWING_LSB_PER_RADIAN;
-	double twistAngle = (double)p_codes[2] / TWIST_LSB_PER_RADIAN;
-
-	// Swing: angle = |rotation vector|, axis the normalized (x, 0, z) rotation vector.
-	double swingAngle = std::sqrt(swingVectorX * swingVectorX + swingVectorZ * swingVectorZ);
-	double axisX = 1.0, axisZ = 0.0;
-	if (swingAngle >= 1e-9) {
-		axisX = swingVectorX / swingAngle;
-		axisZ = swingVectorZ / swingAngle;
-	}
-	double swingHalf = swingAngle * 0.5;
-	double swingSin = std::sin(swingHalf);
-	double swingQuaternion[4] = { std::cos(swingHalf), axisX * swingSin, 0.0, axisZ * swingSin };
-
-	// Twist about +Y.
-	double twistHalf = twistAngle * 0.5;
-	double twistQuaternion[4] = { std::cos(twistHalf), 0.0, std::sin(twistHalf), 0.0 };
-
-	// HidamaRot: swing * twist (twist applied first).
-	quaternionMultiply(swingQuaternion, twistQuaternion, r_outQuat);
+	netphys_rotation_codes_to_quaternion(p_codes, r_outQuat);
 }
 
 void encodeRotSwingTwist(const double p_quat[4], int16_t r_outCodes[3]) {
@@ -228,7 +197,7 @@ void encodeRotSwingTwist(const double p_quat[4], int16_t r_outCodes[3]) {
 	double twistConjugate[4] = { twistW, 0.0, -twistY, 0.0 };
 	double quaternion[4] = { w, x, y, z };
 	double swing[4];
-	quaternionMultiply(quaternion, twistConjugate, swing);
+	netphys_quaternion_multiply(quaternion, twistConjugate, swing);
 
 	// Swing rotation vector = angle * axis, read off the swing quaternion's vector part.
 	double swingW = swing[0];
