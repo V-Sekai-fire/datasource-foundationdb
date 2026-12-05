@@ -344,37 +344,51 @@
         buildInputs = [ self.packages.${system}.fdbserver-lib ];
       };
 
-      # .#fdbserver-lib-asan — .#fdbserver-lib built with AddressSanitizer, so a simulation program linked
-      # against it (the bug-A twin) runs under ASan. Same gate as .#fdbserver-lib.
-      fdbServerLibAsan = fdbServerLib.overrideAttrs (old: {
-        pname = "foundationdb-vsekai-fdbserver-lib-asan";
-        cmakeFlags = old.cmakeFlags ++ [ "-DUSE_ASAN=ON" ];
-      });
-
-      # stage 1a: netphysd's owner loop, lease and commit path on FoundationDB's own runtime, built apart
-      # from the fork against .#fdbserver-lib. The netphys layer headers are not in that export (it
-      # subtracts the hidama paths), so they come from the source tree through NETPHYS_INCLUDE_ROOT. The
-      # build is just the netphys_flow translation units against the prebuilt fdbserver — no recompile of
-      # FoundationDB.
+      # stage 1a: netphysd on FoundationDB's own runtime, built apart from the fork against the cached exports,
+      # with no recompile of FoundationDB. No export carries the netphys layer headers (.#fdbserver-lib
+      # subtracts the hidama paths), so they come from the source tree through NETPHYS_INCLUDE_ROOT.
       netphysFlowHeaders = pkgs.lib.fileset.toSource {
         root = ./.;
         fileset = ./fdbserver/netphys;
       };
+
+      # .#netphysd-flow — the NativeAPI and Net2 programs of the port, built against .#fdb-runtime
+      # (find_package(FdbRuntime CONFIG), fdb::client, no fdbserver). Today the bug-A twin.
       netphysFlow = pkgs.stdenv.mkDerivation {
         pname = "netphysd-flow";
         version = "8.0.1";
-        src = ./packaging/netphys-flow;
+        src = pkgs.lib.fileset.toSource {
+          root = ./packaging/netphys-flow;
+          fileset = pkgs.lib.fileset.difference ./packaging/netphys-flow ./packaging/netphys-flow/sim;
+        };
+        nativeBuildInputs = [ pkgs.cmake pkgs.ninja ];
+        buildInputs = [ self.packages.${system}.fdb-runtime ];
+        cmakeFlags = [ "-DNETPHYS_INCLUDE_ROOT=${netphysFlowHeaders}" ];
+      };
+
+      # .#netphysd-flow-asan — the same programs against .#fdb-runtime-asan, so they run under AddressSanitizer.
+      netphysFlowAsan = netphysFlow.overrideAttrs (old: {
+        pname = "netphysd-flow-asan";
+        buildInputs = [ self.packages.${system}.fdb-runtime-asan ];
+      });
+
+      # .#netphysd-flow-sim — the owner loop's simulation twin: an fdbserver simulation program with a workload
+      # of its own, built against .#fdbserver-lib (find_package(FdbServer CONFIG), fdb::server).
+      netphysFlowSim = pkgs.stdenv.mkDerivation {
+        pname = "netphysd-flow-sim";
+        version = "8.0.1";
+        src = pkgs.lib.fileset.toSource {
+          root = ./packaging/netphys-flow;
+          fileset = pkgs.lib.fileset.unions [
+            ./packaging/netphys-flow/sim
+            ./packaging/netphys-flow/NetphysFlowTxn.h
+          ];
+        };
+        cmakeDir = "../sim";
         nativeBuildInputs = [ pkgs.cmake pkgs.ninja ];
         buildInputs = [ self.packages.${system}.fdbserver-lib ];
         cmakeFlags = [ "-DNETPHYS_INCLUDE_ROOT=${netphysFlowHeaders}" ];
       };
-
-      # .#netphysd-flow-asan — the same netphys_flow build against .#fdbserver-lib-asan, so the bug-A twin
-      # runs under AddressSanitizer.
-      netphysFlowAsan = netphysFlow.overrideAttrs (old: {
-        pname = "netphysd-flow-asan";
-        buildInputs = [ self.packages.${system}.fdbserver-lib-asan ];
-      });
 
       # ================================================================================================
       # Plan I Stage 7 (sketch) — the layer-seal outputs. The CLOSURES are the machine-checked proof the
@@ -839,10 +853,10 @@ EOF
         fdb-runtime-asan-probe = fdbRuntimeAsanProbe;
         store-tuple-fdbclient-match = storeTupleFdbclientMatch;
         fdbserver-lib = fdbServerLib;
-        fdbserver-lib-asan = fdbServerLibAsan;
         fdbserver-lib-probe = fdbServerLibProbe;
         netphysd-flow = netphysFlow;
         netphysd-flow-asan = netphysFlowAsan;
+        netphysd-flow-sim = netphysFlowSim;
         # Plan I layer outputs (sketch; see the derivations in the let block).
         mujoco-guest = mujocoGuestDrv;
         libnetphys = libnetphysDrv;
