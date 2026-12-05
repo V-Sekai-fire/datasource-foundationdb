@@ -16,10 +16,17 @@
  * Datagrams that arrive together (lost grabs on the page): a page sends a hand-pose push in every frame
  * right after a GRAB, so a GRAB and its first pushes reach the node in one pass of its UDP drain. fz's
  * client puts one datagram in each packet, so the client here sends the GRAB and two pushes as three
- * packets in one turn, which the node drains together as it drains frames bundled in one packet. netphysd
- * must serve all three, in order.
+ * packets in one turn, which the node drains together as it drains frames bundled in one packet. All three
+ * must reach netphysd, in order.
+ *
+ * Push runs (a standing queue on the page's 64 Hz pushes): netphysd serves each push with an authority
+ * commit on its loop, so it serves only the newest push of a run. In one pass the client sends a GRAB, six
+ * pushes, a RELEASE and six more pushes. netphysd must serve the GRAB, the last push before the RELEASE,
+ * the RELEASE and the last push after it, in that order. A planted FIFO that serves every datagram must
+ * fail the same check.
  */
 #include "fdbserver/netphys/NetphysFeed.h"
+#include "fdbserver/netphys/NetphysIncoming.h"
 
 #include "fz_ca.h"
 #include "fz_quic.h"
@@ -31,6 +38,7 @@
 #include <deque>
 #include <map>
 #include <set>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -67,6 +75,10 @@ constexpr uint64_t LAB_CRASH_END_US = RESET_US + SECOND_US;
 constexpr uint64_t TOGETHER_US = START_US + SECOND_US;
 constexpr uint64_t TOGETHER_END_US = TOGETHER_US + 100 * MILLISECOND_US;
 constexpr uint32_t GRABBING_PLAYER = 7;
+constexpr uint32_t GRABBED_GID = 5;
+
+// Push runs: six pushes on each side of the RELEASE.
+constexpr int PUSHES_PER_RUN = 6;
 
 uint64_t g_entropyState = 0x5eedf00dULL;
 
@@ -232,7 +244,7 @@ struct Client {
 	}
 };
 
-// A datagram netphysd served, and the client port of the session that took it.
+// A datagram that reached netphysd, and the client port of the session that took it.
 struct Served {
 	uint64_t atUs = 0;
 	uint16_t clientPort = 0;
@@ -256,11 +268,16 @@ struct Node {
 	netphys::SpaceFeed feed;
 	std::map<uint32_t, HostedIsland> islands; // keyed by zone
 	uint64_t lastTickUs = START_US;
-	std::vector<Served> served;
+	std::vector<Served> arrived; // every datagram the sessions took, as a FIFO that serves them all would
+	std::vector<Served> served; // the datagrams netphysd serves
 
-	// Every datagram the sessions took since the last turn, as netphysd serves its requests and pushes.
+	// The datagrams the sessions took since the last turn, and those netphysd serves of them.
 	void serve(uint64_t p_nowUs) {
-		for (netphys::SessionDatagram& datagram : feed.takeDatagrams()) {
+		std::vector<netphys::SessionDatagram> arrivals = feed.takeDatagrams();
+		for (netphys::SessionDatagram const& datagram : arrivals) {
+			arrived.push_back(Served{ p_nowUs, datagram.session->port, datagram.bytes });
+		}
+		for (netphys::SessionDatagram& datagram : netphys::coalescePushes(std::move(arrivals))) {
 			served.push_back(Served{ p_nowUs, datagram.session->port, std::move(datagram.bytes) });
 		}
 	}
@@ -469,76 +486,196 @@ void proveLabCrash(netphys::SessionCredentials const& p_credentials, netphys::Se
 	freeClients(clients);
 }
 
-// A GRAB request for cube 5, then two hand-pose pushes that drag it, as the page sends them.
-std::vector<std::vector<uint8_t>> grabThenPushes() {
-	std::vector<std::vector<uint8_t>> datagrams;
-	netphys::WireRequest grab;
-	grab.action = netphys::OP_GRAB;
-	grab.zone = FIRST_ZONE;
-	grab.gid = 5;
-	grab.player = GRABBING_PLAYER;
-	datagrams.emplace_back(netphys::WIRE_REQUEST_BYTES);
-	netphys::encodeRequest(grab, datagrams.back().data());
-	for (int64_t heightUm : { 500000, 600000 }) {
-		netphys::EntityPacket push = cubeFrame(FIRST_ZONE, 5);
-		push.classOwner |= GRABBING_PLAYER;
-		push.posUm[1] = heightUm;
-		datagrams.emplace_back(netphys::ENTITY_PACKET_BYTES);
-		netphys::encodeEntityPacket(push, datagrams.back().data());
+// A request from the grabbing player for the grabbed cube, as the page sends it.
+std::vector<uint8_t> requestDatagram(uint8_t p_action) {
+	netphys::WireRequest request;
+	request.action = p_action;
+	request.zone = FIRST_ZONE;
+	request.gid = GRABBED_GID;
+	request.player = GRABBING_PLAYER;
+	std::vector<uint8_t> datagram(netphys::WIRE_REQUEST_BYTES);
+	netphys::encodeRequest(request, datagram.data());
+	return datagram;
+}
+
+// A hand-pose push that drags the grabbed cube to p_heightUm.
+std::vector<uint8_t> pushDatagram(int64_t p_heightUm) {
+	netphys::EntityPacket push = cubeFrame(FIRST_ZONE, GRABBED_GID);
+	push.classOwner |= GRABBING_PLAYER;
+	push.posUm[1] = p_heightUm;
+	std::vector<uint8_t> datagram(netphys::ENTITY_PACKET_BYTES);
+	netphys::encodeEntityPacket(push, datagram.data());
+	return datagram;
+}
+
+// The datagrams of p_port, of those that reached netphysd or that it served.
+std::vector<Served> fromPort(std::vector<Served> const& p_datagrams, uint16_t p_port) {
+	std::vector<Served> datagrams;
+	for (Served const& datagram : p_datagrams) {
+		if (datagram.clientPort == p_port) {
+			datagrams.push_back(datagram);
+		}
 	}
 	return datagrams;
 }
 
-void proveDatagramsTogether(netphys::SessionCredentials const& p_credentials, netphys::SessionLeaves const& p_leaves) {
-	std::printf("space_feed_proof: datagrams together: a GRAB and two hand-pose pushes in one pass\n");
-	Network network;
-	Node node(network);
-	node.islands[FIRST_ZONE] = HostedIsland{};
+bool sameBytes(std::vector<Served> const& p_datagrams, std::vector<std::vector<uint8_t>> const& p_expected) {
+	if (p_datagrams.size() != p_expected.size()) {
+		return false;
+	}
+	for (size_t index = 0; index < p_expected.size(); index++) {
+		if (p_datagrams[index].bytes != p_expected[index]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// Run one client against r_node, which hosts the first island, and send p_sent in one turn once the
+// session has been up for a while. Returns false when the client cannot connect.
+bool runSentTogether(netphys::SessionCredentials const& p_credentials,
+                     netphys::SessionLeaves const& p_leaves,
+                     std::vector<std::vector<uint8_t>> const& p_sent,
+                     Network& r_network,
+                     Node& r_node,
+                     Client& r_client) {
 	std::vector<Client> clients(1);
 	clients[0].localPort = 50031;
 	if (!clients[0].connect(p_leaves, START_US)) {
-		report(false, "clients connect", "an fz client could not connect");
 		freeClients(clients);
-		return;
+		return false;
 	}
-
-	std::vector<std::vector<uint8_t>> sent = grabThenPushes();
+	r_node.islands[FIRST_ZONE] = HostedIsland{};
 	for (uint64_t nowUs = START_US; nowUs <= TOGETHER_END_US; nowUs += STEP_US) {
-		network.nowUs = nowUs;
+		r_network.nowUs = nowUs;
 		feedEntropy();
-		deliver(network, node, clients, p_credentials, nowUs);
-		node.feed.flush(nowUs);
-		node.feed.reapClosed();
-		node.serve(nowUs);
-		node.streamIslands(nowUs);
+		deliver(r_network, r_node, clients, p_credentials, nowUs);
+		r_node.feed.flush(nowUs);
+		r_node.feed.reapClosed();
+		r_node.serve(nowUs);
+		r_node.streamIslands(nowUs);
 		if (nowUs == TOGETHER_US) {
-			for (std::vector<uint8_t> const& datagram : sent) {
-				clients[0].sendNow(network, datagram, nowUs);
+			for (std::vector<uint8_t> const& datagram : p_sent) {
+				clients[0].sendNow(r_network, datagram, nowUs);
 			}
 		}
-		sendFromClients(network, clients, nowUs);
+		sendFromClients(r_network, clients, nowUs);
 	}
+	r_client.localPort = clients[0].localPort;
+	r_client.upUs = clients[0].upUs;
+	freeClients(clients);
+	return true;
+}
 
-	size_t taken = 0;
+void proveDatagramsTogether(netphys::SessionCredentials const& p_credentials, netphys::SessionLeaves const& p_leaves) {
+	std::printf("space_feed_proof: datagrams together: a GRAB and two hand-pose pushes in one pass\n");
+	std::vector<std::vector<uint8_t>> sent = { requestDatagram(netphys::OP_GRAB),
+		                                       pushDatagram(500000),
+		                                       pushDatagram(600000) };
+	Network network;
+	Node node(network);
+	Client client;
+	if (!runSentTogether(p_credentials, p_leaves, sent, network, node, client)) {
+		report(false, "clients connect", "an fz client could not connect");
+		return;
+	}
+	std::vector<Served> arrived = fromPort(node.arrived, client.localPort);
 	size_t inOrder = 0;
-	for (Served const& datagram : node.served) {
-		if (datagram.clientPort != clients[0].localPort) {
-			continue;
-		}
-		inOrder += taken < sent.size() && datagram.bytes == sent[taken] ? 1 : 0;
-		taken++;
+	for (size_t index = 0; index < arrived.size() && index < sent.size(); index++) {
+		inOrder += arrived[index].bytes == sent[index] ? 1 : 0;
 	}
 	char detail[256];
 	std::snprintf(detail,
 	              sizeof detail,
-	              "%zu datagrams served for %zu sent, %zu of them in the order sent",
-	              taken,
+	              "%zu datagrams reached netphysd for %zu sent, %zu of them in the order sent",
+	              arrived.size(),
 	              sent.size(),
 	              inOrder);
-	report(clients[0].upUs != 0 && taken == sent.size() && inOrder == sent.size(),
+	report(client.upUs != 0 && arrived.size() == sent.size() && inOrder == sent.size(),
 	       "a GRAB and the pushes after it in one pass all reach netphysd",
 	       detail);
-	freeClients(clients);
+}
+
+// How a list of served datagrams handles the push runs: the pushes on each side of the RELEASE, and
+// whether the last push of each run is the last one sent in it.
+std::string describeRuns(std::vector<Served> const& p_served, std::vector<std::vector<uint8_t>> const& p_sent) {
+	size_t pushesBefore = 0;
+	size_t pushesAfter = 0;
+	bool grab = false;
+	bool release = false;
+	std::vector<uint8_t> const* lastBefore = nullptr;
+	std::vector<uint8_t> const* lastAfter = nullptr;
+	for (Served const& datagram : p_served) {
+		if (datagram.bytes == p_sent.front()) {
+			grab = true;
+		} else if (datagram.bytes == p_sent[PUSHES_PER_RUN + 1]) {
+			release = true;
+		} else if (!release) {
+			pushesBefore++;
+			lastBefore = &datagram.bytes;
+		} else {
+			pushesAfter++;
+			lastAfter = &datagram.bytes;
+		}
+	}
+	char text[256];
+	std::snprintf(text,
+	              sizeof text,
+	              "GRAB %s, %zu of %d pushes before the RELEASE (last sent %s), RELEASE %s, %zu of %d after it (last "
+	              "sent %s)",
+	              grab ? "served" : "LOST",
+	              pushesBefore,
+	              PUSHES_PER_RUN,
+	              lastBefore != nullptr && *lastBefore == p_sent[PUSHES_PER_RUN] ? "kept" : "NOT KEPT",
+	              release ? "served" : "LOST",
+	              pushesAfter,
+	              PUSHES_PER_RUN,
+	              lastAfter != nullptr && *lastAfter == p_sent.back() ? "kept" : "NOT KEPT");
+	return text;
+}
+
+void provePushRuns(netphys::SessionCredentials const& p_credentials, netphys::SessionLeaves const& p_leaves) {
+	std::printf("space_feed_proof: push runs: a GRAB, %d pushes, a RELEASE and %d pushes in one pass\n",
+	            PUSHES_PER_RUN,
+	            PUSHES_PER_RUN);
+	std::vector<std::vector<uint8_t>> sent;
+	sent.push_back(requestDatagram(netphys::OP_GRAB));
+	for (int push = 1; push <= PUSHES_PER_RUN; push++) {
+		sent.push_back(pushDatagram(500000 + push * 10000));
+	}
+	sent.push_back(requestDatagram(netphys::OP_RELEASE));
+	for (int push = 1; push <= PUSHES_PER_RUN; push++) {
+		sent.push_back(pushDatagram(300000 - push * 10000));
+	}
+	// The rule: requests all, in order, and of each run of pushes only the last one sent.
+	std::vector<std::vector<uint8_t>> rule = {
+		sent.front(), sent[PUSHES_PER_RUN], sent[PUSHES_PER_RUN + 1], sent.back()
+	};
+
+	Network network;
+	Node node(network);
+	Client client;
+	if (!runSentTogether(p_credentials, p_leaves, sent, network, node, client)) {
+		report(false, "clients connect", "an fz client could not connect");
+		return;
+	}
+	std::vector<Served> arrived = fromPort(node.arrived, client.localPort);
+	bool onePass = arrived.size() == sent.size() && arrived.front().atUs == arrived.back().atUs;
+	char detail[384];
+	std::snprintf(detail,
+	              sizeof detail,
+	              "%zu of %zu datagrams, %s",
+	              arrived.size(),
+	              sent.size(),
+	              onePass ? "in one pass" : "NOT in one pass");
+	report(onePass && sameBytes(arrived, sent), "the datagrams of the pass all reach netphysd", detail);
+
+	std::vector<Served> served = fromPort(node.served, client.localPort);
+	std::snprintf(detail, sizeof detail, "%s", describeRuns(served, sent).c_str());
+	report(sameBytes(served, rule), "netphysd serves the requests and the last push of each run", detail);
+	bool fifoMeetsRule = sameBytes(arrived, rule);
+	std::snprintf(detail, sizeof detail, "%s", describeRuns(arrived, sent).c_str());
+	report(!fifoMeetsRule, "a planted FIFO that serves every datagram fails the rule", detail);
 }
 
 } // namespace
@@ -571,6 +708,7 @@ int main() {
 
 	proveLabCrash(credentials, leaves);
 	proveDatagramsTogether(credentials, leaves);
+	provePushRuns(credentials, leaves);
 
 	fz_ca_free(ca);
 	std::printf("space_feed_proof: %s (%d failed)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);

@@ -25,6 +25,7 @@
 #include "fdbserver/netphys/INetphysTxn.h"
 #include "fdbserver/netphys/NetphysCore.h"
 #include "fdbserver/netphys/NetphysFeed.h"
+#include "fdbserver/netphys/NetphysIncoming.h"
 #include "fdbserver/netphys/NetphysMerge.h" // Stage D: the predictive merge/split broad-phase (pure)
 #include "fdbserver/netphys/NetphysMorton.h" // Stage F: the Z-order island placement key
 #include "fdbserver/netphys/NetphysRoute.h" // Stage F: node-endpoint + placement directory reads
@@ -1840,7 +1841,7 @@ int main(int argc, char** argv) {
 		size_t freedSessions = peers.reapClosed();
 		if (freedSessions > 0)
 			std::fprintf(stderr, "netphysd: freed %zu closed sessions (%zu live)\n", freedSessions, peers.size());
-		for (netphys::SessionDatagram& datagram : peers.takeDatagrams()) {
+		for (netphys::SessionDatagram& datagram : netphys::coalescePushes(peers.takeDatagrams())) {
 			netphys::SpaceSession& p = *datagram.session;
 			const uint8_t* got = datagram.bytes.data();
 			size_t n = datagram.bytes.size();
