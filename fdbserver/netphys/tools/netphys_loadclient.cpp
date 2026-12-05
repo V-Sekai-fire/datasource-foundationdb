@@ -27,6 +27,7 @@ extern "C" void fz_set_fixed_time(int64_t when);
 #include <arpa/inet.h>
 #include <array>
 #include <cmath>
+#include <cerrno>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -85,8 +86,17 @@ int openLoopbackSocket(uint16_t p_port, uint16_t& r_boundPort) {
 	return descriptor;
 }
 
+// What one engine sent and received, and where its last packet went: the evidence when a session stalls.
+struct LinkCounters {
+	uint64_t packetsIn = 0;
+	uint64_t packetsOut = 0;
+	uint64_t sendFailures = 0;
+	int lastSendError = 0;
+	uint16_t lastDestinationPort = 0;
+};
+
 // Send everything the engine has ready; returns the engine's next wake time.
-uint64_t flushEngine(fz_quic* p_quic, int p_socket, uint64_t p_now) {
+uint64_t flushEngine(fz_quic* p_quic, int p_socket, uint64_t p_now, LinkCounters& r_link) {
 	uint8_t packet[2048];
 	for (int round = 0; round < 64; round++) {
 		size_t count = 0;
@@ -100,7 +110,13 @@ uint64_t flushEngine(fz_quic* p_quic, int p_socket, uint64_t p_now) {
 		destination.sin_family = AF_INET;
 		destination.sin_addr.s_addr = htonl(toAddress);
 		destination.sin_port = htons(toPort);
-		sendto(p_socket, packet, count, 0, (struct sockaddr*)&destination, sizeof destination);
+		r_link.lastDestinationPort = toPort;
+		if (sendto(p_socket, packet, count, 0, (struct sockaddr*)&destination, sizeof destination) < 0) {
+			r_link.sendFailures++;
+			r_link.lastSendError = errno;
+		} else {
+			r_link.packetsOut++;
+		}
 	}
 	return fz_quic_next_wake(p_quic, p_now);
 }
@@ -331,7 +347,7 @@ struct BotSession {
 	uint64_t upAtMicroseconds = 0;
 	uint64_t connectStartedMicroseconds = 0;
 	int connectAttempts = 0;
-	uint64_t packetsIn = 0;
+	LinkCounters link;
 	uint64_t nextWakeMicroseconds = 0;
 	std::vector<HeldEntity> entities;
 	bool requestPending = false;
@@ -387,7 +403,7 @@ void holdTarget(uint32_t p_gid, double p_seconds, double r_target[3]) {
 }
 
 void flushBot(BotSession& r_bot, uint64_t p_now) {
-	r_bot.nextWakeMicroseconds = flushEngine(r_bot.quic, r_bot.socketDescriptor, p_now);
+	r_bot.nextWakeMicroseconds = flushEngine(r_bot.quic, r_bot.socketDescriptor, p_now, r_bot.link);
 }
 
 void sendRequest(BotSession& r_bot, uint8_t p_action, uint32_t p_zone, uint32_t p_gid, uint64_t p_now) {
@@ -492,7 +508,7 @@ void drainBot(LoadRun& r_run, BotSession& r_bot, uint64_t p_now) {
 		if (received <= 0) {
 			break;
 		}
-		r_bot.packetsIn++;
+		r_bot.link.packetsIn++;
 		fz_quic_incoming(r_bot.quic,
 		                 packet,
 		                 (size_t)received,
@@ -537,16 +553,19 @@ void reconnectStalledBots(LoadRun& r_run, uint64_t p_now) {
 			continue;
 		}
 		std::fprintf(stderr,
-		             "netphys_loadclient: session %zu (port %u) is not up after %.1f s: state %d, %llu packets in; "
-		             "connecting again\n",
+		             "netphys_loadclient: session %zu (port %u) is not up after %.1f s: state %d, %llu packets in, "
+		             "%llu out, %llu sends failed (last errno %d); connecting again\n",
 		             index,
 		             (unsigned)bot.localPort,
 		             (double)(p_now - bot.connectStartedMicroseconds) / 1e6,
 		             fz_quic_session(bot.quic),
-		             (unsigned long long)bot.packetsIn);
+		             (unsigned long long)bot.link.packetsIn,
+		             (unsigned long long)bot.link.packetsOut,
+		             (unsigned long long)bot.link.sendFailures,
+		             bot.link.lastSendError);
 		fz_quic_free(bot.quic);
 		close(bot.socketDescriptor);
-		bot.packetsIn = 0;
+		bot.link = LinkCounters{};
 		if (!connectBot(r_run, bot, p_now)) {
 			bot.connectAttempts = CONNECT_ATTEMPTS;
 		}
@@ -826,6 +845,7 @@ struct StubPeer {
 	uint32_t player = 0;
 	bool up = false;
 	uint64_t nextWakeMicroseconds = 0;
+	LinkCounters link;
 	std::map<uint32_t, StubEntity> entities;
 };
 
@@ -844,7 +864,7 @@ void replyFromStub(StubPeer& r_peer, int p_socket, uint8_t p_outcome, uint32_t p
 	uint8_t reply[netphys::WIRE_REPLY_BYTES];
 	netphys::encodeReply(p_outcome, p_gid, reply);
 	fz_quic_send_datagram(r_peer.quic, reply, sizeof reply);
-	r_peer.nextWakeMicroseconds = flushEngine(r_peer.quic, p_socket, p_now);
+	r_peer.nextWakeMicroseconds = flushEngine(r_peer.quic, p_socket, p_now, r_peer.link);
 }
 
 void handleStubDatagram(StubPeer& r_peer, int p_socket, const uint8_t* p_bytes, size_t p_length, uint64_t p_now) {
@@ -907,7 +927,8 @@ void broadcastStubFeed(std::map<uint64_t, StubPeer>& r_peers, int p_socket, uint
 					continue;
 				}
 				fz_quic_send_datagram(receiver.second.quic, bytes, sizeof bytes);
-				receiver.second.nextWakeMicroseconds = flushEngine(receiver.second.quic, p_socket, p_now);
+				receiver.second.nextWakeMicroseconds =
+				    flushEngine(receiver.second.quic, p_socket, p_now, receiver.second.link);
 			}
 		}
 	}
@@ -1000,7 +1021,8 @@ int runStubServer(std::string const& p_certificateDirectory, uint32_t p_zone, do
 			if (length > 0) {
 				handleStubDatagram(peer, stubSocket, datagram, length, now);
 			}
-			peer.nextWakeMicroseconds = flushEngine(peer.quic, stubSocket, now);
+			peer.link.packetsIn++;
+			peer.nextWakeMicroseconds = flushEngine(peer.quic, stubSocket, now, peer.link);
 		}
 		if (now >= nextTick) {
 			nextTick = std::max(nextTick + netphys::TICK_PERIOD_US, now);
@@ -1008,14 +1030,15 @@ int runStubServer(std::string const& p_certificateDirectory, uint32_t p_zone, do
 		}
 		for (std::pair<const uint64_t, StubPeer>& entry : peers) {
 			if (entry.second.nextWakeMicroseconds <= now) {
-				entry.second.nextWakeMicroseconds = flushEngine(entry.second.quic, stubSocket, now);
+				entry.second.nextWakeMicroseconds = flushEngine(entry.second.quic, stubSocket, now, entry.second.link);
 			}
 		}
 	}
 	for (std::pair<const uint64_t, StubPeer> const& entry : peers) {
 		StubPeerReport report = reportStubPeer(entry.second);
+		LinkCounters const& link = entry.second.link;
 		std::printf("PEER port=%u up=%d grabbed=%u streamed=%u states=%llu total_rate=%.4f min_rate=%.4f "
-		            "max_rate=%.4f\n",
+		            "max_rate=%.4f in=%llu out=%llu send_failures=%llu last_errno=%d last_port=%u\n",
 		            report.port,
 		            report.up,
 		            report.grabbed,
@@ -1023,7 +1046,12 @@ int runStubServer(std::string const& p_certificateDirectory, uint32_t p_zone, do
 		            report.states,
 		            report.totalRate,
 		            report.minimumEntityRate,
-		            report.maximumEntityRate);
+		            report.maximumEntityRate,
+		            (unsigned long long)link.packetsIn,
+		            (unsigned long long)link.packetsOut,
+		            (unsigned long long)link.sendFailures,
+		            link.lastSendError,
+		            (unsigned)link.lastDestinationPort);
 		fz_quic_free(entry.second.quic);
 	}
 	std::printf("DONE\n");
@@ -1046,19 +1074,26 @@ bool withinTolerance(double p_value, double p_expected, double p_tolerance) {
 }
 
 // What the stub saw: exactly the expected sessions, every cube grabbed and streamed, each at the asked rate.
+// A session the client gave up on and opened again leaves one idle peer (up or not, nothing grabbed) on the
+// stub; there must be no more idle peers than the client's reconnects.
 std::vector<std::string> checkStubPeers(std::vector<StubPeerReport> const& p_peers,
-                                        SelfTestExpectation const& p_expect) {
+                                        SelfTestExpectation const& p_expect,
+                                        uint64_t p_reconnects) {
 	std::vector<std::string> failures;
-	int upPeers = 0;
+	std::vector<StubPeerReport> working;
 	for (StubPeerReport const& peer : p_peers) {
-		upPeers += peer.up;
+		if (peer.up != 0 && peer.grabbed > 0) {
+			working.push_back(peer);
+		}
 	}
-	if (upPeers != p_expect.sessions || (int)p_peers.size() != p_expect.sessions) {
-		failures.push_back("stub saw " + std::to_string(upPeers) + " sessions up of " + std::to_string(p_peers.size()) +
-		                   " peers, expected " + std::to_string(p_expect.sessions));
+	uint64_t idle = p_peers.size() - working.size();
+	if ((int)working.size() != p_expect.sessions || idle > p_reconnects) {
+		failures.push_back("stub saw " + std::to_string(working.size()) + " working sessions and " +
+		                   std::to_string(idle) + " idle peers, expected " + std::to_string(p_expect.sessions) +
+		                   " working and at most " + std::to_string(p_reconnects) + " idle");
 	}
 	double sessionRate = (double)p_expect.entities * p_expect.hertz;
-	for (StubPeerReport const& peer : p_peers) {
+	for (StubPeerReport const& peer : working) {
 		std::string name = "peer " + std::to_string(peer.port);
 		if ((int)peer.grabbed != p_expect.entities || (int)peer.streamed != p_expect.entities) {
 			failures.push_back(name + " grabbed " + std::to_string(peer.grabbed) + " and streamed " +
@@ -1108,7 +1143,7 @@ std::vector<std::string> checkPlantedControls(SelfTestExpectation const& p_expec
 	nominal.maximumEntityRate = p_expect.hertz;
 	std::vector<StubPeerReport> good((size_t)p_expect.sessions, nominal);
 	std::vector<std::string> failures;
-	if (!checkStubPeers(good, p_expect).empty()) {
+	if (!checkStubPeers(good, p_expect, 0).empty()) {
 		failures.push_back("planted control: the checker rejects a nominal run");
 	}
 	std::vector<StubPeerReport> oneShort(good.begin(), good.end() - 1);
@@ -1119,13 +1154,18 @@ std::vector<std::string> checkPlantedControls(SelfTestExpectation const& p_expec
 	starved[0].streamed -= 1;
 	starved[0].minimumEntityRate = 0.0;
 	starved[0].totalRate -= p_expect.hertz;
+	std::vector<StubPeerReport> idleExtra = good;
+	StubPeerReport idlePeer;
+	idlePeer.up = 1;
+	idleExtra.push_back(idlePeer);
 	const std::pair<const char*, std::vector<StubPeerReport> const*> controls[] = {
 		{ "one session short", &oneShort },
 		{ "double STATE rate", &doubleRate },
 		{ "one starved cube", &starved },
+		{ "an idle peer and no reconnect", &idleExtra },
 	};
 	for (std::pair<const char*, std::vector<StubPeerReport> const*> const& control : controls) {
-		bool rejected = !checkStubPeers(*control.second, p_expect).empty();
+		bool rejected = !checkStubPeers(*control.second, p_expect, 0).empty();
 		std::printf("  planted control (%s): %s\n", control.first, rejected ? "rejected" : "ACCEPTED");
 		if (!rejected) {
 			failures.push_back(std::string("planted control accepted: ") + control.first);
@@ -1263,8 +1303,9 @@ int runSelfTest() {
 	if (!ran) {
 		failures.emplace_back("the load run did not start");
 	}
-	for (std::vector<std::string> const& found :
-	     { checkStubPeers(peers, expect), checkClientSummary(summary, expect), checkPlantedControls(expect) }) {
+	for (std::vector<std::string> const& found : { checkStubPeers(peers, expect, summary.reconnects),
+	                                               checkClientSummary(summary, expect),
+	                                               checkPlantedControls(expect) }) {
 		failures.insert(failures.end(), found.begin(), found.end());
 	}
 	for (std::string const& failure : failures) {
