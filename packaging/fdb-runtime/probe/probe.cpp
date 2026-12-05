@@ -3,9 +3,13 @@
  * and one read through NativeAPI. The read's only coordinator is a closed port, so the read must end in
  * timed_out: the client, its transport and the timers all ran.
  *
- * Usage: fdb_runtime_probe [directory for the cluster file, default the current directory] */
+ * With --touch-freed-memory it instead reads a block after freeFast returned it, as a coroutine resumed after
+ * its frame was freed would. Against .#fdb-runtime-asan, AddressSanitizer must stop the program at that read.
+ *
+ * Usage: fdb_runtime_probe [--touch-freed-memory] [directory for the cluster file, default the current one] */
 #include "fdbclient/NativeAPI.h"
 #include "flow/ApiVersion.h"
+#include "flow/FastAlloc.h"
 #include "flow/Platform.h"
 #include "flow/genericactors.h"
 
@@ -16,6 +20,7 @@
 namespace {
 
 constexpr double READ_TIMEOUT_SECONDS = 2.0;
+constexpr int FREED_BLOCK_BYTES = 64;
 
 struct ProbeOutcome {
 	bool timerFired = false;
@@ -43,11 +48,34 @@ const char* verdict(bool p_expected) {
 	return p_expected ? "OK" : "DIVERGED";
 }
 
+// Returns only when nothing stopped the read, which under AddressSanitizer is a failure of the runtime.
+int touchFreedMemory() {
+	auto* block = static_cast<volatile char*>(allocateFast(FREED_BLOCK_BYTES));
+	block[0] = 1;
+	freeFast(FREED_BLOCK_BYTES, const_cast<char*>(block));
+	std::printf("fdb-runtime probe: read %d from a freed FastAlloc block and was not stopped\n", block[0]);
+	return 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
 	platformInit();
-	std::string clusterFile = std::string(argc > 1 ? argv[1] : ".") + "/fdb-runtime-probe.cluster";
+	std::string directory = ".";
+	bool touchFreed = false;
+	for (int index = 1; index < argc; index++) {
+		std::string argument = argv[index];
+		if (argument == "--touch-freed-memory") {
+			touchFreed = true;
+		} else {
+			directory = argument;
+		}
+	}
+	if (touchFreed) {
+		std::fflush(stdout);
+		flushAndExit(touchFreedMemory());
+	}
+	std::string clusterFile = directory + "/fdb-runtime-probe.cluster";
 	std::ofstream(clusterFile) << "probe:probe@127.0.0.1:1\n";
 
 	setupNetwork();

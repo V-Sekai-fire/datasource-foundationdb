@@ -212,6 +212,13 @@
         buildInputs = [ self.packages.${system}.fdb-runtime ];
       };
 
+      # .#fdb-runtime-asan-probe — the same probe against .#fdb-runtime-asan. CI also runs it with
+      # --touch-freed-memory, which AddressSanitizer must stop.
+      fdbRuntimeAsanProbe = fdbRuntimeProbe.overrideAttrs (old: {
+        pname = "fdb-runtime-asan-probe";
+        buildInputs = [ self.packages.${system}.fdb-runtime-asan ];
+      });
+
       # ================================================================================================
       # Plan I Stage 7 (sketch) — the layer-seal outputs. The CLOSURES are the machine-checked proof the
       # sidecar never links fdbserver internals (see `checks` below). Bodies fill in once the carve lands
@@ -668,6 +675,7 @@ EOF
         fdbserver = fdbserverDrv;
         fdb-runtime = fdbRuntime;
         fdb-runtime-probe = fdbRuntimeProbe;
+        fdb-runtime-asan-probe = fdbRuntimeAsanProbe;
         # Plan I layer outputs (sketch; see the derivations in the let block).
         mujoco-guest = mujocoGuestDrv;
         libnetphys = libnetphysDrv;
