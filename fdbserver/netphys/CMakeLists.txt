@@ -75,8 +75,8 @@ set_target_properties(netphys_wtclient PROPERTIES EXCLUDE_FROM_ALL TRUE)
 # It drives the real content-addressed guest ELF through the real carved FlowRV interpreter over the per-
 # tick NETPHYS_TICK protocol -- no FDB, no network -- so a double-run with a different entropy/clock seed
 # must produce a bit-identical per-tick digest sequence (the BUGGIFY determinism bar, isolated to the
-# compute path). It links libnetphys for the frame builder (NetphysSnapshot.h, the wire codecs and
-# NetphysCore.h, which names fz). Built explicitly, never in all.
+# compute path). It links libnetphys for the frame builder and the hold bookkeeping (NetphysSnapshot.h and
+# NetphysHold.h include NetphysCore.h, which names fz). Built explicitly, never in all.
 add_executable(resident_proof tools/resident_proof.cpp)
 target_include_directories(resident_proof PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(resident_proof PRIVATE netphys)

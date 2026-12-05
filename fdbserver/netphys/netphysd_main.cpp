@@ -25,6 +25,7 @@
 #include "fdbserver/netphys/INetphysTxn.h"
 #include "fdbserver/netphys/NetphysCore.h"
 #include "fdbserver/netphys/NetphysFeed.h"
+#include "fdbserver/netphys/NetphysHold.h"
 #include "fdbserver/netphys/NetphysIncoming.h"
 #include "fdbserver/netphys/NetphysMerge.h" // Stage D: the predictive merge/split broad-phase (pure)
 #include "fdbserver/netphys/NetphysMorton.h" // Stage F: the Z-order island placement key
@@ -624,13 +625,7 @@ bool mintLeaves(fz_ca* ca, int64_t now, int64_t seconds, const std::string& cert
 // to live as loop locals. Islands are keyed by zone: a distinct zone is a distinct keyspace partition
 // (authKey(tag, zone, gid)), a distinct world, and -- Stage C -- a distinct lease. One libfdb_c
 // connection and one epoll loop serve every island; the sim-tick loop body steps each island in turn.
-struct HeldHand {
-	uint32_t player = 0;
-	double pos[3] = { 0, 0, 0 };
-	double quat[4] = { 1, 0, 0, 0 };
-	double prevPos[3] = { 0, 0, 0 };
-	bool havePrev = false;
-};
+using netphys::HeldHand;
 
 struct Island {
 	Island(netphys::IIoDriver& p_io, uint32_t p_zone, uint32_t p_cubeCount)
@@ -1887,29 +1882,16 @@ int main(int argc, char** argv) {
 						break;
 					case 0: // GRAB
 					case 1: { // TAKE: begin velocity-limited hand tracking from the cube's current pose
-						HeldHand hand;
-						hand.player = rplayer;
+						netphys::CubePose pose;
 						if (rgid >= 1 && rgid <= island.poses.size()) {
-							for (int a = 0; a < 3; a++)
-								hand.pos[a] = hand.prevPos[a] = island.poses[rgid - 1].pos[a];
-							for (int a = 0; a < 4; a++)
-								hand.quat[a] = island.poses[rgid - 1].quat[a];
+							pose = island.poses[rgid - 1];
 						}
-						island.held[rgid] = hand;
+						netphys::beginHold(island.held, rgid, rplayer, pose.pos, pose.quat);
 						break;
 					}
-					case 3: { // RELEASE: impart the throw velocity from the holder's recent hand motion
-						auto it = island.held.find(rgid);
-						worldOp.opcode = netphys::WORLD_THROW;
-						if (it != island.held.end() && it->second.havePrev) {
-							for (int a = 0; a < 3; a++)
-								worldOp.p[a] =
-								    (it->second.pos[a] - it->second.prevPos[a]) / (netphys::TICK_PERIOD_US / 1e6);
-						}
-						island.pendingOps.push_back(worldOp);
-						island.held.erase(rgid);
+					case 3: // RELEASE: impart the throw velocity from the holder's recent hand motion
+						island.pendingOps.push_back(netphys::releaseHold(island.held, rgid));
 						break;
-					}
 					default:
 						break;
 					}
@@ -1965,16 +1947,7 @@ int main(int argc, char** argv) {
 						targetPos[a] = (double)push.posUm[a] / 1e6;
 					double quat[4];
 					netphys::decodeRotSwingTwist(push.rot, quat);
-					auto it = island.held.find(gid);
-					if (it == island.held.end())
-						it = island.held.emplace(gid, HeldHand{ player, {}, {}, {}, false }).first;
-					for (int a = 0; a < 3; a++) {
-						it->second.prevPos[a] = it->second.pos[a];
-						it->second.pos[a] = targetPos[a];
-					}
-					for (int a = 0; a < 4; a++)
-						it->second.quat[a] = quat[a];
-					it->second.havePrev = true;
+					netphys::moveHand(island.held, gid, player, targetPos, quat);
 				}
 			}
 		}
@@ -2017,16 +1990,7 @@ int main(int argc, char** argv) {
 			// `held`, so a throw is never overwritten by a stale hold).
 			std::vector<netphys::WorldOp> tickOps;
 			tickOps.reserve(island.held.size() + island.pendingOps.size());
-			for (std::pair<const uint32_t, HeldHand>& entry : island.held) {
-				netphys::WorldOp holdOp;
-				holdOp.opcode = netphys::WORLD_HOLD;
-				holdOp.gid = entry.first;
-				for (int a = 0; a < 3; a++)
-					holdOp.p[a] = entry.second.pos[a];
-				for (int a = 0; a < 4; a++)
-					holdOp.p[3 + a] = entry.second.quat[a];
-				tickOps.push_back(holdOp);
-			}
+			netphys::appendHoldOps(island.held, tickOps);
 			for (netphys::WorldOp const& committed : island.pendingOps)
 				tickOps.push_back(committed);
 			uint64_t digest = 0;
