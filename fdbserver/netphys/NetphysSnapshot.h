@@ -30,12 +30,12 @@ inline int64_t positionMicrometres(double p_metres) {
 
 // The motion sample of a cube at p_current, one tick after it was at p_previous.
 inline NetphysMotionSample motionSample(CubePose const& p_previous, CubePose const& p_current) {
-	(void)p_previous;
 	NetphysMotionSample sample;
 	encodeRotSwingTwist(p_current.quat, sample.rotationCodes);
 	for (int axis = 0; axis < 3; axis++) {
 		sample.positionMicrometres[axis] = positionMicrometres(p_current.pos[axis]);
-		sample.velocityCodes[axis] = 0;
+		sample.velocityCodes[axis] = netphys_velocity_code_from_um_per_tick(sample.positionMicrometres[axis] -
+		                                                                    positionMicrometres(p_previous.pos[axis]));
 	}
 	return sample;
 }
