@@ -1042,9 +1042,8 @@ void addHoldOp(std::vector<uint8_t>& r_in, NetphysMotionSample const& p_push) {
 void addRelease(std::vector<uint8_t>& r_in, NetphysMotionSample const& p_push) {
 	double velocity[7] = { 0, 0, 0, 0, 0, 0, 0 };
 	for (int axis = 0; axis < 3; axis++) {
-		velocity[axis] = p_push.velocityCodes[axis] *
-		                 ((double)NETPHYS_VELOCITY_FULL_SCALE_UM_PER_TICK / NETPHYS_VELOCITY_CODE_FULL_SCALE) /
-		                 TICK_SECONDS / 1e6;
+		velocity[axis] =
+		    netphys_velocity_um_per_tick_from_code(p_push.velocityCodes[axis]) * (double)netphys::TICK_HZ / 1e6;
 	}
 	addOp(r_in, OP_THROW, GID, velocity);
 }
