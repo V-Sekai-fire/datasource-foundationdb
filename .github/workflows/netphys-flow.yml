@@ -1,21 +1,18 @@
 name: netphys-flow
 
-# Stage 1a of the Flow-runtime port: netphysd's owner loop, lease and commit path moving onto FoundationDB's
-# own runtime (NativeAPI, Net2, Flow coroutine actors) as a netphys_flow library with a standalone main, built
-# against .#fdbserver-lib without recompiling FoundationDB. This workflow is the gate for that port.
+# Stage 1a of the Flow-runtime port: netphysd moving onto FoundationDB's own runtime (NativeAPI, Net2, Flow
+# coroutine actors), built apart from the fork against the cached exports, with no recompile of FoundationDB.
+# This workflow is the gate for that port.
 #
-#   - netphysd-flow builds .#netphysd-flow (the library and its standalone main) and runs the sim twin: the
-#     owner loop over the gate's FlowTxnAdapter under `fdbserver -r simulation`, reusing the NetphysServer
-#     workload scaffolding, with the steady-state assertion that a tick issues zero FoundationDB reads (the
-#     Amdahl line: the broadcast is built from the island's own memory, never read back).
-#   - netphysd-flow-asan builds .#netphysd-flow-asan (the same under .#fdb-runtime-asan) and runs the Flow twin
-#     of fdb_adapter_proof (fdbserver/netphys/bug-a-fdb-stall-uaf.md): over netphys_flow's real actors it stalls
-#     a commit past the deadline and drops a commit task, and AddressSanitizer must see no resume of a freed
-#     coroutine frame. A planted control, a frame freed while a future callback is still registered, must be
-#     caught, or the twin proves nothing.
-#
-# Red first: .#netphysd-flow and .#netphysd-flow-asan do not exist yet, so both jobs fail at
-# `attribute '...' missing`. They go green when the library, its main and the two gates land.
+#   - netphysd-flow-sim builds .#netphysd-flow-sim against .#fdbserver-lib and runs the owner loop's simulation
+#     twin under `-r simulation`: the netphys lease and tick-chain templates over FlowTxnAdapter claim the
+#     island and commit fenced ticks.
+#   - netphysd-flow-asan builds .#netphysd-flow-asan against .#fdb-runtime-asan and runs the Flow twin of the
+#     bug-A gate (fdbserver/netphys/bug-a-fdb-stall-uaf.md), a NativeAPI and Net2 program with a closed-port
+#     coordinator: the lease templates over FlowTxnAdapter stall, are given up, and fail late after their
+#     waiters are gone, and AddressSanitizer must see no resume of a freed frame. Its planted control, a
+#     waiter of CTask's shape freed while its callback is registered, must be caught, or the twin proves
+#     nothing.
 
 on:
   pull_request:
@@ -38,8 +35,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  netphysd-flow:
-    name: netphysd-flow
+  netphysd-flow-sim:
+    name: netphysd-flow-sim
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -58,24 +55,23 @@ jobs:
           use-flakehub: false
           diagnostic-endpoint: ""
 
-      - name: Build netphys_flow and its standalone main (.#netphysd-flow)
-        run: nix build --print-build-logs '.#netphysd-flow' -o result-netphysd-flow
+      - name: Build the owner loop's simulation twin (.#netphysd-flow-sim)
+        run: nix build --print-build-logs '.#netphysd-flow-sim' -o result-netphysd-flow-sim
 
-      - name: The owner loop runs under the simulator and a steady tick reads FoundationDB zero times
+      - name: The owner loop claims the island and commits fenced ticks under the simulator
         run: |
-          probe="$GITHUB_WORKSPACE/result-netphysd-flow"
+          twin="$GITHUB_WORKSPACE/result-netphysd-flow-sim"
           mkdir -p "$RUNNER_TEMP/simulation" && cd "$RUNNER_TEMP/simulation"
-          timeout 900 "$probe/bin/netphys_flow_sim" -r simulation -s 1 -b off \
-            -f "$probe/share/netphys-flow/NetphysFlow.toml" | tee simulation.log
+          timeout 900 "$twin/bin/netphys_flow_sim" -r simulation -s 1 -b off \
+            -f "$twin/share/netphys-flow/NetphysFlow.toml" | tee simulation.log
           grep -F '1 tests passed; 0 tests failed.' simulation.log
           grep -F 'steady tick FoundationDB reads: 0' simulation.log
 
   netphysd-flow-asan:
     name: netphysd-flow-asan
     runs-on: ubuntu-24.04
-    # .#fdbserver-lib-asan is a full native fdbserver build (ASan), so the same OOM cap as the fdbserver-lib
-    # job applies, and a cold build takes hours.
-    timeout-minutes: 240
+    # As fdb-runtime.yml's fdb-runtime-asan job: if the cache misses, .#fdb-runtime-asan builds here.
+    timeout-minutes: 150
     steps:
       - name: Checkout code
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
@@ -85,10 +81,6 @@ jobs:
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
-            # Several fdbserver translation units each need several GB; four at once exhaust the 16 GB
-            # runner. Hold ninja to two compilers and one derivation at a time (as the fdbserver-lib job).
-            cores = 2
-            max-jobs = 1
 
       - name: Nix store cache (GitHub Actions cache)
         uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
@@ -96,25 +88,23 @@ jobs:
           use-flakehub: false
           diagnostic-endpoint: ""
 
-      - name: Build the Flow twin of the bug-A gate under AddressSanitizer (.#netphysd-flow-asan)
+      - name: Build the bug-A twin against .#fdb-runtime-asan (.#netphysd-flow-asan)
         run: nix build --print-build-logs '.#netphysd-flow-asan' -o result-netphysd-flow-asan
 
-      - name: Over the real actors no freed coroutine frame is resumed on an FDB stall
+      - name: Under AddressSanitizer no lease call resumes a freed frame when it stalls, is given up or fails late
         run: |
-          probe="$GITHUB_WORKSPACE/result-netphysd-flow-asan"
-          mkdir -p "$RUNNER_TEMP/simulation-asan" && cd "$RUNNER_TEMP/simulation-asan"
-          timeout 900 "$probe/bin/netphys_flow_proof" -r simulation -s 1 -b off \
-            -f "$probe/share/netphys-flow/NetphysFlowProof.toml" | tee proof.log
-          grep -F '1 tests passed; 0 tests failed.' proof.log
+          mkdir -p "$RUNNER_TEMP/proof" && cd "$RUNNER_TEMP/proof"
+          timeout 120 "$GITHUB_WORKSPACE/result-netphysd-flow-asan/bin/netphys_flow_proof" "$RUNNER_TEMP/proof" \
+            2> proof-asan.log | tee proof.log || { cat proof-asan.log; exit 1; }
+          grep -Fx 'RESULT: OK' proof.log
 
-      - name: The planted resume-after-free is caught
+      - name: The planted resume into a freed frame is caught
         run: |
-          probe="$GITHUB_WORKSPACE/result-netphysd-flow-asan"
-          cd "$RUNNER_TEMP/simulation-asan"
-          # The control frees a coroutine frame while a future callback is still registered. If
-          # AddressSanitizer does not stop it, the twin above proves nothing.
-          if timeout 900 "$probe/bin/netphys_flow_proof" -r simulation -s 1 -b off \
-              -f "$probe/share/netphys-flow/NetphysFlowProofPlanted.toml" 2> asan.log; then
-            cat asan.log; echo "the planted resume-after-free was not caught"; exit 1
+          cd "$RUNNER_TEMP/proof"
+          # The control is CTask's shape: a waiter freed while its callback is still registered, then a late
+          # failure of the future it waited on. If AddressSanitizer does not stop it, the twin above proves nothing.
+          if timeout 120 "$GITHUB_WORKSPACE/result-netphysd-flow-asan/bin/netphys_flow_proof" --planted \
+              "$RUNNER_TEMP/proof" 2> planted-asan.log; then
+            cat planted-asan.log; echo "the planted resume into a freed frame was not caught"; exit 1
           fi
-          grep -m1 'ERROR: AddressSanitizer: heap-use-after-free' asan.log
+          grep -m1 'ERROR: AddressSanitizer: heap-use-after-free' planted-asan.log
