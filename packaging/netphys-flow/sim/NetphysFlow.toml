@@ -1,0 +1,10 @@
+# The netphys_flow owner-loop sim twin:
+#   netphys_flow_sim -r simulation -s <seed> -b off -f NetphysFlow.toml
+[[test]]
+testTitle = 'NetphysFlow'
+
+    [[test.workload]]
+    testName = 'NetphysFlow'
+    zone = 7777
+    nodeId = 1
+    ticks = 8

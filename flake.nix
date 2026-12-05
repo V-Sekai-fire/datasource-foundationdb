@@ -71,6 +71,7 @@
           ./nix-dev.md
           ./packaging/fdb-runtime
           ./packaging/fdbserver-lib
+          ./packaging/netphys-flow
         ]
       );
       fdbSource = pkgs.lib.fileset.toSource {
@@ -229,8 +230,9 @@
       });
 
       # The hidama code in this tree, named once: fz, netphys, and the workloads, test files and guests of
-      # FlowQuicUdp, FlowRVStore, HidamaWt, NetphysCompute, NetphysServer and RelEngine. The cut moves it to
-      # the hidama-* repositories. Until then the outputs built from hidamaFreeSource leave it out.
+      # FlowQuicUdp, FlowRVStore, HidamaWt, NetphysCompute, NetphysServer and RelEngine, with the Flow adapter
+      # that NetphysCompute and NetphysServer share. The cut moves it to the hidama-* repositories. Until then
+      # the outputs built from hidamaFreeSource leave it out.
       hidamaPaths = [
         ./contrib/fz
         ./fdbserver/netphys
@@ -250,6 +252,7 @@
         ./fdbserver/workloads/HidamaWt.toml
         ./fdbserver/workloads/NetphysCompute.cpp
         ./fdbserver/workloads/NetphysCompute.toml
+        ./fdbserver/workloads/NetphysFlowTxn.h
         ./fdbserver/workloads/NetphysServer.cpp
         ./fdbserver/workloads/NetphysServer.toml
         ./fdbserver/workloads/RelEngine.cpp
@@ -343,6 +346,62 @@
         src = ./packaging/fdbserver-lib/probe;
         nativeBuildInputs = [ pkgs.cmake pkgs.ninja ];
         buildInputs = [ self.packages.${system}.fdbserver-lib ];
+      };
+
+      # stage 1a: netphysd on FoundationDB's own runtime, built apart from the fork against the cached exports,
+      # with no recompile of FoundationDB. No export carries the netphys layer headers or the shared Flow
+      # adapter (.#fdbserver-lib subtracts the hidama paths), so they come from the source tree through
+      # NETPHYS_INCLUDE_ROOT.
+      netphysFlowHeaders = pkgs.lib.fileset.toSource {
+        root = ./.;
+        fileset = pkgs.lib.fileset.unions [
+          ./fdbserver/netphys
+          ./fdbserver/workloads/NetphysFlowTxn.h
+        ];
+      };
+
+      netphysFlowFz = pkgs.lib.fileset.toSource {
+        root = ./contrib/fz;
+        fileset = ./contrib/fz;
+      };
+
+      # .#netphysd-flow — the NativeAPI and Net2 programs of the port, built against .#fdb-runtime
+      # (find_package(FdbRuntime CONFIG), fdb::client, no fdbserver): netphysd_flow, the server, whose
+      # WebTransport edge (fz and libnetphys) compiles from the tree, and the bug-A twin.
+      netphysFlow = pkgs.stdenv.mkDerivation {
+        pname = "netphysd-flow";
+        version = "8.0.1";
+        src = pkgs.lib.fileset.toSource {
+          root = ./packaging/netphys-flow;
+          fileset = pkgs.lib.fileset.difference ./packaging/netphys-flow ./packaging/netphys-flow/sim;
+        };
+        nativeBuildInputs = [ pkgs.cmake pkgs.ninja ];
+        buildInputs = [ self.packages.${system}.fdb-runtime ];
+        cmakeFlags = [
+          "-DNETPHYS_INCLUDE_ROOT=${netphysFlowHeaders}"
+          "-DNETPHYS_FZ_ROOT=${netphysFlowFz}"
+        ];
+      };
+
+      # .#netphysd-flow-asan — the same programs against .#fdb-runtime-asan, so they run under AddressSanitizer.
+      netphysFlowAsan = netphysFlow.overrideAttrs (old: {
+        pname = "netphysd-flow-asan";
+        buildInputs = [ self.packages.${system}.fdb-runtime-asan ];
+      });
+
+      # .#netphysd-flow-sim — the owner loop's simulation twin: an fdbserver simulation program with a workload
+      # of its own, built against .#fdbserver-lib (find_package(FdbServer CONFIG), fdb::server).
+      netphysFlowSim = pkgs.stdenv.mkDerivation {
+        pname = "netphysd-flow-sim";
+        version = "8.0.1";
+        src = pkgs.lib.fileset.toSource {
+          root = ./packaging/netphys-flow;
+          fileset = ./packaging/netphys-flow/sim;
+        };
+        cmakeDir = "../sim";
+        nativeBuildInputs = [ pkgs.cmake pkgs.ninja ];
+        buildInputs = [ self.packages.${system}.fdbserver-lib ];
+        cmakeFlags = [ "-DNETPHYS_INCLUDE_ROOT=${netphysFlowHeaders}" ];
       };
 
       # ================================================================================================
@@ -809,6 +868,9 @@ EOF
         store-tuple-fdbclient-match = storeTupleFdbclientMatch;
         fdbserver-lib = fdbServerLib;
         fdbserver-lib-probe = fdbServerLibProbe;
+        netphysd-flow = netphysFlow;
+        netphysd-flow-asan = netphysFlowAsan;
+        netphysd-flow-sim = netphysFlowSim;
         # Plan I layer outputs (sketch; see the derivations in the let block).
         mujoco-guest = mujocoGuestDrv;
         libnetphys = libnetphysDrv;
