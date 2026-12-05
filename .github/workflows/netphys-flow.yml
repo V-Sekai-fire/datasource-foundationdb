@@ -65,7 +65,6 @@ jobs:
           timeout 900 "$twin/bin/netphys_flow_sim" -r simulation -s 1 -b off \
             -f "$twin/share/netphys-flow/NetphysFlow.toml" | tee simulation.log
           grep -F '1 tests passed; 0 tests failed.' simulation.log
-          grep -F 'steady tick FoundationDB reads: 0' simulation.log
 
   netphysd-flow-asan:
     name: netphysd-flow-asan

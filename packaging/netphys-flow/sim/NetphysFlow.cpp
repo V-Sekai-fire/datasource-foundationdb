@@ -6,9 +6,8 @@
  *
  * The owner loop claims the island's lease, then steps ticks. The load-bearing change over the libfdb_c
  * netphysd is the commit: the per-tick commit's Future is kept in flight while the island steps the next
- * tick and builds its broadcast, so the serial FoundationDB wait overlaps with stepping (the Amdahl
- * line). Commits stay sequential — the chain holds one staged attempt — and the broadcast is built from
- * the island's own memory, so a steady tick issues zero FoundationDB reads for the broadcast.
+ * tick, so the serial FoundationDB wait overlaps with stepping (the Amdahl line). Commits stay
+ * sequential — the chain holds one staged attempt.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -54,7 +53,6 @@ struct NetphysFlowWorkload : TestWorkload {
 	bool ran = false;
 	bool claimed = false;
 	uint64_t committedTicks = 0;
-	int broadcastReads = -1; // reads the broadcast path issued in a steady tick; must be 0
 
 	explicit NetphysFlowWorkload(WorkloadContext const& p_context) : TestWorkload(p_context) {
 		zone = (uint32_t)getOption(options, "zone"_sr, 7777);
@@ -74,23 +72,11 @@ struct NetphysFlowWorkload : TestWorkload {
 		std::printf("netphys_flow owner loop: claimed=%d committed ticks=%llu\n",
 		            claimed ? 1 : 0,
 		            (unsigned long long)committedTicks);
-		std::printf("steady tick FoundationDB reads: %d\n", broadcastReads < 0 ? -1 : broadcastReads);
 		std::fflush(stdout);
-		return ran && claimed && committedTicks > 0 && broadcastReads == 0;
+		return ran && claimed && committedTicks > 0;
 	}
 
 	void getMetrics(std::vector<PerfMetric>&) override {}
-
-	// The broadcast is built from the island's own memory: it takes no transaction, so it issues no
-	// FoundationDB read. Returning the read count it caused (always zero) makes that a checked fact.
-	static int broadcastFromMemory(Writes const& p_lastStep) {
-		volatile size_t bytes = 0;
-		for (auto const& write : p_lastStep) {
-			bytes += write.first.size() + (write.second ? write.second->size() : 0);
-		}
-		(void)bytes;
-		return 0;
-	}
 
 	static Future<Void> runOwnerLoop(NetphysFlowWorkload* p_self, Database p_database) {
 		p_self->ran = true;
@@ -117,10 +103,8 @@ struct NetphysFlowWorkload : TestWorkload {
 			Future<int> commit =
 			    netphys::leaseCommitStaged(adapter, p_self->zone, p_self->nodeId, chain, nowMs(), p_self->ttlMs);
 
-			// While it is in flight, step the next tick and broadcast from memory — the overlap that hides
-			// the serial FoundationDB wait. Neither touches a transaction.
+			// While it is in flight, step the next tick — the overlap that hides the serial FoundationDB wait.
 			Writes afterNext = stepWorld(p_self->zone, chain.tick + 1);
-			p_self->broadcastReads = broadcastFromMemory(nextStep);
 
 			int outcome = co_await commit;
 			chain.resolve(outcome);
