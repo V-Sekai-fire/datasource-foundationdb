@@ -54,6 +54,7 @@ enum TxnErrorCode : int {
 	TXN_FUTURE_VERSION = 1009, // transient: read version not yet durable -> onError
 	TXN_NOT_COMMITTED = 1020, // THE OBSERVED CONFLICT -- terminal, never routed through onError
 	TXN_COMMIT_UNKNOWN_RESULT = 1021, // maybe-committed: transient for an idempotent retry via onError
+	TXN_TIMED_OUT = 1031, // the transaction timeout fired; a commit it cut off may still land later
 	TXN_OPERATION_CANCELLED = 1101, // == Flow actor_cancelled: always rethrown, never swallowed
 };
 
