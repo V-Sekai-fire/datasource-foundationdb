@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # run_local.sh — bring up netphysd against a fresh LOCAL single-node FoundationDB 8.0 cluster running
-# the REAL MuJoCo cube world, the way the Fly deploy will (immutable binary; certs + config injected at
+# the REAL MuJoCo cube world, the way a hosted deploy will (immutable binary; certs + config injected at
 # runtime; the CA signing seed sourced from OpenBao; the content-addressed guest ELF loaded from FDB).
 #
 # This is the Plan I Stage 5/6 local bring-up. Env (all overridable):
@@ -35,7 +35,7 @@ sleep 3
 sleep 2
 
 # 2. CA signing seed: from OpenBao (audited, least-privilege agent prefix) -> injected into the cert dir
-#    as a mounted secret. netphysd NEVER talks to Bao; the platform injects (as Fly secrets/volume would).
+#    as a mounted secret. netphysd NEVER talks to Bao; the platform injects it (as a host's secrets or volume would).
 if [ "$BAO" = "1" ]; then
   CC=/mnt/c/Users/ernest.lee/.bao-creds/windows-c793aa
   export BAO_ADDR=https://127.0.0.1:8200 BAO_SKIP_VERIFY=1 BAO_CLIENT_CERT=$CC/cert-fullchain.pem BAO_CLIENT_KEY=$CC/client-key.pem

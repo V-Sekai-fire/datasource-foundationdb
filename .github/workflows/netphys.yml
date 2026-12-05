@@ -122,6 +122,11 @@ jobs:
           python3 .github/scripts/check_netphys_key_inventory.py --self-test
           python3 .github/scripts/check_netphys_key_inventory.py
 
+      - name: netphys sources name no hosting vendor
+        run: |
+          python3 .github/scripts/check_netphys_vendor_names.py --self-test
+          python3 .github/scripts/check_netphys_vendor_names.py
+
       - name: Install Nix
         uses: cachix/install-nix-action@526118121621777ccd86f79b04685a9319637641 # v31
         with:

@@ -170,9 +170,9 @@ void throwIfError(fdb_error_t p_error) {
 // and getrandom; a seeded/injected driver (the gate) overrides the same two hooks.
 class PosixUdpDriver final : public netphys::IIoDriver {
 public:
-	// p_bindIp is the host-order IPv4 to bind (0 == INADDR_ANY). On Fly, netphysd must bind the
-	// fly-global-services address so inbound UDP is received there AND replies egress with that source --
-	// Fly's UDP proxy drops replies from any other source. Default 0 keeps run_local.sh unchanged.
+	// p_bindIp is the host-order IPv4 to bind (0 == INADDR_ANY). Behind a UDP proxy that drops replies from
+	// any source but its own service address, netphysd must bind that address, so inbound UDP is received
+	// there AND replies egress with that source. Default 0 keeps run_local.sh unchanged.
 	explicit PosixUdpDriver(uint16_t p_port, uint32_t p_bindIp = 0) { open(p_port, p_bindIp); }
 	~PosixUdpDriver() override {
 		if (socketFd >= 0) {
@@ -259,7 +259,7 @@ private:
 		struct sockaddr_in address;
 		std::memset(&address, 0, sizeof address);
 		address.sin_family = AF_INET;
-		address.sin_addr.s_addr = htonl(p_bindIp); // 0 == INADDR_ANY; a specific IP for Fly's UDP proxy
+		address.sin_addr.s_addr = htonl(p_bindIp); // 0 == INADDR_ANY; a specific IP for a host's UDP proxy
 		address.sin_port = htons(p_port);
 		if (bind(socketFd, (struct sockaddr*)&address, sizeof address) < 0) {
 			close(socketFd);
@@ -811,7 +811,7 @@ int main(int argc, char** argv) {
 	// NODE_COUNT <= 1 every candidate passes the filter, so a single-node deploy is unchanged.
 	const uint32_t nodeIndex = (uint32_t)strtoul(envOr("NETPHYSD_NODE_INDEX", "0").c_str(), nullptr, 10);
 	const uint32_t nodeCount = (uint32_t)strtoul(envOr("NETPHYSD_NODE_COUNT", "1").c_str(), nullptr, 10);
-	// The reachable host a redirected client dials this node at (Fly: the public app host). The endpoint
+	// The reachable host a redirected client dials this node at (a hosted deploy's public host). The endpoint
 	// published to the routing directory is "host:port:hashPort"; locally the default loopback is right.
 	const std::string advertiseHost = envOr("NETPHYSD_ADVERTISE_HOST", "127.0.0.1");
 	std::string guestSha = envOr("NETPHYSD_GUEST_SHA", "");
@@ -893,17 +893,16 @@ int main(int argc, char** argv) {
 	             (unsigned)hashPort);
 
 	// 3. the prod seam-B driver: a bound UDP socket + the monotonic clock + getrandom entropy. NETPHYSD_BIND
-	//    (dotted IPv4) binds a specific local address -- on Fly the entrypoint sets it to the
-	//    fly-global-services IP so inbound UDP arrives there and replies egress with that source (Fly's UDP
-	//    proxy drops replies from any other source). Empty / unset == INADDR_ANY, so run_local.sh is
-	//    unchanged.
+	//    (dotted IPv4) binds a specific local address. A deploy whose UDP proxy drops replies from any other
+	//    source sets it to the proxy's service address, so inbound UDP arrives there and replies egress with
+	//    that source. Empty / unset == INADDR_ANY, so run_local.sh is unchanged.
 	std::string bindAddr = envOr("NETPHYSD_BIND", "");
 	uint32_t bindIp = 0;
 	if (!bindAddr.empty()) {
 		struct in_addr parsed;
 		if (inet_aton(bindAddr.c_str(), &parsed) != 0) {
 			bindIp = ntohl(parsed.s_addr);
-			std::fprintf(stderr, "netphysd: binding UDP to %s (Fly fly-global-services path)\n", bindAddr.c_str());
+			std::fprintf(stderr, "netphysd: binding UDP to %s (NETPHYSD_BIND)\n", bindAddr.c_str());
 		} else {
 			std::fprintf(
 			    stderr, "netphysd: NETPHYSD_BIND=%s is not a valid IPv4; using INADDR_ANY\n", bindAddr.c_str());
@@ -1689,7 +1688,7 @@ int main(int argc, char** argv) {
 				std::fprintf(stderr, "netphysd: leaf rotation failed (keeping current)\n");
 			}
 		}
-		// discovery endpoint: answer any pending GET with the CURRENT server-leaf hash. Behind Fly's HTTPS
+		// discovery endpoint: answer any pending GET with the CURRENT server-leaf hash. Behind a hosted HTTPS
 		// edge (an HTTP/2 -> HTTP/1 bridge) the responder must be well-behaved: the connection is accepted
 		// on the SYN, often BEFORE the GET bytes land, so we wait briefly for the request, write the WHOLE
 		// response, then shutdown(WR) + drain the peer's close before close() -- otherwise close() on a
