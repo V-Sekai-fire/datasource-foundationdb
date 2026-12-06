@@ -484,6 +484,7 @@
         "predict_differential"
         "store_tuple_differential"
         "store_catalog_differential"
+        "flowrv_differential"
       ];
       netphysToolsDrv = fdbTree.overrideAttrs (old: {
         pname = "foundationdb-vsekai-netphys-tools";
