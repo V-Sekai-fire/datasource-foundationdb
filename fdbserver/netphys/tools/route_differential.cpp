@@ -123,11 +123,15 @@ static void routingPath() {
 	// authority); it never claims one it is not placed to hold -- "no node serves an island it lacks".
 	{
 		MemTxn txn{ &store, {} };
-		netphys::nodeEndpointPublish(txn, NODE0, ByteView("127.0.0.1:7443:7444")).get();
+		netphys::nodeEndpointPublish(
+		    txn, NODE0, ByteView("127.0.0.1:7443:7444:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+		    .get();
 	}
 	{
 		MemTxn txn{ &store, {} };
-		netphys::nodeEndpointPublish(txn, NODE1, ByteView("127.0.0.1:7543:7544")).get();
+		netphys::nodeEndpointPublish(
+		    txn, NODE1, ByteView("127.0.0.1:7543:7544:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"))
+		    .get();
 	}
 	for (uint32_t zone : owned0) {
 		MemTxn txn{ &store, {} };
@@ -145,7 +149,8 @@ static void routingPath() {
 	expect("island A has an owner in the lease directory", leaseA.has_value() && leaseA->owner == NODE0);
 	MemTxn etx{ &store, {} };
 	std::optional<ByteString> endpointA = netphys::nodeEndpointRead(etx, leaseA ? leaseA->owner : 0).get();
-	expect("discovery resolves A's owner endpoint", endpointA.has_value() && *endpointA == "127.0.0.1:7443:7444");
+	expect("discovery resolves A's owner endpoint and pin",
+	       endpointA.has_value() && *endpointA == "127.0.0.1:7443:7444:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
 
 	// A client that lands on node1 and asks for island A: node1 does NOT hold A, reads the lease, sees a
 	// DIFFERENT owner, and so REDIRECTS. This is the direct-or-forward decision in one lease read.
