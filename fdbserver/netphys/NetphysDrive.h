@@ -37,7 +37,12 @@ inline bool openLoopState(LoopState& r_loop) {
 	registration.events = EPOLLIN;
 	registration.data.fd = r_loop.completionEventFd;
 	epoll_ctl(r_loop.loopEpollFd, EPOLL_CTL_ADD, r_loop.completionEventFd, &registration);
-	r_loop.driveEpollFd = r_loop.loopEpollFd;
+	// A drive waits on the eventfd alone. The UDP socket is level-triggered and a drive leaves it unread,
+	// so a drive that waited on the loop's set would spin on a queued datagram until its commit landed.
+	r_loop.driveEpollFd = epoll_create1(0);
+	if (r_loop.driveEpollFd < 0)
+		return false;
+	epoll_ctl(r_loop.driveEpollFd, EPOLL_CTL_ADD, r_loop.completionEventFd, &registration);
 	return true;
 }
 
