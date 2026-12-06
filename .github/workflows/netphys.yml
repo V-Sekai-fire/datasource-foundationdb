@@ -239,6 +239,11 @@ jobs:
         timeout-minutes: 10
         run: result-tools/bin/resident_proof resident-guest/mjc_world_guest.elf spin
 
+      - name: resident_proof holdinsolver (a knock on a held cube decays over ticks; the cube follows the hand)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: result-tools/bin/resident_proof resident-guest/mjc_world_guest.elf holdinsolver
+
       # Last, and run even when a step above failed, so one run reports the feed's gate and the resident ones.
       - name: space_feed_proof
         if: ${{ !cancelled() }}
