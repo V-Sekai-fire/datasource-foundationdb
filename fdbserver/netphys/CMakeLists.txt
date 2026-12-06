@@ -155,6 +155,15 @@ add_executable(store_catalog_differential tools/store_catalog_differential.cpp)
 target_include_directories(store_catalog_differential PRIVATE ${CMAKE_SOURCE_DIR})
 set_target_properties(store_catalog_differential PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
+# ---- drive_spin_proof: a drive sleeps while its transaction is in flight, datagrams queued (a test driver) ----
+# Opens netphysd's loop (NetphysDrive.h), queues a datagram on its UDP socket and counts the drive's wakeups
+# against a budget, with a planted control that waits on the main loop's set. Header-only; needs threads.
+find_package(Threads REQUIRED)
+add_executable(drive_spin_proof tools/drive_spin_proof.cpp)
+target_include_directories(drive_spin_proof PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(drive_spin_proof PRIVATE Threads::Threads)
+set_target_properties(drive_spin_proof PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
 # ---- space_feed_proof: netphysd's session table over real fz engines (a test driver, NOT deployed) ----
 # An in-memory network and a virtual clock: no FDB, no sockets. Links libnetphys. Built explicitly.
 add_executable(space_feed_proof tools/space_feed_proof.cpp)
