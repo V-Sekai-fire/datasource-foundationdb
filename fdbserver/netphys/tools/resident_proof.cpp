@@ -996,8 +996,11 @@ constexpr int64_t POSITION_EPSILON_UM = 1000;
 constexpr int64_t ROTATION_EPSILON_CODES = 52; // 0.29 degrees, about 0.9 mm at a corner of the cube
 constexpr int64_t KEYFRAME_TICKS = 16; // 250 ms
 constexpr double TRACKER_TOLERANCE_UM = 1;
-constexpr double FOLLOW_TOLERANCE_UM = 2; // the hand's position is truncated to whole micrometres
-constexpr double TURN_TOLERANCE_DEGREES = 0.01; // a held cube turns to the hand's orientation in one tick
+// The weld that holds a cube sags under its weight (about 0.5 mm) and its lead misses a turning hand a little.
+constexpr double FOLLOW_TOLERANCE_UM = 1000;
+constexpr double TURN_TOLERANCE_DEGREES = 0.5;
+// A thinned hand's velocity runs off by up to epsilon a tick, and the weld's target leads by that velocity.
+constexpr double THINNED_BOUND_UM = (POSITION_EPSILON_UM + TRACKER_TOLERANCE_UM) * (1 + NETPHYS_HOLD_LEAD_TICKS);
 constexpr double TICK_SECONDS = 1.0 / (double)netphys::TICK_HZ;
 
 // The hand's phases, in ticks after the grab; the release is the last tick of the toss.
@@ -1296,14 +1299,13 @@ struct Follow {
 	double worstDegrees = 0;
 };
 
-// How far the held cube is from the hand one tick after the guest was handed it, less gravity's g dt^2.
+// How far the held cube is from the hand one tick after the guest was handed it.
 Follow follow(Run const& p_run) {
 	HandPath path;
 	netphys::CubePose cube = broadcast_frames::cubePose(p_run.record[GRAB_TICK].cubes[GID - 1]);
 	NetphysMotionSample grab = netphys::motionSample(cube, cube);
 	std::copy(cube.pos, cube.pos + 3, path.start);
 	std::copy(grab.rotationCodes, grab.rotationCodes + 3, path.startRotationCodes);
-	double sagMetres = broadcast_frames::GRAVITY * TICK_SECONDS * TICK_SECONDS;
 	Follow result;
 	for (uint32_t tick = GRAB_TICK + CLEAR_OF_FLOOR_TICKS; tick < RELEASE_TICK && tick + 1 < p_run.record.size();
 	     tick++) {
@@ -1312,7 +1314,6 @@ Follow follow(Run const& p_run) {
 		for (int axis = 0; axis < 3; axis++) {
 			handMetres[axis] = (double)hand.positionMicrometres[axis] / 1e6;
 		}
-		handMetres[broadcast_frames::UP_AXIS] -= sagMetres;
 		netphys_rotation_codes_to_quaternion(hand.rotationCodes, handQuaternion);
 		Pose const& held = p_run.record[tick + 1].cubes[GID - 1];
 		result.worstUm = std::max(result.worstUm, dist3(held.pos, handMetres) * 1e6);
@@ -1354,7 +1355,7 @@ int run(std::vector<uint8_t> const& p_elf) {
 	}
 	PathGap thinnedGap = gap(everyTick, thinned);
 	PathGap plantedGap = gap(everyTick, planted);
-	double boundUm = POSITION_EPSILON_UM + TRACKER_TOLERANCE_UM;
+	double boundUm = THINNED_BOUND_UM;
 	double boundDegrees = rotationEpsilonDegrees();
 	bool together =
 	    thinnedGap.holdUm <= boundUm && thinnedGap.flightUm <= boundUm && thinnedGap.holdDegrees <= boundDegrees;
@@ -1378,9 +1379,8 @@ int run(std::vector<uint8_t> const& p_elf) {
 	       thinned.pushTicks.size(),
 	       (HOLD_TICKS + 1) * TICK_SECONDS);
 	printf("  the server's hand off the true hand between pushes: at most %.0f um\n", thinned.worstMissBetweenPushesUm);
-	printf("  a tick after the hand, less g dt^2 (%.0f um): pushed every tick %.1f um and %.4f deg off -> %s; held "
+	printf("  a tick after the hand: pushed every tick %.1f um and %.4f deg off -> %s; held "
 	       "by a HOLD op every tick %.1f um and %.4f deg off -> %s (tolerance %.0f um, %.2f deg)\n",
-	       broadcast_frames::GRAVITY * TICK_SECONDS * TICK_SECONDS * 1e6,
 	       samplesFollow.worstUm,
 	       samplesFollow.worstDegrees,
 	       follows(samplesFollow) ? "follows" : "LOST",
@@ -1619,7 +1619,7 @@ int run(std::vector<uint8_t> const& p_elf) {
 		}
 	}
 	hold_samples::PathGap thinnedGap = gap(everyTick, owner);
-	double boundUm = hold_samples::POSITION_EPSILON_UM + hold_samples::TRACKER_TOLERANCE_UM;
+	double boundUm = hold_samples::THINNED_BOUND_UM;
 	double boundDegrees = hold_samples::rotationEpsilonDegrees();
 	bool together =
 	    thinnedGap.holdUm <= boundUm && thinnedGap.flightUm <= boundUm && thinnedGap.holdDegrees <= boundDegrees;
@@ -1937,8 +1937,8 @@ constexpr double CARRY_SPEEDS[2] = { 2.0, 4.7 };
 constexpr double KNOCKED_DEGREES = 2; // the knock scenario must tip the cube at least this far off the hand
 constexpr double TAKEN_BACK_SHARE = 0.5; // of the angle off the hand, at most, in one tick
 constexpr double TAKEN_BACK_FROM_DEGREES = 0.5; // below this a tick may take back all of it
-constexpr double LAG_BOUND_UM = 1000;
-constexpr double LAG_BOUND_DEGREES = 0.5;
+constexpr double LAG_BOUND_UM = hold_samples::FOLLOW_TOLERANCE_UM;
+constexpr double LAG_BOUND_DEGREES = hold_samples::TURN_TOLERANCE_DEGREES;
 constexpr double RELEASE_VELOCITY_SHARE = 0.02;
 
 struct Path {

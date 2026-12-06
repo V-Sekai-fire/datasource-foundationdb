@@ -117,8 +117,16 @@ static i64 netphys_tick(const void* out, u64 outLen, void* in, u64 inCap) {
 #define ANG_SLEEP 0.08 // rad/s
 #define SLEEP_STEPS 50 // consecutive low-velocity steps before a cube sleeps
 #define WAKE_MARGIN 0.06 // m    : AABB inflation for the wake/island graph (sized > fast-cube travel/dt)
-#define HOLD_MAX_SPEED 6.0 // m/s : velocity-limited hand tracking cap (keeps held-cube contacts stable)
-#define HOLD_MAX_OMEGA 12.0 // rad/s
+#define HOLD_MAX_SPEED 6.0 // m/s : the hand's target stays within this speed of the cube (contacts stay stable)
+#define HOLD_MAX_OMEGA 12.0 // rad/s : the same for the turn the target leads by
+// The hold is a weld from a mocap hand to the cube, solved with the contacts. Its time constant is two ticks,
+// the stiffest MuJoCo keeps stable at this step, critically damped.
+#define HOLD_TIME_CONSTANT (2 * TICK_DT)
+#define HOLD_DAMPING_RATIO 1.0
+// MuJoCo takes a mocap body as at rest, so the weld's damping pulls a held cube toward rest and it trails a
+// moving hand by velocity * 2 * time constant * damping ratio^2, less the tick the step integrates: three ticks.
+// The hand's target leads by that much.
+#define HOLD_LEAD_SECONDS (NETPHYS_HOLD_LEAD_TICKS * TICK_DT)
 
 // ---- little helpers (no libc beyond memcpy/memset; no printf in the hot loop) -----------------------
 static void putU32(unsigned char* p, u32 v) {
@@ -187,6 +195,17 @@ static int fmtStr(char* b, int pos, const char* s) {
 		b[pos++] = *s++;
 	return pos;
 }
+static int fmtInt(char* b, int pos, int v) {
+	char tmp[12];
+	int t = 0;
+	do {
+		tmp[t++] = (char)('0' + v % 10);
+		v /= 10;
+	} while (v > 0);
+	while (t > 0)
+		b[pos++] = tmp[--t];
+	return pos;
+}
 
 static int buildMjcf(char* b, int ncube, int layout) {
 	int p = 0;
@@ -194,6 +213,7 @@ static int buildMjcf(char* b, int ncube, int layout) {
 	           p,
 	           "<mujoco model='cubeworld'>"
 	           "<option gravity='0 0 -9.81' timestep='0.015625' integrator='Euler'/>"
+	           "<default><equality active='false'/></default>"
 	           "<worldbody>"
 	           "<geom name='floor' type='plane' size='20 20 0.1' condim='3'/>");
 	for (int i = 0; i < ncube; i++) {
@@ -236,7 +256,9 @@ static int buildMjcf(char* b, int ncube, int layout) {
 			y = (gy - 2) * 0.35 + 0.175;
 			z = 0.25;
 		}
-		p = fmtStr(b, p, "<body pos='");
+		p = fmtStr(b, p, "<body name='c");
+		p = fmtInt(b, p, i);
+		p = fmtStr(b, p, "' pos='");
 		p = fmtF(b, p, x);
 		b[p++] = ' ';
 		p = fmtF(b, p, y);
@@ -244,13 +266,27 @@ static int buildMjcf(char* b, int ncube, int layout) {
 		p = fmtF(b, p, z);
 		p = fmtStr(b, p, "'><freejoint/><geom type='box' size='0.1 0.1 0.1' density='500' condim='3'/></body>");
 	}
-	p = fmtStr(b, p, "</worldbody></mujoco>");
+	// One mocap hand per cube, after every cube, so cube i stays body i + 1; and the weld that holds it.
+	for (int i = 0; i < ncube; i++) {
+		p = fmtStr(b, p, "<body name='h");
+		p = fmtInt(b, p, i);
+		p = fmtStr(b, p, "' mocap='true'/>");
+	}
+	p = fmtStr(b, p, "</worldbody><equality>");
+	for (int i = 0; i < ncube; i++) {
+		p = fmtStr(b, p, "<weld body1='h");
+		p = fmtInt(b, p, i);
+		p = fmtStr(b, p, "' body2='c");
+		p = fmtInt(b, p, i);
+		p = fmtStr(b, p, "' relpose='0 0 0 1 0 0 0'/>");
+	}
+	p = fmtStr(b, p, "</equality></mujoco>");
 	b[p] = '\0';
 	return p;
 }
 
 // ---- resident world state ---------------------------------------------------------------------------
-static char g_xml[1 << 16];
+static char g_xml[1 << 18];
 static mjModel* g_m = NULL;
 static mjData* g_d = NULL;
 static int g_ncube = 0;
@@ -262,6 +298,8 @@ static double g_pinQpos[NCUBE_MAX * 7];
 static int g_held[NCUBE_MAX]; // 1 == under hand tracking this tick
 static double g_handPos[NCUBE_MAX * 3];
 static double g_handQuat[NCUBE_MAX * 4];
+static double g_handVel[NCUBE_MAX * 3]; // MuJoCo frame, m/s
+static double g_handTurn[NCUBE_MAX * 3]; // the hand's turn over the last tick, a rotation vector in its own frame
 static int g_tracked[NCUBE_MAX]; // 1 == held by a hand track (persists across ticks, unlike g_held)
 static NetphysHandTrack g_handTrack[NCUBE_MAX];
 // union-find over cubes (canonical: representative = min index)
@@ -306,6 +344,10 @@ static void loadWorld(int ncube, int layout) {
 		sys_write(err, strlen(err));
 		sys_write("\n", 1);
 		sys_exit(1);
+	}
+	for (int i = 0; i < g_m->neq; i++) {
+		g_m->eq_solref[(size_t)i * mjNREF] = HOLD_TIME_CONSTANT;
+		g_m->eq_solref[(size_t)i * mjNREF + 1] = HOLD_DAMPING_RATIO;
 	}
 	g_d = mj_makeData(g_m);
 	g_ncube = ncube;
@@ -472,56 +514,34 @@ static int sleepIslandPass(const unsigned char* inOps, int nops) {
 	return awake;
 }
 
-// Velocity-limited hand tracking for a held cube: drive qvel toward (target - current)/dt, clamped. This
-// is the stable coupling (NOT a teleport): if the held cube is pushed into another cube, mj_step resolves
-// the contact smoothly instead of exploding, which is the classic MuJoCo held-body pitfall.
+// A held cube's hand this tick: the weld from its mocap hand is active, and the hand's target leads the hand
+// along its velocity and turn by HOLD_LEAD_SECONDS. The weld is solved with the contacts in mj_step, so a held cube
+// that strikes another gives way and comes back over the weld's time constant, never in one tick. The target
+// stays within HOLD_MAX_SPEED of the cube, so a far or sudden hand never pulls the cube through a contact.
 static void applyHold(int i) {
 	double* pos = qp(i);
-	double* vel = qv(i);
 	double* target = g_handPos + (size_t)i * 3;
-	double dlin[3] = { (target[0] - pos[0]) / TICK_DT, (target[1] - pos[1]) / TICK_DT, (target[2] - pos[2]) / TICK_DT };
-	double sp = norm3(dlin);
-	if (sp > HOLD_MAX_SPEED) {
-		double s = HOLD_MAX_SPEED / sp;
-		dlin[0] *= s;
-		dlin[1] *= s;
-		dlin[2] *= s;
-	}
-	vel[0] = dlin[0];
-	vel[1] = dlin[1];
-	vel[2] = dlin[2];
-	if (!finite3(dlin)) {
-		vel[0] = vel[1] = vel[2] = 0.0;
-	}
-	// orientation: angular velocity from the quaternion error (quat2Vel), clamped. A free joint's angular
-	// velocity is in the body frame, so the error is q^-1 (x) qt, the turn that takes q to qt in q's own
-	// frame. Both the current and target quats are unit (the target was normalised on ingest; MuJoCo keeps
-	// qpos unit), so dq is unit and quat2Vel is well-defined -- but guard the result regardless so a bad
-	// quat can never reach mj_step.
-	double* q = pos + 3;
-	double* qt = g_handQuat + (size_t)i * 4;
-	double neg[4] = { q[0], -q[1], -q[2], -q[3] }, dq[4], w[3];
-	mju_mulQuat(dq, neg, qt);
-	normalizeQuat(dq);
-	mju_quat2Vel(w, dq, TICK_DT);
-	double om = norm3(w);
-	if (!finite3(w)) {
-		w[0] = w[1] = w[2] = 0.0;
-	} else if (om > HOLD_MAX_OMEGA) {
-		double s = HOLD_MAX_OMEGA / om;
-		w[0] *= s;
-		w[1] *= s;
-		w[2] *= s;
-	}
-	vel[3] = w[0];
-	vel[4] = w[1];
-	vel[5] = w[2];
+	double* velocity = g_handVel + (size_t)i * 3;
+	double offset[3];
+	for (int c = 0; c < 3; c++)
+		offset[c] = target[c] + velocity[c] * HOLD_LEAD_SECONDS - pos[c];
+	double reach = norm3(offset), maxReach = HOLD_MAX_SPEED * (HOLD_LEAD_SECONDS + TICK_DT);
+	double scale = reach > maxReach ? maxReach / reach : 1.0;
+	int mocap = g_m->body_mocapid[g_ncube + 1 + i];
+	for (int c = 0; c < 3; c++)
+		g_d->mocap_pos[(size_t)mocap * 3 + c] = pos[c] + offset[c] * scale;
+	double* quat = g_d->mocap_quat + (size_t)mocap * 4;
+	memcpy(quat, g_handQuat + (size_t)i * 4, 4 * sizeof(double));
+	mju_quatIntegrate(quat, g_handTurn + (size_t)i * 3, HOLD_LEAD_SECONDS / TICK_DT);
+	g_d->eq_active[i] = 1;
 }
 
 // Hold cube i at a GODOT-frame hand pose this tick. Convert to MuJoCo (M^T) before touching mjData, and
 // harden every converted value -- a degenerate pose from the wire must never reach mj_step.
-static void setHandTarget(int i, const double* posGodot, const double* quatGodot) {
-	double handPos[3], handQuat[4];
+// p_velocityGodot is NULL for a stream that carries none: the velocity is then the step from the last tick's hand.
+// The turn always comes from the last tick's hand, as no stream carries one. Both are zero on the grab's tick.
+static void setHandTarget(int i, const double* posGodot, const double* quatGodot, const double* velocityGodot) {
+	double handPos[3], handQuat[4], handVel[3] = { 0.0, 0.0, 0.0 }, handTurn[3] = { 0.0, 0.0, 0.0 };
 	vecGodotToMjc(posGodot, handPos);
 	quatGodotToMjc(quatGodot, handQuat);
 	normalizeQuat(handQuat); // zero / non-unit quat -> identity (the usual crash input)
@@ -530,9 +550,25 @@ static void setHandTarget(int i, const double* posGodot, const double* quatGodot
 		return;
 	for (int c = 0; c < 3; c++)
 		handPos[c] = handPos[c] < -50.0 ? -50.0 : (handPos[c] > 50.0 ? 50.0 : handPos[c]);
+	int heldLastTick = g_d->eq_active[i];
+	if (velocityGodot)
+		vecGodotToMjc(velocityGodot, handVel);
+	else if (heldLastTick)
+		for (int c = 0; c < 3; c++)
+			handVel[c] = (handPos[c] - g_handPos[(size_t)i * 3 + c]) / TICK_DT;
+	if (heldLastTick)
+		mju_subQuat(handTurn, handQuat, g_handQuat + (size_t)i * 4);
+	if (!finite3(handVel) || !finite3(handTurn))
+		handVel[0] = handVel[1] = handVel[2] = handTurn[0] = handTurn[1] = handTurn[2] = 0.0;
+	double turn = norm3(handTurn), maxTurn = HOLD_MAX_OMEGA * TICK_DT;
+	if (turn > maxTurn)
+		for (int c = 0; c < 3; c++)
+			handTurn[c] *= maxTurn / turn;
 	g_held[i] = 1;
 	memcpy(g_handPos + (size_t)i * 3, handPos, 3 * sizeof(double));
 	memcpy(g_handQuat + (size_t)i * 4, handQuat, 4 * sizeof(double));
+	memcpy(g_handVel + (size_t)i * 3, handVel, 3 * sizeof(double));
+	memcpy(g_handTurn + (size_t)i * 3, handTurn, 3 * sizeof(double));
 }
 
 // A grab starts cube i's hand track; a push corrects it (a push without a grab starts one first).
@@ -559,11 +595,13 @@ static void applyHoldSample(int i, const unsigned char* payload) {
 static void holdOnTrack(int i) {
 	NetphysMotionSample hand;
 	netphys_hand_track_predict(&g_handTrack[i], &hand);
-	double posGodot[3], quatGodot[4];
-	for (int c = 0; c < 3; c++)
+	double posGodot[3], quatGodot[4], velocityGodot[3];
+	for (int c = 0; c < 3; c++) {
 		posGodot[c] = (double)hand.positionMicrometres[c] / 1e6;
+		velocityGodot[c] = netphys_velocity_um_per_tick_from_code(hand.velocityCodes[c]) / (1e6 * TICK_DT);
+	}
 	netphys_rotation_codes_to_quaternion(hand.rotationCodes, quatGodot);
-	setHandTarget(i, posGodot, quatGodot);
+	setHandTarget(i, posGodot, quatGodot, velocityGodot);
 }
 
 static void applyOps(const unsigned char* in, int nops) {
@@ -588,10 +626,11 @@ static void applyOps(const unsigned char* in, int nops) {
 		// throw velocities are GODOT-frame like hold targets; convert to MuJoCo (M^T) before touching mjData,
 		// and harden every converted value.
 		switch (code) {
-		case OP_HOLD:
+		case OP_HOLD: {
 			g_tracked[i] = 0;
-			setHandTarget(i, pr, pr + 3);
+			setHandTarget(i, pr, pr + 3, NULL); // a pose op carries no velocity
 			break;
+		}
 		case OP_HOLD_SAMPLE:
 			applyHoldSample(i, op + 8);
 			break;
@@ -618,6 +657,8 @@ static void applyOps(const unsigned char* in, int nops) {
 			holdOnTrack(i);
 		if (g_held[i])
 			applyHold(i);
+		else
+			g_d->eq_active[i] = 0; // released, thrown or lapsed: the cube is free
 	}
 }
 
