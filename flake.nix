@@ -181,6 +181,18 @@
         postPatch = old.postPatch + withoutHidamaPostPatch;
       });
 
+      # .#fdbcli: the same build over the hidama-free source, to the `fdbcli` binary that sidecar checks run.
+      fdbcliDrv = fdb.overrideAttrs (old: {
+        pname = "foundationdb-vsekai-fdbcli";
+        ninjaFlags = [ "fdbcli" ];
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out/bin"
+          cp "$(find . -name fdbcli -type f -executable | head -1)" "$out/bin/fdbcli"
+          runHook postInstall
+        '';
+      });
+
       # The simulation server: the same from-scratch 8.0 derivation, but built to the `fdbserver` binary
       # (which compiles the FlowRVStore/RelEngine/HidamaWt/fz workloads) so the BUGGIFY determinism gate
       # can run `fdbserver -r simulation -b on`. ROCKSDB stays off — simulation uses the memory/ssd
@@ -861,6 +873,7 @@ EOF
         foundationdb = fdb;
         libfdb_c = fdb;
         fdbserver = fdbserverDrv;
+        fdbcli = fdbcliDrv;
         fdb-runtime = fdbRuntime;
         fdb-runtime-asan = fdbRuntimeAsan;
         fdb-runtime-probe = fdbRuntimeProbe;

@@ -1,0 +1,80 @@
+name: fdb-sidecar
+
+# Builds .#fdbserver, .#fdbcli and .#libfdb_c, starts a one-process database from them and checks that
+# `fdbcli status minimal` reports it available: the FDB sidecar other repositories run in CI and dev.
+# FlakeHub Cache keeps the three outputs built on main, so a pull request there downloads them instead of
+# compiling. The job writes the build time and the closure sizes to its summary.
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'flake.nix'
+      - 'flake.lock'
+      - '.github/workflows/fdb-sidecar.yml'
+  merge_group:
+  push:
+    branches:
+      - main
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  fdb-sidecar:
+    name: fdb-sidecar
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write # authenticate to FlakeHub Cache via OIDC
+      contents: read
+    timeout-minutes: 240
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+
+      - name: Install Nix
+        uses: DeterminateSystems/determinate-nix-action@d807decd753207f0fad037e6bef17ded35c92b04 # v3.24.5
+
+      - name: Nix store cache (FlakeHub Cache)
+        uses: DeterminateSystems/flakehub-cache-action@208b5513a5ebfdf1a10edbd6024fab3b403b66da # v3.24.5
+        with:
+          diagnostic-endpoint: ""
+
+      - name: Build .#fdbserver, .#fdbcli and .#libfdb_c
+        run: |
+          start=$(date +%s)
+          nix build --print-build-logs '.#fdbserver' '.#fdbcli' '.#libfdb_c' -o result
+          echo "build or download: $(( $(date +%s) - start )) s" >> "$GITHUB_STEP_SUMMARY"
+          nix path-info --closure-size --human-readable ./result ./result-1 ./result-2 >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Start a one-process database
+        run: |
+          data="$RUNNER_TEMP/fdb"
+          mkdir -p "$data/data" "$data/logs"
+          echo "sidecar:sidecar@127.0.0.1:4500" > "$data/fdb.cluster"
+          nohup ./result/bin/fdbserver -p 127.0.0.1:4500 -C "$data/fdb.cluster" \
+            -d "$data/data" -L "$data/logs" > "$data/fdbserver.out" 2>&1 &
+          timeout 120 ./result-1/bin/fdbcli -C "$data/fdb.cluster" --exec 'configure new single memory'
+
+      - name: status minimal reports the database available
+        run: |
+          status=$(timeout 60 ./result-1/bin/fdbcli -C "$RUNNER_TEMP/fdb/fdb.cluster" --exec 'status minimal')
+          echo "$status"
+          [[ "$status" == *"The database is available."* ]]
+
+      - name: Keep the server logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fdb-sidecar-logs
+          path: ${{ runner.temp }}/fdb
