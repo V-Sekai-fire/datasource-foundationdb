@@ -19,6 +19,10 @@
  * keeps the kernel's lag far inside its 128-bit range. */
 #define NETPHYS_HAND_TRACK_HORIZON_TICKS 64
 
+/* The world guest welds a held cube to a target that leads the hand along its velocity by this many ticks, so
+ * the cube runs with the hand; a difference in the hand's velocity moves the cube this many ticks' worth. */
+#define NETPHYS_HOLD_LEAD_TICKS 3
+
 typedef struct NetphysHandTrack { /* NOLINT(modernize-use-using): C99 has no using */
 	int64_t positionMicrometres[3]; /* at the last correction */
 	int16_t velocityCodes[3]; /* at the last correction */

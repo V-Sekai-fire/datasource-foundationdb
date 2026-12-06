@@ -10,7 +10,7 @@
 //
 //   resident_proof <guest.elf> <scenario>
 //   scenarios: collision | toss | grab | scale | wake | determinism | broadcast | holdlease | release | throw |
-//              holdsample | holdfeed | heldframes | spin
+//              holdsample | holdfeed | heldframes | spin | holdinsolver
 #include "fdbserver/netphys/FlowRV.h"
 #include "fdbserver/netphys/IIoDriver.h"
 #include "fdbserver/netphys/NetphysHold.h"
@@ -996,8 +996,11 @@ constexpr int64_t POSITION_EPSILON_UM = 1000;
 constexpr int64_t ROTATION_EPSILON_CODES = 52; // 0.29 degrees, about 0.9 mm at a corner of the cube
 constexpr int64_t KEYFRAME_TICKS = 16; // 250 ms
 constexpr double TRACKER_TOLERANCE_UM = 1;
-constexpr double FOLLOW_TOLERANCE_UM = 2; // the hand's position is truncated to whole micrometres
-constexpr double TURN_TOLERANCE_DEGREES = 0.01; // a held cube turns to the hand's orientation in one tick
+// The weld that holds a cube sags under its weight (about 0.5 mm) and its lead misses a turning hand a little.
+constexpr double FOLLOW_TOLERANCE_UM = 1000;
+constexpr double TURN_TOLERANCE_DEGREES = 0.5;
+// A thinned hand's velocity runs off by up to epsilon a tick, and the weld's target leads by that velocity.
+constexpr double THINNED_BOUND_UM = (POSITION_EPSILON_UM + TRACKER_TOLERANCE_UM) * (1 + NETPHYS_HOLD_LEAD_TICKS);
 constexpr double TICK_SECONDS = 1.0 / (double)netphys::TICK_HZ;
 
 // The hand's phases, in ticks after the grab; the release is the last tick of the toss.
@@ -1296,14 +1299,13 @@ struct Follow {
 	double worstDegrees = 0;
 };
 
-// How far the held cube is from the hand one tick after the guest was handed it, less gravity's g dt^2.
+// How far the held cube is from the hand one tick after the guest was handed it.
 Follow follow(Run const& p_run) {
 	HandPath path;
 	netphys::CubePose cube = broadcast_frames::cubePose(p_run.record[GRAB_TICK].cubes[GID - 1]);
 	NetphysMotionSample grab = netphys::motionSample(cube, cube);
 	std::copy(cube.pos, cube.pos + 3, path.start);
 	std::copy(grab.rotationCodes, grab.rotationCodes + 3, path.startRotationCodes);
-	double sagMetres = broadcast_frames::GRAVITY * TICK_SECONDS * TICK_SECONDS;
 	Follow result;
 	for (uint32_t tick = GRAB_TICK + CLEAR_OF_FLOOR_TICKS; tick < RELEASE_TICK && tick + 1 < p_run.record.size();
 	     tick++) {
@@ -1312,7 +1314,6 @@ Follow follow(Run const& p_run) {
 		for (int axis = 0; axis < 3; axis++) {
 			handMetres[axis] = (double)hand.positionMicrometres[axis] / 1e6;
 		}
-		handMetres[broadcast_frames::UP_AXIS] -= sagMetres;
 		netphys_rotation_codes_to_quaternion(hand.rotationCodes, handQuaternion);
 		Pose const& held = p_run.record[tick + 1].cubes[GID - 1];
 		result.worstUm = std::max(result.worstUm, dist3(held.pos, handMetres) * 1e6);
@@ -1354,7 +1355,7 @@ int run(std::vector<uint8_t> const& p_elf) {
 	}
 	PathGap thinnedGap = gap(everyTick, thinned);
 	PathGap plantedGap = gap(everyTick, planted);
-	double boundUm = POSITION_EPSILON_UM + TRACKER_TOLERANCE_UM;
+	double boundUm = THINNED_BOUND_UM;
 	double boundDegrees = rotationEpsilonDegrees();
 	bool together =
 	    thinnedGap.holdUm <= boundUm && thinnedGap.flightUm <= boundUm && thinnedGap.holdDegrees <= boundDegrees;
@@ -1378,9 +1379,8 @@ int run(std::vector<uint8_t> const& p_elf) {
 	       thinned.pushTicks.size(),
 	       (HOLD_TICKS + 1) * TICK_SECONDS);
 	printf("  the server's hand off the true hand between pushes: at most %.0f um\n", thinned.worstMissBetweenPushesUm);
-	printf("  a tick after the hand, less g dt^2 (%.0f um): pushed every tick %.1f um and %.4f deg off -> %s; held "
+	printf("  a tick after the hand: pushed every tick %.1f um and %.4f deg off -> %s; held "
 	       "by a HOLD op every tick %.1f um and %.4f deg off -> %s (tolerance %.0f um, %.2f deg)\n",
-	       broadcast_frames::GRAVITY * TICK_SECONDS * TICK_SECONDS * 1e6,
 	       samplesFollow.worstUm,
 	       samplesFollow.worstDegrees,
 	       follows(samplesFollow) ? "follows" : "LOST",
@@ -1619,7 +1619,7 @@ int run(std::vector<uint8_t> const& p_elf) {
 		}
 	}
 	hold_samples::PathGap thinnedGap = gap(everyTick, owner);
-	double boundUm = hold_samples::POSITION_EPSILON_UM + hold_samples::TRACKER_TOLERANCE_UM;
+	double boundUm = hold_samples::THINNED_BOUND_UM;
 	double boundDegrees = hold_samples::rotationEpsilonDegrees();
 	bool together =
 	    thinnedGap.holdUm <= boundUm && thinnedGap.flightUm <= boundUm && thinnedGap.holdDegrees <= boundDegrees;
@@ -1912,6 +1912,229 @@ int run(std::vector<uint8_t> const& p_elf) {
 
 } // namespace held_frames
 
+// A held cube is held by the solver, against the real guest, with the hand pushed every tick as the page does.
+//   - knock: the hand carries cube 1 past cube 2 so that its corner strikes it. The cube gives way and comes
+//     back to the hand's orientation over ticks; no tick takes back more than half of how far it was off.
+//     A hold that sets the velocity before the step undoes the knock in one tick: the flicker on the page.
+//   - carry: the hand moves at 2 and 4.7 m/s clear of everything; the cube stays within LAG_BOUND_UM and
+//     LAG_BOUND_DEGREES of it, the lag printed.
+//   - release: a throw leaves the cube flying at the hand's velocity, less gravity's.
+namespace hold_in_solver {
+
+using hold_samples::addHoldSample;
+using hold_samples::degreesApart;
+using hold_samples::GID;
+using hold_samples::TICK_SECONDS;
+
+constexpr uint32_t GRAB_TICK = 20;
+constexpr uint32_t RISE_TICKS = 24; // up and to the side, eased, from rest to rest
+constexpr uint32_t SPEED_UP_TICKS = 8; // then to full speed along +X, at a constant acceleration
+constexpr uint32_t CARRY_TICKS = 40;
+constexpr uint32_t RELEASE_TICK = GRAB_TICK + RISE_TICKS + SPEED_UP_TICKS + CARRY_TICKS;
+constexpr uint32_t FLIGHT_TICKS = 4;
+constexpr double KNOCK_SPEED = 3.0; // m/s
+constexpr double CARRY_SPEEDS[2] = { 2.0, 4.7 };
+constexpr double KNOCKED_DEGREES = 2; // the knock scenario must tip the cube at least this far off the hand
+constexpr double TAKEN_BACK_SHARE = 0.5; // of the angle off the hand, at most, in one tick
+constexpr double TAKEN_BACK_FROM_DEGREES = 0.5; // below this a tick may take back all of it
+constexpr double LAG_BOUND_UM = hold_samples::FOLLOW_TOLERANCE_UM;
+constexpr double LAG_BOUND_DEGREES = hold_samples::TURN_TOLERANCE_DEGREES;
+constexpr double RELEASE_VELOCITY_SHARE = 0.02;
+
+struct Path {
+	double start[3] = { 0, 0, 0 };
+	double rise[3] = { 0, 0, 0 };
+	double speed = 0;
+
+	// The hand in the canonical frame, p_ticks after the grab.
+	void position(uint32_t p_ticks, double r_metres[3]) const {
+		double ticks = (double)p_ticks;
+		double eased = std::min(ticks, (double)RISE_TICKS) / RISE_TICKS;
+		eased = (1 - std::cos(NETPHYS_PI * eased)) / 2;
+		double along = 0;
+		if (ticks > RISE_TICKS) {
+			double accelerating = std::min(ticks - RISE_TICKS, (double)SPEED_UP_TICKS) * TICK_SECONDS;
+			double cruising = std::max(0.0, ticks - RISE_TICKS - SPEED_UP_TICKS) * TICK_SECONDS;
+			double acceleration = speed / (SPEED_UP_TICKS * TICK_SECONDS);
+			along = acceleration * accelerating * accelerating / 2 + speed * cruising;
+		}
+		for (int axis = 0; axis < 3; axis++) {
+			r_metres[axis] = start[axis] + rise[axis] * eased;
+		}
+		r_metres[0] += along;
+	}
+};
+
+struct Run {
+	std::vector<TickRec> record;
+	std::vector<NetphysMotionSample> hands; // by ticks after the grab
+};
+
+// Grab cube 1 of the two-cube row, push the path every tick, and throw it at the last push's velocity.
+bool carry(std::vector<uint8_t> const& p_elf, Path p_path, Run& r_run) {
+	int16_t rotationCodes[3] = { 0, 0, 0 };
+	OpScript script = [&](uint32_t p_tick, TickRec const& p_poses, std::vector<uint8_t>& r_in) {
+		r_in = newIn();
+		if (p_tick == 0) {
+			double scene[7] = { 2, 2, 0, 0, 0, 0, 0 };
+			addOp(r_in, OP_RESET, 0, scene);
+			return true;
+		}
+		if (p_tick < GRAB_TICK || p_tick > RELEASE_TICK) {
+			return p_tick < RELEASE_TICK + FLIGHT_TICKS;
+		}
+		uint32_t ticks = p_tick - GRAB_TICK;
+		if (p_tick == GRAB_TICK) {
+			netphys::CubePose cube = broadcast_frames::cubePose(p_poses.cubes[GID - 1]);
+			NetphysMotionSample grab = netphys::motionSample(cube, cube);
+			std::copy(cube.pos, cube.pos + 3, p_path.start);
+			std::copy(grab.rotationCodes, grab.rotationCodes + 3, rotationCodes);
+			addHoldSample(r_in, NETPHYS_HOLD_SAMPLE_GRAB, grab);
+		}
+		NetphysMotionSample hand;
+		double metres[3], before[3];
+		p_path.position(ticks, metres);
+		p_path.position(ticks > 0 ? ticks - 1 : 0, before);
+		for (int axis = 0; axis < 3; axis++) {
+			hand.positionMicrometres[axis] = netphys::positionMicrometres(metres[axis]);
+			hand.velocityCodes[axis] = netphys_velocity_code_from_um_per_tick(
+			    hand.positionMicrometres[axis] - netphys::positionMicrometres(before[axis]));
+		}
+		std::copy(rotationCodes, rotationCodes + 3, hand.rotationCodes);
+		r_run.hands.push_back(hand);
+		addHoldSample(r_in, NETPHYS_HOLD_SAMPLE_PUSH, hand);
+		if (p_tick == RELEASE_TICK) {
+			hold_samples::addRelease(r_in, hand);
+		}
+		return true;
+	};
+	return runScript(p_elf, 0x61, script, r_run.record);
+}
+
+// The cube's pose a tick after the guest was handed push p_ticks.
+Pose const& held(Run const& p_run, uint32_t p_ticks) {
+	return p_run.record[GRAB_TICK + p_ticks + 1].cubes[GID - 1];
+}
+
+struct Knock {
+	double worstDegrees = 0; // off the hand's orientation
+	double worstStepDegrees = 0; // between consecutive ticks
+	double worstTakenBackShare = 0; // of the angle off the hand, in one tick
+};
+
+Knock knock(Run const& p_run) {
+	Knock result;
+	double handQuaternion[4];
+	netphys_rotation_codes_to_quaternion(p_run.hands[0].rotationCodes, handQuaternion);
+	double offBefore = 0;
+	for (uint32_t ticks = 1; ticks + GRAB_TICK < RELEASE_TICK; ticks++) {
+		double off = degreesApart(held(p_run, ticks).quat, handQuaternion);
+		result.worstDegrees = std::max(result.worstDegrees, off);
+		result.worstStepDegrees =
+		    std::max(result.worstStepDegrees, degreesApart(held(p_run, ticks).quat, held(p_run, ticks - 1).quat));
+		if (offBefore > TAKEN_BACK_FROM_DEGREES && off < offBefore) {
+			result.worstTakenBackShare = std::max(result.worstTakenBackShare, (offBefore - off) / offBefore);
+		}
+		offBefore = off;
+	}
+	return result;
+}
+
+struct Lag {
+	double worstUm = 0;
+	double worstDegrees = 0;
+	double cruisingUm = 0; // the mean over the cruise
+	double releaseVelocity[3] = { 0, 0, 0 };
+};
+
+Lag lag(Run const& p_run) {
+	Lag result;
+	double handQuaternion[4];
+	netphys_rotation_codes_to_quaternion(p_run.hands[0].rotationCodes, handQuaternion);
+	uint32_t cruising = 0;
+	for (uint32_t ticks = RISE_TICKS / 2; ticks + GRAB_TICK < RELEASE_TICK; ticks++) {
+		double handMetres[3];
+		for (int axis = 0; axis < 3; axis++) {
+			handMetres[axis] = (double)p_run.hands[ticks].positionMicrometres[axis] / 1e6;
+		}
+		double offUm = dist3(held(p_run, ticks).pos, handMetres) * 1e6;
+		result.worstUm = std::max(result.worstUm, offUm);
+		result.worstDegrees = std::max(result.worstDegrees, degreesApart(held(p_run, ticks).quat, handQuaternion));
+		if (ticks >= RISE_TICKS + SPEED_UP_TICKS) {
+			result.cruisingUm += offUm;
+			cruising++;
+		}
+	}
+	result.cruisingUm /= std::max(1u, cruising);
+	Pose const& flying = p_run.record[RELEASE_TICK + 2].cubes[GID - 1];
+	Pose const& before = p_run.record[RELEASE_TICK + 1].cubes[GID - 1];
+	for (int axis = 0; axis < 3; axis++) {
+		result.releaseVelocity[axis] = (flying.pos[axis] - before.pos[axis]) / TICK_SECONDS;
+	}
+	return result;
+}
+
+int run(std::vector<uint8_t> const& p_elf) {
+	printf("HOLD IN SOLVER (a held cube is welded to the hand inside the step)\n");
+	Path knockPath;
+	knockPath.rise[1] = 0.06; // the bottom face clears the floor; cube 2 still stands in the way
+	knockPath.rise[2] = 0.15; // to the side, so a corner strikes cube 2 and the cube turns
+	knockPath.speed = KNOCK_SPEED;
+	Run knockRun;
+	if (!carry(p_elf, knockPath, knockRun)) {
+		return 1;
+	}
+	Knock knocked = knock(knockRun);
+	bool knocks = knocked.worstDegrees >= KNOCKED_DEGREES;
+	bool smooth = knocked.worstTakenBackShare <= TAKEN_BACK_SHARE;
+	printf("  knock at %.1f m/s: %.2f deg off the hand at most, %.2f deg between ticks at most; one tick takes back "
+	       "%.0f%% of it at most -> %s (bound %.0f%%, the knock %s %.0f deg)\n",
+	       KNOCK_SPEED,
+	       knocked.worstDegrees,
+	       knocked.worstStepDegrees,
+	       knocked.worstTakenBackShare * 100,
+	       smooth ? "smooth" : "SNAPS BACK",
+	       TAKEN_BACK_SHARE * 100,
+	       knocks ? "passes" : "DOES NOT REACH",
+	       KNOCKED_DEGREES);
+	bool pass = knocks && smooth;
+	for (double speed : CARRY_SPEEDS) {
+		Path carryPath;
+		carryPath.rise[1] = 0.6; // clear of cube 2
+		carryPath.speed = speed;
+		Run carryRun;
+		if (!carry(p_elf, carryPath, carryRun)) {
+			return 1;
+		}
+		Lag lagged = lag(carryRun);
+		bool follows = lagged.worstUm <= LAG_BOUND_UM && lagged.worstDegrees <= LAG_BOUND_DEGREES;
+		double fall = broadcast_frames::GRAVITY * 2 * TICK_SECONDS; // two free steps from the throw to the frame
+		double velocityMiss =
+		    std::sqrt(std::pow(lagged.releaseVelocity[0] - speed, 2) + std::pow(lagged.releaseVelocity[1] + fall, 2) +
+		              std::pow(lagged.releaseVelocity[2], 2));
+		bool keeps = velocityMiss <= RELEASE_VELOCITY_SHARE * speed;
+		printf("  carry at %.1f m/s: %.0f um off the hand cruising, %.0f um and %.3f deg at most -> %s (bound %.0f um, "
+		       "%.1f deg); released flying (%.3f, %.3f, %.3f) m/s -> %s\n",
+		       speed,
+		       lagged.cruisingUm,
+		       lagged.worstUm,
+		       lagged.worstDegrees,
+		       follows ? "follows" : "LAGS",
+		       LAG_BOUND_UM,
+		       LAG_BOUND_DEGREES,
+		       lagged.releaseVelocity[0],
+		       lagged.releaseVelocity[1],
+		       lagged.releaseVelocity[2],
+		       keeps ? "the hand's" : "NOT THE HAND'S");
+		pass = pass && follows && keeps;
+	}
+	printf("  RESULT: %s\n",
+	       pass ? "a knock decays over ticks, the cube follows the hand and flies off at its velocity" : "FAIL");
+	return pass ? 0 : 1;
+}
+
+} // namespace hold_in_solver
+
 int main(int argc, char** argv) {
 	if (argc < 3) {
 		printf("usage: resident_proof <guest.elf> <scenario>\n");
@@ -1948,6 +2171,10 @@ int main(int argc, char** argv) {
 
 	if (scn == "heldframes") {
 		return held_frames::run(elf);
+	}
+
+	if (scn == "holdinsolver") {
+		return hold_in_solver::run(elf);
 	}
 
 	if (scn == "determinism") {
