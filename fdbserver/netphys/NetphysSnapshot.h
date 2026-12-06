@@ -13,6 +13,7 @@
 #include "fdbserver/netphys/NetphysWire.h"
 #include "fdbserver/netphys/netphys_motion_sample.h"
 
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <vector>
@@ -46,6 +47,40 @@ inline void encodeTransform(CubePose const& p_pose, uint8_t r_transform[TF_LEN])
 	netphys_motion_sample_write(r_transform, &sample);
 }
 
+// A prop's payload (contract-entity-packet PropPayload.lean): the angular velocity at byte 62, three Int16 about
+// x, y and z of the canonical frame.
+inline constexpr int PROP_ANGULAR_VELOCITY_OFFSET = 62;
+inline constexpr double ANGULAR_VELOCITY_CODES_PER_RADIAN_PER_SECOND = 1024;
+
+// The angular velocity codes of a cube that turned from p_previous to p_current over one tick: the turn's
+// rotation vector times the tick rate. A quaternion and its negation are one orientation, so the turn is taken
+// on the nearest side (Godot Quaternion::get_nearest_log), and the codes keep their sign past 360 and 720
+// degrees. Rounded half away from zero and clamped to Int16, as net/entity-packet.mjs quantAngVel does.
+inline void angularVelocityCodes(CubePose const& p_previous, CubePose const& p_current, int16_t r_codes[3]) {
+	double const* from = p_previous.quat; // {w, x, y, z}
+	double const* to = p_current.quat;
+	// to * conjugate(from): the turn in the world frame.
+	double turn[4] = {
+		to[0] * from[0] + to[1] * from[1] + to[2] * from[2] + to[3] * from[3],
+		-to[0] * from[1] + to[1] * from[0] - to[2] * from[3] + to[3] * from[2],
+		-to[0] * from[2] + to[1] * from[3] + to[2] * from[0] - to[3] * from[1],
+		-to[0] * from[3] - to[1] * from[2] + to[2] * from[1] + to[3] * from[0],
+	};
+	if (turn[0] < 0) {
+		for (double& component : turn) {
+			component = -component;
+		}
+	}
+	double sine = std::sqrt(turn[1] * turn[1] + turn[2] * turn[2] + turn[3] * turn[3]);
+	double angle = 2.0 * std::atan2(sine, turn[0]);
+	double scale = sine > 0 ? angle / sine : 2.0; // the limit of angle / sine as the turn goes to zero
+	for (int axis = 0; axis < 3; axis++) {
+		double code =
+		    std::round(turn[axis + 1] * scale * (double)TICK_HZ * ANGULAR_VELOCITY_CODES_PER_RADIAN_PER_SECOND);
+		r_codes[axis] = (int16_t)(code > 32767 ? 32767 : (code < -32768 ? -32768 : code));
+	}
+}
+
 // Cube p_gid's frame. The frame names its island in subIndex, because gids repeat across islands:
 // (subIndex, gid) is the key a client dedupes on.
 inline EntityPacket frameOfCube(uint32_t p_zone,
@@ -61,6 +96,23 @@ inline EntityPacket frameOfCube(uint32_t p_zone,
 		packet.posUm[axis] = p_sample.positionMicrometres[axis];
 		packet.vel[axis] = p_sample.velocityCodes[axis];
 		packet.rot[axis] = p_sample.rotationCodes[axis];
+	}
+	return packet;
+}
+
+// Cube p_current's frame from p_sample, with its turn from p_previous over the tick as its angular velocity.
+inline EntityPacket frameOfCubeMotion(uint32_t p_zone,
+                                      NetphysMotionSample const& p_sample,
+                                      CubePose const& p_previous,
+                                      CubePose const& p_current,
+                                      CubeAuthority const& p_authority) {
+	EntityPacket packet = frameOfCube(p_zone, p_current.gid, p_sample, p_authority);
+	int16_t codes[3];
+	angularVelocityCodes(p_previous, p_current, codes);
+	for (int axis = 0; axis < 3; axis++) {
+		uint16_t code = (uint16_t)codes[axis];
+		packet.payload[PROP_ANGULAR_VELOCITY_OFFSET - 62 + 2 * axis] = (uint8_t)code;
+		packet.payload[PROP_ANGULAR_VELOCITY_OFFSET - 62 + 2 * axis + 1] = (uint8_t)(code >> 8);
 	}
 	return packet;
 }

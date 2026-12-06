@@ -546,14 +546,14 @@ netphys::CubePose cubePose(Pose const& p_pose) {
 	return pose;
 }
 
-// The frame netphysd builds: the tick's pose, its motion over the tick and the rows netphysd committed.
+// The frame netphysd builds: the tick's pose, its motion and turn over the tick and the rows netphysd committed.
 netphys::EntityPacket memoryFrame(MemTxn& /*p_store*/,
                                   std::vector<TickRec> const& p_record,
                                   uint32_t p_tick,
                                   netphys::CubeAuthority const& p_authority) {
 	netphys::CubePose pose = cubePose(p_record[p_tick].cubes[0]);
 	netphys::CubePose previous = p_tick > 0 ? cubePose(p_record[p_tick - 1].cubes[0]) : pose;
-	return netphys::frameOfCube(ZONE, GID, netphys::motionSample(previous, pose), p_authority);
+	return netphys::frameOfCubeMotion(ZONE, netphys::motionSample(previous, pose), previous, pose, p_authority);
 }
 
 // Planted: the frame read back from the rows the tick committed, as netphysd built it before.
