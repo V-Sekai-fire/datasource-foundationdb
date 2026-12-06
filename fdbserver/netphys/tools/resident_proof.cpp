@@ -10,7 +10,7 @@
 //
 //   resident_proof <guest.elf> <scenario>
 //   scenarios: collision | toss | grab | scale | wake | determinism | broadcast | holdlease | release | throw |
-//              holdsample | holdfeed | heldframes
+//              holdsample | holdfeed | heldframes | spin
 #include "fdbserver/netphys/FlowRV.h"
 #include "fdbserver/netphys/IIoDriver.h"
 #include "fdbserver/netphys/NetphysHold.h"
@@ -272,6 +272,12 @@ bool holdOutlastsLostKeyframes(uint32_t p_lost) {
 
 } // namespace hold_lease
 
+// The spin scene: one cube thrown up and spun, Godot frame: linear velocity, then angular velocity in rad/s.
+namespace spin_frames {
+constexpr uint32_t THROW_TICK = 30;
+constexpr double THROW[7] = { 0.0, 6.0, 0.0, 2.0, 19.0, -3.0, 0 };
+} // namespace spin_frames
+
 // Scenario op scripts. Given the tick index and the poses just read, return this tick's committed ops.
 // A RESET on tick 0 selects the scene (ncube + layout). Returns false to request shutdown.
 static bool scriptOps(const std::string& scn,
@@ -300,6 +306,13 @@ static bool scriptOps(const std::string& scn,
 		} else if (tick == 30) {
 			double p[7] = { 1.2, 3.5, 0.0, 8.0, 3.0, -5.0, 0 }; // GODOT frame: +Y is up -> lob + spin
 			addOp(in, OP_THROW, 1, p);
+		}
+	} else if (scn == "spin") {
+		maxTicks = 160;
+		if (tick == 0) {
+			reset(1, 2);
+		} else if (tick == spin_frames::THROW_TICK) {
+			addOp(in, OP_THROW, 1, spin_frames::THROW);
 		}
 	} else if (scn == "grab") {
 		maxTicks = 360;
@@ -760,6 +773,85 @@ int run(std::vector<uint8_t> const& p_elf) {
 }
 
 } // namespace broadcast_frames
+
+// A prop's frame carries its angular velocity (contract-entity-packet PropPayload.lean: three Int16 at byte 62,
+// 1024 codes per rad/s about x, y and z). The real guest throws a cube up spinning at about 19 rad/s, so in
+// flight it turns through far more than 720 degrees at one steady rate. Each frame in flight must carry that
+// rate within two codes, with no jump between frames where the turn passes 360 or 720 degrees.
+namespace spin_frames {
+
+constexpr int ANGULAR_VELOCITY_OFFSET = 62;
+constexpr double CODES_PER_RADIAN_PER_SECOND = 1024;
+constexpr int TOLERANCE_CODES = 2;
+
+int16_t angularVelocityCode(uint8_t const* p_packet, int p_axis) {
+	return (int16_t)(uint16_t)(p_packet[ANGULAR_VELOCITY_OFFSET + 2 * p_axis] |
+	                           (p_packet[ANGULAR_VELOCITY_OFFSET + 2 * p_axis + 1] << 8));
+}
+
+int run(std::vector<uint8_t> const& p_elf) {
+	std::vector<TickRec> record;
+	if (!runScenario(p_elf, "spin", 0x5eed, 0, record)) {
+		return 1;
+	}
+	int16_t expected[3];
+	for (int axis = 0; axis < 3; axis++) {
+		expected[axis] = (int16_t)std::lround(THROW[3 + axis] * CODES_PER_RADIAN_PER_SECOND);
+	}
+	size_t inFlight = 0, off = 0, jumps = 0;
+	int worstMissCodes = 0;
+	double turnedRadians = 0;
+	int16_t previousCodes[3] = { 0, 0, 0 };
+	bool havePrevious = false;
+	for (uint32_t tick = THROW_TICK + 2; tick < record.size(); tick++) {
+		if (record[tick].ncon != 0 || record[tick - 1].ncon != 0) {
+			if (inFlight > 0) {
+				break; // it landed: the flight is over
+			}
+			continue; // still leaving the floor
+		}
+		netphys::CubeAuthority authority;
+		std::map<std::string, std::string> store;
+		MemTxn unused(&store);
+		netphys::EntityPacket frame = broadcast_frames::memoryFrame(unused, record, tick, authority);
+		uint8_t bytes[netphys::ENTITY_PACKET_BYTES];
+		netphys::encodeEntityPacket(frame, bytes);
+		inFlight++;
+		turnedRadians +=
+		    std::sqrt(THROW[3] * THROW[3] + THROW[4] * THROW[4] + THROW[5] * THROW[5]) / (double)netphys::TICK_HZ;
+		bool onRate = true;
+		for (int axis = 0; axis < 3; axis++) {
+			int16_t code = angularVelocityCode(bytes, axis);
+			int miss = std::abs((int)code - (int)expected[axis]);
+			worstMissCodes = std::max(worstMissCodes, miss);
+			onRate = onRate && miss <= TOLERANCE_CODES;
+			if (havePrevious && std::abs((int)code - (int)previousCodes[axis]) > 2 * TOLERANCE_CODES) {
+				jumps++;
+			}
+			previousCodes[axis] = code;
+		}
+		havePrevious = true;
+		off += onRate ? 0 : 1;
+	}
+	double turnedDegrees = turnedRadians * 180.0 / NETPHYS_PI;
+	bool longFlight = turnedDegrees > 720.0;
+	bool pass = longFlight && inFlight > 0 && off == 0 && jumps == 0;
+	printf("SPIN (a cube thrown up at 6 m/s spinning at %d,%d,%d codes)\n", expected[0], expected[1], expected[2]);
+	printf("  frames in flight: %zu, turning through %.0f degrees -> %s\n",
+	       inFlight,
+	       turnedDegrees,
+	       longFlight ? "past 720" : "TOO SHORT");
+	printf("  frames off the rate by more than %d codes: %zu (worst %d codes) -> %s\n",
+	       TOLERANCE_CODES,
+	       off,
+	       worstMissCodes,
+	       off == 0 ? "none" : "OFF");
+	printf("  jumps between consecutive frames: %zu -> %s\n", jumps, jumps == 0 ? "none" : "JUMPS");
+	printf("  RESULT: %s\n", pass ? "each frame carries the cube's angular velocity" : "FAIL");
+	return pass ? 0 : 1;
+}
+
+} // namespace spin_frames
 
 // A RELEASE hands back the controls with the hold. A player grabs a cube, pushes its hand pose and releases
 // it, each served as netphysd serves it. The frame every watcher gets next must name no owner, the store must
@@ -1836,6 +1928,10 @@ int main(int argc, char** argv) {
 
 	if (scn == "release") {
 		return release_controls::run();
+	}
+
+	if (scn == "spin") {
+		return spin_frames::run(elf);
 	}
 
 	if (scn == "throw") {

@@ -234,6 +234,11 @@ jobs:
         timeout-minutes: 10
         run: result-tools/bin/resident_proof resident-guest/mjc_world_guest.elf heldframes
 
+      - name: resident_proof spin (a prop's frame carries its angular velocity)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: result-tools/bin/resident_proof resident-guest/mjc_world_guest.elf spin
+
       # Last, and run even when a step above failed, so one run reports the feed's gate and the resident ones.
       - name: space_feed_proof
         if: ${{ !cancelled() }}
