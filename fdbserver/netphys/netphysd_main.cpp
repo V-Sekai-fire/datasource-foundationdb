@@ -24,6 +24,7 @@
 #include "fdbserver/netphys/IIoDriver.h"
 #include "fdbserver/netphys/INetphysTxn.h"
 #include "fdbserver/netphys/NetphysCore.h"
+#include "fdbserver/netphys/NetphysDrive.h"
 #include "fdbserver/netphys/NetphysFeed.h"
 #include "fdbserver/netphys/NetphysNodeId.h"
 #include "fdbserver/netphys/NetphysHold.h"
@@ -65,12 +66,7 @@ extern "C" void fz_set_fixed_time(int64_t when);
 
 namespace {
 
-// The loop's resume queue: an FDBFuture callback (fired on the fdb network thread) pushes the suspended
-// coroutine handle here and signals the eventfd; the epoll loop drains it and resumes on its own thread.
-struct LoopState {
-	int completionEventFd = -1;
-	std::deque<std::coroutine_handle<>> ready;
-};
+using netphys::LoopState;
 LoopState* g_loop = nullptr;
 
 // ---- CTask<T>: the prod seam's awaitable (a lazy, symmetric-transfer coroutine over FDBFuture*) -----
@@ -353,33 +349,7 @@ struct FdbCTxn {
 	void reset() { fdb_transaction_reset(transaction); }
 };
 
-// Drive one root CTask<T> to completion on the loop thread: resume it, then pump fdb completions
-// (signalled on the eventfd by the network-thread callback) until it finishes. UDP is NOT serviced
-// during a drive -- inbound packets queue in the kernel socket buffer and are drained on the next loop
-// turn. Authority ops are short, so the stall is sub-millisecond.
-template <class T>
-T runToCompletion(LoopState& loop, int epollFd, CTask<T>& task, T onTimeout) {
-	task.handle.resume();
-	struct epoll_event events[8];
-	while (!task.handle.done()) {
-		int ready = epoll_wait(epollFd, events, 8, 5000);
-		if (ready <= 0) {
-			return onTimeout;
-		}
-		uint64_t drained = 0;
-		ssize_t got = read(loop.completionEventFd, &drained, sizeof drained);
-		(void)got;
-		while (!loop.ready.empty()) {
-			std::coroutine_handle<> next = loop.ready.front();
-			loop.ready.pop_front();
-			next.resume();
-		}
-	}
-	if (task.handle.promise().value.has_value()) {
-		return *task.handle.promise().value;
-	}
-	return onTimeout;
-}
+using netphys::runToCompletion;
 
 // ---- the authority keyspace, read side (over the prod CTask seam) ---------------------------------------
 // The transform a tick stored (TF_TAG, NetphysSnapshot.h). A STATE frame is built from the island's memory
@@ -917,17 +887,13 @@ int main(int argc, char** argv) {
 
 	// 4. the loop: an eventfd the fdb completion callback signals, plus the UDP socket, both in epoll.
 	LoopState loop;
-	loop.completionEventFd = eventfd(0, EFD_NONBLOCK);
+	if (!netphys::openLoopState(loop)) {
+		std::fprintf(stderr, "netphysd: cannot create the event loop\n");
+		return 1;
+	}
 	g_loop = &loop;
-	int epollFd = epoll_create1(0);
-	struct epoll_event regEvent{};
-	regEvent.events = EPOLLIN;
-	regEvent.data.fd = loop.completionEventFd;
-	epoll_ctl(epollFd, EPOLL_CTL_ADD, loop.completionEventFd, &regEvent);
-	struct epoll_event regUdp{};
-	regUdp.events = EPOLLIN;
-	regUdp.data.fd = ioDriver.fd();
-	epoll_ctl(epollFd, EPOLL_CTL_ADD, ioDriver.fd(), &regUdp);
+	int epollFd = loop.loopEpollFd;
+	netphys::watchLoopFd(loop, ioDriver.fd());
 
 	// 4b. the cert-hash discovery endpoint: a tiny TCP listener serving the CURRENT server-leaf hash, so
 	//     a browser fetches `serverCertificateHashes` at connect time (no baked constant, survives
@@ -947,10 +913,7 @@ int main(int argc, char** argv) {
 			close(hashFd);
 			hashFd = -1;
 		} else {
-			struct epoll_event regHash{};
-			regHash.events = EPOLLIN;
-			regHash.data.fd = hashFd;
-			epoll_ctl(epollFd, EPOLL_CTL_ADD, hashFd, &regHash);
+			netphys::watchLoopFd(loop, hashFd);
 		}
 	}
 
@@ -1027,7 +990,7 @@ int main(int argc, char** argv) {
 		FDBTransaction* t = freshTxn();
 		FdbCTxn txn{ t };
 		CTask<std::vector<netphys::CubeAuthority>> rows = netphys::readCubeAuthority(txn, z, island.cubeCount);
-		island.authority = runToCompletion(loop, epollFd, rows, std::vector<netphys::CubeAuthority>(island.cubeCount));
+		island.authority = runToCompletion(loop, rows, std::vector<netphys::CubeAuthority>(island.cubeCount));
 		fdb_transaction_destroy(t);
 		return island;
 	};
@@ -1050,7 +1013,7 @@ int main(int argc, char** argv) {
 		FDBTransaction* t = freshTxn();
 		FdbCTxn txn{ t };
 		CTask<bool> begin = island.core.beginResidentWorld(txn);
-		island.worldUp = runToCompletion(loop, epollFd, begin, false);
+		island.worldUp = runToCompletion(loop, begin, false);
 		fdb_transaction_destroy(t);
 		island.chain = netphys::IslandTickChain{ epoch, tick, std::nullopt };
 		island.lastSimTickUs = ioDriver.now_us() - netphys::TICK_PERIOD_US; // fire the first sim tick promptly
@@ -1078,7 +1041,7 @@ int main(int argc, char** argv) {
 		FDBTransaction* t = freshTxn();
 		FdbCTxn txn{ t };
 		CTask<std::optional<uint64_t>> read = netphys::centroidCodeRead(txn, z);
-		std::optional<uint64_t> code = runToCompletion(loop, epollFd, read, std::optional<uint64_t>{});
+		std::optional<uint64_t> code = runToCompletion(loop, read, std::optional<uint64_t>{});
 		fdb_transaction_destroy(t);
 		uint32_t placed = netphys::morton::placementNodeIndex((uint32_t)code.value_or(0), nodeCount);
 		return placed == nodeIndex;
@@ -1141,7 +1104,7 @@ int main(int argc, char** argv) {
 			FDBTransaction* t = freshTxn();
 			FdbCTxn txn{ t };
 			CTask<netphys::ClaimResult> claim = netphys::leaseClaim(txn, z, nodeId, nowMs(), leaseTtlMs);
-			netphys::ClaimResult result = runToCompletion(loop, epollFd, claim, netphys::ClaimResult{});
+			netphys::ClaimResult result = runToCompletion(loop, claim, netphys::ClaimResult{});
 			fdb_transaction_destroy(t);
 			if (result.claimed) {
 				std::fprintf(stderr,
@@ -1167,7 +1130,7 @@ int main(int argc, char** argv) {
 			FdbCTxn txn{ t };
 			CTask<int> renew =
 			    netphys::leaseRenew(txn, entry.second.zone, nodeId, entry.second.chain.epoch, nowMs(), leaseTtlMs);
-			int outcome = runToCompletion(loop, epollFd, renew, (int)netphys::LEASE_CONFLICT);
+			int outcome = runToCompletion(loop, renew, (int)netphys::LEASE_CONFLICT);
 			fdb_transaction_destroy(t);
 			if (outcome == netphys::LEASE_FENCED) {
 				lost.push_back(entry.second.zone);
@@ -1199,7 +1162,7 @@ int main(int argc, char** argv) {
 		FDBTransaction* t3 = freshTxn();
 		FdbCTxn tx{ t3 };
 		CTask<int> commit = netphys::leaseCommitStaged(tx, p_island.zone, nodeId, p_island.chain, nowMs(), leaseTtlMs);
-		int outcome = runToCompletion(loop, epollFd, commit, (int)netphys::LEASE_CONFLICT);
+		int outcome = runToCompletion(loop, commit, (int)netphys::LEASE_CONFLICT);
 		fdb_transaction_destroy(t3);
 		p_island.chain.resolve(outcome);
 		if (outcome == netphys::LEASE_FENCED) {
@@ -1207,7 +1170,7 @@ int main(int argc, char** argv) {
 			FdbCTxn rtx{ tr };
 			CTask<std::optional<netphys::keys::LeaseRecord>> rd = netphys::leaseRead(rtx, p_island.zone);
 			std::optional<netphys::keys::LeaseRecord> lr =
-			    runToCompletion(loop, epollFd, rd, std::optional<netphys::keys::LeaseRecord>{});
+			    runToCompletion(loop, rd, std::optional<netphys::keys::LeaseRecord>{});
 			fdb_transaction_destroy(tr);
 			std::fprintf(stderr,
 			             "netphysd: node %llu FENCED OUT of island zone=%u mid-tick -- parking its world "
@@ -1255,7 +1218,7 @@ int main(int argc, char** argv) {
 			FdbCTxn rtx{ tr };
 			CTask<std::optional<netphys::keys::LeaseRecord>> rd = netphys::leaseRead(rtx, z);
 			std::optional<netphys::keys::LeaseRecord> lr =
-			    runToCompletion(loop, epollFd, rd, std::optional<netphys::keys::LeaseRecord>{});
+			    runToCompletion(loop, rd, std::optional<netphys::keys::LeaseRecord>{});
 			fdb_transaction_destroy(tr);
 			if (!lr.has_value() || lr->owner == 0 || lr->owner == nodeId || lr->expiry <= nowMs()) {
 				continue; // free / ours / expired: the ordinary claim pass handles it
@@ -1267,7 +1230,7 @@ int main(int argc, char** argv) {
 			FdbCTxn btx{ tb };
 			CTask<std::vector<netphys::merge::Body>> rb = readIslandBodies(btx, z, cubeCount);
 			std::vector<netphys::merge::Body> neighbour =
-			    runToCompletion(loop, epollFd, rb, std::vector<netphys::merge::Body>{});
+			    runToCompletion(loop, rb, std::vector<netphys::merge::Body>{});
 			fdb_transaction_destroy(tb);
 			bool predicted = false;
 			for (std::pair<const uint32_t, Island>& entry : islands) {
@@ -1282,7 +1245,7 @@ int main(int argc, char** argv) {
 			FDBTransaction* tt = freshTxn();
 			FdbCTxn ttx{ tt };
 			CTask<bool> xfer = netphys::leaseTransfer(ttx, z, lr->owner, lr->epoch, nodeId, nowMs(), leaseTtlMs);
-			bool ok = runToCompletion(loop, epollFd, xfer, false);
+			bool ok = runToCompletion(loop, xfer, false);
 			fdb_transaction_destroy(tt);
 			if (!ok) {
 				continue;
@@ -1290,7 +1253,7 @@ int main(int argc, char** argv) {
 			FDBTransaction* ts = freshTxn();
 			FdbCTxn stx{ ts };
 			CTask<uint64_t> rtk = readStateTick(stx, z);
-			uint64_t durableTick = runToCompletion(loop, epollFd, rtk, (uint64_t)0);
+			uint64_t durableTick = runToCompletion(loop, rtk, (uint64_t)0);
 			fdb_transaction_destroy(ts);
 			uint64_t mergedEpoch = lr->epoch + 1; // the transfer bumped the epoch, fencing the old owner
 			bringUpIsland(z, mergedEpoch, durableTick);
@@ -1332,7 +1295,7 @@ int main(int argc, char** argv) {
 				FDBTransaction* tr = freshTxn();
 				FdbCTxn rtx{ tr };
 				CTask<bool> rel = netphys::leaseRelease(rtx, z, nodeId, it->second.chain.epoch);
-				runToCompletion(loop, epollFd, rel, false);
+				runToCompletion(loop, rel, false);
 				fdb_transaction_destroy(tr);
 				if (it->second.worldUp) {
 					it->second.core.stopResidentWorld();
@@ -1363,7 +1326,7 @@ int main(int argc, char** argv) {
 		FDBTransaction* pub = freshTxn();
 		FdbCTxn pubTxn{ pub };
 		CTask<bool> publish = netphys::nodeEndpointPublish(pubTxn, nodeId, netphys::ByteView(endpoint));
-		runToCompletion(loop, epollFd, publish, false);
+		runToCompletion(loop, publish, false);
 		fdb_transaction_destroy(pub);
 		std::fprintf(stderr,
 		             "netphysd: published routing endpoint node %llu -> %s\n",
@@ -1396,7 +1359,7 @@ int main(int argc, char** argv) {
 		FdbCTxn ltx{ lt };
 		CTask<std::optional<netphys::keys::LeaseRecord>> lr = netphys::leaseRead(ltx, zone);
 		std::optional<netphys::keys::LeaseRecord> lease =
-		    runToCompletion(loop, epollFd, lr, std::optional<netphys::keys::LeaseRecord>{});
+		    runToCompletion(loop, lr, std::optional<netphys::keys::LeaseRecord>{});
 		fdb_transaction_destroy(lt);
 		if (!lease.has_value() || lease->owner == 0 || lease->owner == nodeId) {
 			return false;
@@ -1435,7 +1398,7 @@ int main(int argc, char** argv) {
 		FDBTransaction* t = freshTxn();
 		FdbCTxn txn{ t };
 		CTask<bool> begin = ghost.core.beginResidentWorld(txn);
-		ghost.worldUp = runToCompletion(loop, epollFd, begin, false);
+		ghost.worldUp = runToCompletion(loop, begin, false);
 		fdb_transaction_destroy(t);
 		ghost.shadowTick = 0;
 		ghost.tLastChangeUs = ioDriver.now_us();
@@ -1464,7 +1427,7 @@ int main(int argc, char** argv) {
 			FDBTransaction* ht = freshTxn();
 			FdbCTxn htx{ ht };
 			CTask<Heartbeat> hbTask = readHeartbeat(htx, ghost.zone);
-			Heartbeat hb = runToCompletion(loop, epollFd, hbTask, Heartbeat{});
+			Heartbeat hb = runToCompletion(loop, hbTask, Heartbeat{});
 			fdb_transaction_destroy(ht);
 			uint64_t nowUs = ioDriver.now_us();
 			// Arm / refresh the death-watch. No owner yet, or a seq (durable tick) advance, resets the timer.
@@ -1486,7 +1449,7 @@ int main(int argc, char** argv) {
 				FdbCTxn otx{ ot };
 				CTask<std::optional<netphys::ByteString>> opTask = readOpLog(otx, ghost.zone, ghost.shadowTick);
 				std::optional<netphys::ByteString> opraw =
-				    runToCompletion(loop, epollFd, opTask, std::optional<netphys::ByteString>{});
+				    runToCompletion(loop, opTask, std::optional<netphys::ByteString>{});
 				fdb_transaction_destroy(ot);
 				std::vector<netphys::WorldOp> ops =
 				    opraw.has_value() ? netphys::deserializeWorldOps(*opraw) : std::vector<netphys::WorldOp>{};
@@ -1518,7 +1481,7 @@ int main(int argc, char** argv) {
 			FDBTransaction* ct = freshTxn();
 			FdbCTxn ctx{ ct };
 			CTask<netphys::ClaimResult> claimTask = netphys::leaseClaim(ctx, ghost.zone, nodeId, nowMs(), leaseTtlMs);
-			netphys::ClaimResult claim = runToCompletion(loop, epollFd, claimTask, netphys::ClaimResult{});
+			netphys::ClaimResult claim = runToCompletion(loop, claimTask, netphys::ClaimResult{});
 			fdb_transaction_destroy(ct);
 			uint64_t tClaimUs = ioDriver.now_us();
 			if (!claim.claimed) {
@@ -1558,7 +1521,7 @@ int main(int argc, char** argv) {
 			FdbCTxn atx{ at };
 			CTask<int> adoptTask = netphys::leaseAdoptCheckpoint(
 			    atx, ghost.zone, nodeId, claim.epoch, ghost.shadowTick, nowMs(), leaseTtlMs, stateWrites);
-			int adopt = runToCompletion(loop, epollFd, adoptTask, (int)netphys::LEASE_CONFLICT);
+			int adopt = runToCompletion(loop, adoptTask, (int)netphys::LEASE_CONFLICT);
 			fdb_transaction_destroy(at);
 			uint64_t tAdoptUs = ioDriver.now_us();
 			if (adopt != netphys::LEASE_COMMITTED) {
@@ -1724,7 +1687,7 @@ int main(int argc, char** argv) {
 						FdbCTxn ltx{ lt };
 						CTask<std::optional<netphys::keys::LeaseRecord>> lr = netphys::leaseRead(ltx, qzone);
 						std::optional<netphys::keys::LeaseRecord> lease =
-						    runToCompletion(loop, epollFd, lr, std::optional<netphys::keys::LeaseRecord>{});
+						    runToCompletion(loop, lr, std::optional<netphys::keys::LeaseRecord>{});
 						fdb_transaction_destroy(lt);
 						if (lease.has_value() && lease->owner != 0) {
 							owner = lease->owner;
@@ -1733,7 +1696,7 @@ int main(int argc, char** argv) {
 							FdbCTxn etx{ et };
 							CTask<std::optional<netphys::ByteString>> er = netphys::nodeEndpointRead(etx, owner);
 							std::optional<netphys::ByteString> ep =
-							    runToCompletion(loop, epollFd, er, std::optional<netphys::ByteString>{});
+							    runToCompletion(loop, er, std::optional<netphys::ByteString>{});
 							fdb_transaction_destroy(et);
 							if (ep.has_value()) {
 								endpoint = *ep;
@@ -1843,7 +1806,7 @@ int main(int argc, char** argv) {
 					}
 					FdbCTxn tx{ t2 };
 					CTask<netphys::Unit> c = tx.commit();
-					runToCompletion(loop, epollFd, c, netphys::Unit{});
+					runToCompletion(loop, c, netphys::Unit{});
 					fdb_transaction_destroy(t2);
 					outcome = netphys::OUT_COMMITTED;
 					island.authority.assign(island.authority.size(), netphys::CubeAuthority{});
@@ -1853,7 +1816,7 @@ int main(int argc, char** argv) {
 					FdbCTxn tx{ t2 };
 					netphys::CubeAuthority committed;
 					CTask<int> op = netphys::rebacApply(tx, rzone, rgid, rplayer, (int)rawAction, &committed);
-					outcome = runToCompletion(loop, epollFd, op, (int)netphys::OUT_ERR);
+					outcome = runToCompletion(loop, op, (int)netphys::OUT_ERR);
 					fdb_transaction_destroy(t2);
 					if (outcome == netphys::OUT_COMMITTED && rgid >= 1 && rgid <= island.authority.size()) {
 						island.authority[rgid - 1] = committed;
@@ -1929,7 +1892,7 @@ int main(int argc, char** argv) {
 				netphys::CubeAuthority committed;
 				CTask<int> op =
 				    netphys::rebacApply(tx, island.zone, gid, player, (int)netphys::ACTION_STATE, &committed);
-				int outcome = runToCompletion(loop, epollFd, op, (int)netphys::OUT_ERR);
+				int outcome = runToCompletion(loop, op, (int)netphys::OUT_ERR);
 				fdb_transaction_destroy(t2);
 				if (outcome == netphys::OUT_COMMITTED && gid <= island.authority.size()) {
 					island.authority[gid - 1] = committed;
@@ -1986,7 +1949,7 @@ int main(int argc, char** argv) {
 				netphys::CubeAuthority committed;
 				CTask<int> release =
 				    netphys::releaseLapsedHold(lapseTxn, island.zone, gid, island.held.at(gid).player, &committed);
-				int outcome = runToCompletion(loop, epollFd, release, (int)netphys::OUT_ERR);
+				int outcome = runToCompletion(loop, release, (int)netphys::OUT_ERR);
 				fdb_transaction_destroy(lapseTransaction);
 				switch (outcome) {
 				case netphys::OUT_COMMITTED:
@@ -2096,7 +2059,7 @@ int main(int argc, char** argv) {
 					}
 					FdbCTxn tx{ t3 };
 					CTask<netphys::Unit> c = tx.commit();
-					runToCompletion(loop, epollFd, c, netphys::Unit{});
+					runToCompletion(loop, c, netphys::Unit{});
 					fdb_transaction_destroy(t3);
 				}
 				if (!peers.empty()) {
@@ -2158,8 +2121,7 @@ int main(int argc, char** argv) {
 	if (hashFd >= 0)
 		close(hashFd);
 	fdb_database_destroy(database);
-	close(epollFd);
-	close(loop.completionEventFd);
+	netphys::closeLoopState(loop);
 	fdb_error_t stopError = fdb_stop_network();
 	pthread_join(netThread, nullptr);
 	return stopError == 0 ? 0 : 1;

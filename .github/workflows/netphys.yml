@@ -159,6 +159,9 @@ jobs:
       - name: store_catalog_differential (the store v1 catalog against the spec's rows corpus)
         run: result-tools/bin/store_catalog_differential fdbserver/netphys/tools/store-rows-v1.txt
 
+      - name: drive_spin_proof (a drive sleeps while its transaction is in flight, with a datagram queued)
+        run: result-tools/bin/drive_spin_proof
+
       - name: Build the bring-up binaries (.#seed, .#netphys-wtclient) and start each
         run: |
           nix build --print-build-logs '.#seed' -o result-seed
