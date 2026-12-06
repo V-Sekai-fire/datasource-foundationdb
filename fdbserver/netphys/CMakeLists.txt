@@ -155,6 +155,15 @@ add_executable(store_catalog_differential tools/store_catalog_differential.cpp)
 target_include_directories(store_catalog_differential PRIVATE ${CMAKE_SOURCE_DIR})
 set_target_properties(store_catalog_differential PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
+# ---- flowrv_differential: FlowRV.h against the frozen reference interpreter (a test driver) ----
+# A random FP corpus with fflags/frm/fcsr reads and writes under every rounding mode, the resident guest
+# through a scripted session, a planted control, and the host fenv-call budget. Header-only; links libdl
+# for the fenv interposition. Built explicitly, never in `all`.
+add_executable(flowrv_differential tools/flowrv_differential.cpp)
+target_include_directories(flowrv_differential PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(flowrv_differential PRIVATE ${CMAKE_DL_LIBS})
+set_target_properties(flowrv_differential PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
 # ---- space_feed_proof: netphysd's session table over real fz engines (a test driver, NOT deployed) ----
 # An in-memory network and a virtual clock: no FDB, no sockets. Links libnetphys. Built explicitly.
 add_executable(space_feed_proof tools/space_feed_proof.cpp)

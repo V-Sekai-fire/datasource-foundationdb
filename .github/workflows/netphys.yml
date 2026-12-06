@@ -159,6 +159,12 @@ jobs:
       - name: store_catalog_differential (the store v1 catalog against the spec's rows corpus)
         run: result-tools/bin/store_catalog_differential fdbserver/netphys/tools/store-rows-v1.txt
 
+      - name: flowrv_differential corpus (FP ops and fflags/frm/fcsr access against the reference interpreter)
+        run: result-tools/bin/flowrv_differential corpus 20000
+
+      - name: flowrv_differential control (a planted loss of fflags must be caught)
+        run: result-tools/bin/flowrv_differential control 2000
+
       - name: Build the bring-up binaries (.#seed, .#netphys-wtclient) and start each
         run: |
           nix build --print-build-logs '.#seed' -o result-seed
@@ -201,6 +207,14 @@ jobs:
       - name: resident_proof determinism (double run, bit-identical per-tick digests)
         timeout-minutes: 10
         run: result-tools/bin/resident_proof resident-guest/mjc_world_guest.elf determinism
+
+      - name: flowrv_differential guest (the resident guest bit-identical to the reference interpreter)
+        timeout-minutes: 10
+        run: result-tools/bin/flowrv_differential guest resident-guest/mjc_world_guest.elf
+
+      - name: flowrv_differential fenv (at most 1 host fenv call per 1000 guest instructions)
+        timeout-minutes: 10
+        run: result-tools/bin/flowrv_differential fenv resident-guest/mjc_world_guest.elf
 
       - name: resident_proof broadcast (a tick's frames come from memory and dead-reckon onto the island's path)
         timeout-minutes: 10
